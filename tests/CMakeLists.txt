@@ -25,9 +25,29 @@ target_link_libraries(smoke_test PRIVATE slang::slang formalrnm::z3
 target_compile_definitions(smoke_test PRIVATE ${FORMALRNM_TEST_DEFS})
 add_test(NAME "smoke: slang + z3" COMMAND smoke_test)
 
-# --- Phase 1 implementation tests (uncomment as modules are implemented) ----
-# add_executable(formalrnm_tests lower_test.cpp bmc_test.cpp uvlo_e2e_test.cpp)
-# target_link_libraries(formalrnm_tests PRIVATE formalrnm::core
-#                                               Catch2::Catch2WithMain)
-# target_compile_definitions(formalrnm_tests PRIVATE ${FORMALRNM_TEST_DEFS})
-# catch_discover_tests(formalrnm_tests TEST_PREFIX "formalrnm: ")
+# --- Unit + regression test suite (TDD) -------------------------------------
+# Filter by Catch2 tag during TDD, e.g.:
+#   ./build/tests/formalrnm_tests "[frontend]"
+#   ./build/tests/formalrnm_tests "[ir]"
+#   ./build/tests/formalrnm_tests "[lower]"
+#   ./build/tests/formalrnm_tests "[bmc]"
+#   ./build/tests/formalrnm_tests "[vcd]"
+#   ./build/tests/formalrnm_tests "[e2e]"
+add_executable(
+  formalrnm_tests
+  frontend_test.cpp
+  ir_test.cpp
+  lower_test.cpp
+  bmc_test.cpp
+  vcd_test.cpp
+  e2e_regression_test.cpp)
+target_link_libraries(formalrnm_tests PRIVATE formalrnm::core
+                                              Catch2::Catch2WithMain)
+target_compile_definitions(formalrnm_tests PRIVATE ${FORMALRNM_TEST_DEFS})
+
+add_test(NAME "unit: frontend" COMMAND formalrnm_tests "[frontend]")
+add_test(NAME "unit: ir" COMMAND formalrnm_tests "[ir]")
+add_test(NAME "unit: lower" COMMAND formalrnm_tests "[lower]")
+add_test(NAME "unit: bmc" COMMAND formalrnm_tests "[bmc]")
+add_test(NAME "unit: vcd" COMMAND formalrnm_tests "[vcd]")
+add_test(NAME "regression: e2e" COMMAND formalrnm_tests "[e2e]")
