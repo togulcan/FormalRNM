@@ -4,5 +4,5 @@
 #include <iostream>
 
 int main(int argc, char** argv) {
-    return formalrnm::runCli(argc, argv, std::cout, std::cerr);
+    return formalrnm::CliRunner(std::cout, std::cerr).run(argc, argv);
 }

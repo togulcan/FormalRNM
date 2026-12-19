@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
-#include "ir.hpp"
+#include "ir_printer.hpp"
 
 #include <sstream>
 
 namespace formalrnm::ir {
 
-namespace {
+IrPrinter::IrPrinter(const TransitionSystem& ts) : ts_(ts) {}
 
-const char* opName(Op op) {
+const char* IrPrinter::opName(Op op) {
     switch (op) {
         case Op::ConstBV: return "const";
         case Op::ConstReal: return "real";
@@ -49,7 +49,7 @@ const char* opName(Op op) {
     return "?";
 }
 
-void print(std::ostream& os, const TransitionSystem& ts, const ExprPtr& e) {
+void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
     switch (e->op) {
         case Op::ConstBV: {
             os << e->sort.width << "'b";
@@ -58,18 +58,18 @@ void print(std::ostream& os, const TransitionSystem& ts, const ExprPtr& e) {
             return;
         }
         case Op::ConstReal: os << e->text; return;
-        case Op::Var: os << ts.signals.at(e->var).name; return;
+        case Op::Var: os << ts_.signals.at(e->var).name; return;
         case Op::Extract:
-            print(os, ts, e->args[0]);
+            printExpr(os, e->args[0]);
             os << '[' << e->hi << ':' << e->lo << ']';
             return;
         case Op::Ite:
             os << '(';
-            print(os, ts, e->args[0]);
+            printExpr(os, e->args[0]);
             os << " ? ";
-            print(os, ts, e->args[1]);
+            printExpr(os, e->args[1]);
             os << " : ";
-            print(os, ts, e->args[2]);
+            printExpr(os, e->args[2]);
             os << ')';
             return;
         default: break;
@@ -77,9 +77,9 @@ void print(std::ostream& os, const TransitionSystem& ts, const ExprPtr& e) {
 
     if (e->args.size() == 2 && e->op != Op::Concat) {
         os << '(';
-        print(os, ts, e->args[0]);
+        printExpr(os, e->args[0]);
         os << ' ' << opName(e->op) << ' ';
-        print(os, ts, e->args[1]);
+        printExpr(os, e->args[1]);
         os << ')';
         return;
     }
@@ -92,41 +92,47 @@ void print(std::ostream& os, const TransitionSystem& ts, const ExprPtr& e) {
     for (size_t i = 0; i < e->args.size(); ++i) {
         if (i)
             os << ", ";
-        print(os, ts, e->args[i]);
+        printExpr(os, e->args[i]);
     }
     os << ')';
 }
 
-} // namespace
-
-std::string toString(const TransitionSystem& ts, const ExprPtr& e) {
+std::string IrPrinter::formatExpr(const ExprPtr& e) const {
     std::ostringstream os;
-    print(os, ts, e);
+    printExpr(os, e);
     return os.str();
 }
 
-std::string dump(const TransitionSystem& ts) {
+std::string IrPrinter::dump() const {
     std::ostringstream os;
-    os << "transition system '" << ts.top << "'\n";
-    for (auto& s : ts.signals) {
+    os << "transition system '" << ts_.top << "'\n";
+    for (const auto& s : ts_.signals) {
         os << "  " << toString(s.kind) << ' ' << s.sort.str() << ' ' << s.name;
         if (s.kind == SignalKind::Wire && s.def)
-            os << " = " << toString(ts, s.def);
+            os << " = " << formatExpr(s.def);
         if (s.kind == SignalKind::State) {
-            os << "\n      init = " << (s.init ? toString(ts, s.init) : std::string("<free>"));
-            os << "\n      next = " << (s.next ? toString(ts, s.next) : std::string("<hold>"));
+            os << "\n      init = " << (s.init ? formatExpr(s.init) : std::string("<free>"));
+            os << "\n      next = " << (s.next ? formatExpr(s.next) : std::string("<hold>"));
         }
         os << '\n';
     }
-    for (auto& p : ts.properties) {
+    for (const auto& p : ts_.properties) {
         os << "  " << (p.kind == Property::Kind::Assert ? "assert " : "assume ") << p.name << ": ";
         if (p.enable && !(p.enable->constBool() && *p.enable->constBool()))
-            os << "if " << toString(ts, p.enable) << " then ";
-        os << toString(ts, p.cond) << "   // " << p.location << '\n';
+            os << "if " << formatExpr(p.enable) << " then ";
+        os << formatExpr(p.cond) << "   // " << p.location << '\n';
     }
-    for (auto& w : ts.warnings)
+    for (const auto& w : ts_.warnings)
         os << "  warning: " << w << '\n';
     return os.str();
+}
+
+std::string toString(const TransitionSystem& ts, const ExprPtr& e) {
+    return IrPrinter(ts).formatExpr(e);
+}
+
+std::string dump(const TransitionSystem& ts) {
+    return IrPrinter(ts).dump();
 }
 
 } // namespace formalrnm::ir

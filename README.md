@@ -49,7 +49,7 @@ prove -property p_reset_when_low -vcd uvlo_cex.vcd
 | `elaborate [-top M] [-param N=V]` | Elaborate with `-DFORMAL` and optional `-G` parameter overrides; returns top module name |
 | `set_top` / `set_param` / `add_define` / `add_include` | Update frontend options (invalidates elaboration) |
 | `set_depth <N>` / `select_property <P>` / `clear_property` / `set_show_monitors <bool>` | Configure BMC without re-elaborating |
-| `lower` / `dump_ir` | Lower AST to IR / print & return IR |
+| `convert` / `dump_ir` | Convert AST to IR / print & return IR |
 | `prove [-depth N] [-property P] [-vcd F] [-show_monitors]` | Run BMC, print traces, return `PASS` or `FAIL` |
 | `write_vcd <file> [-property P]` | Export counterexample VCD (`1` if written, `0` otherwise) |
 | `get_state` / `get_top` / `reset` / `help` / `quit` | Inspect or reset the session |

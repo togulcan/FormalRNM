@@ -1,5 +1,14 @@
-# frontendlib: SystemVerilog frontend (slang) and AST -> IR lowering.
-add_library(frontendlib STATIC frontend.cpp lower.cpp)
+# frontendlib: SystemVerilog frontend (slang) and AST -> IR conversion.
+add_library(
+  frontendlib STATIC
+  frontend.cpp
+  type_converter.cpp
+  convert_context.cpp
+  expr_converter.cpp
+  assertion_converter.cpp
+  stmt_converter.cpp
+  symbol_converter.cpp
+  convert.cpp)
 add_library(formalrnm::frontendlib ALIAS frontendlib)
 
 target_include_directories(

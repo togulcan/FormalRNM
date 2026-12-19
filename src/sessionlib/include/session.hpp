@@ -1,46 +1,25 @@
 // SPDX-License-Identifier: MIT
 //
-// Stateful verification session & declarative TOML job loader.
+// Stateful verification session orchestrating FormalRNM's pipeline.
 //
-// Supports staged execution (`read` -> `elaborate` -> configure -> `lower` ->
-// `prove` -> `writeVcd`) so that any UI layer (CLI, TOML runner, or future
-// Python/Tcl frontends) can elaborate a design once and iteratively configure
-// and prove properties.
+// Supports staged execution (`read` -> `elaborate` -> configure -> `convert` ->
+// `prove` -> `writeVcd`) so that any UI layer (CLI, TOML runner, Python, or Tcl)
+// can elaborate a design once and iteratively configure and prove properties.
 #pragma once
 
 #include "bmc.hpp"
 #include "frontend.hpp"
 #include "ir.hpp"
-#include "lower.hpp"
+#include "job_config.hpp"
+#include "convert.hpp"
 
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace formalrnm {
-
-/// Declarative verification job specification (loaded from `.toml` or CLI).
-struct JobConfig {
-    FrontendOptions frontend;
-    BmcOptions bmc;
-    std::optional<std::string> vcdPath;
-    bool dumpIr = false;
-};
-
-/// Parses a declarative TOML job configuration from text.
-/// Relative paths in `design.files`, `design.include_dirs`, and `output.vcd`
-/// are resolved against `baseDir` when `baseDir` is non-empty.
-/// Throws `std::runtime_error` on syntax or schema errors.
-JobConfig parseJobToml(std::string_view tomlText, const std::filesystem::path& baseDir = {});
-
-/// Loads a declarative TOML job file from disk, resolving relative paths
-/// against the job file's parent directory.
-/// Throws `std::runtime_error` on I/O, syntax, or schema errors.
-JobConfig loadJobFile(const std::string& path);
 
 /// Stateful verification session orchestrating FormalRNM's pipeline.
 class Session {
@@ -48,8 +27,8 @@ public:
     enum class State : uint8_t {
         Empty,      ///< Sources staged (or none yet), not elaborated.
         Elaborated, ///< slang elaboration succeeded (`design()` is non-null).
-        Lowered,    ///< AST lowered to `ir::TransitionSystem`.
-        Proved,     ///< BMC completed (`lastReport()` is non-null).
+        Converted,  ///< AST converted to `ir::TransitionSystem`.
+        Proved,     ///< Verification completed (`lastReport()` is non-null).
     };
 
     // --- Stage 1: Read & frontend configuration -----------------------------
@@ -71,13 +50,13 @@ public:
     /// Diagnostics (errors or warnings) are stored in `lastDiagnostics()`.
     bool elaborate();
 
-    // --- Stage 3: Lower (AST -> IR) & BMC configuration ---------------------
-    /// Lowers the elaborated AST into `ir::TransitionSystem`.
+    // --- Stage 3: Convert (AST -> IR) & engine configuration ----------------
+    /// Converts the elaborated AST into `ir::TransitionSystem`.
     /// Automatically calls `elaborate()` if not yet elaborated.
-    /// Throws `std::runtime_error` on elaboration failure or `LowerError`.
-    const ir::TransitionSystem& lower();
+    /// Throws `std::runtime_error` on elaboration failure or `ConvertError`.
+    const ir::TransitionSystem& convert();
 
-    /// BMC / k-Induction configuration tweaks preserve cached elaboration and lowering.
+    /// BMC / k-Induction configuration tweaks preserve cached elaboration and conversion.
     Session& setDepth(uint32_t depth);
     Session& setEngine(Engine engine);
     Session& setEnableCoi(bool enable);
@@ -85,8 +64,8 @@ public:
     Session& clearPropertySelection();
     Session& setShowMonitors(bool show);
 
-    // --- Stage 4: Prove (Z3 BMC) & Trace export -----------------------------
-    /// Runs BMC on the lowered transition system (auto-lowering if needed).
+    // --- Stage 4: Prove & Trace export --------------------------------------
+    /// Runs the configured verification engine on the converted transition system.
     const BmcReport& prove();
 
     /// Exports VCD for `propertyName` (or the first failing property if omitted).

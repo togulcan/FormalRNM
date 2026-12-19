@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// End-to-end regression suite running elaborate -> lower -> check across
+// End-to-end regression suite running elaborate -> convert -> check across
 // every benchmark in examples/.
 
 #include "bmc.hpp"
 #include "frontend.hpp"
-#include "lower.hpp"
+#include "convert.hpp"
 #include "vcd.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -27,7 +27,7 @@ BmcReport runExample(const std::string& filename, BmcOptions opts = {.depth = 10
     auto elab = elaborate({.files = {std::string(FORMALRNM_EXAMPLES_DIR) + "/" + filename}});
     INFO("Elaboration diagnostics for " << filename << ":\n" << elab.diagnostics);
     REQUIRE(elab.ok());
-    auto ts = lower(*elab.design);
+    auto ts = convert(*elab.design);
     return check(ts, opts);
 }
 
@@ -59,7 +59,7 @@ TEST_CASE("regression: uvlo_monitor.sv", "[e2e][regression][uvlo]") {
 TEST_CASE("regression: uvlo_monitor.sv property filter and VCD export", "[e2e][regression][uvlo]") {
     auto elab = elaborate({.files = {FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv"}});
     REQUIRE(elab.ok());
-    auto ts = lower(*elab.design);
+    auto ts = convert(*elab.design);
 
     auto passOnly = check(ts, {.depth = 10, .property = "p_reset_when_low"});
     REQUIRE(passOnly.results.size() == 1);

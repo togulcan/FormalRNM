@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+//
+// Orchestrator wiring the specialized AST conversion passes together.
+
+#include "convert.hpp"
+
+#include "assertion_converter.hpp"
+#include "convert_context.hpp"
+#include "expr_converter.hpp"
+#include "stmt_converter.hpp"
+#include "symbol_converter.hpp"
+
+namespace formalrnm {
+
+AstConverter::AstConverter(Design& design) : design_(design) {}
+
+ir::TransitionSystem AstConverter::convert() {
+    frontend::ConvertContext ctx(design_);
+    frontend::ExprConverter exprConverter(ctx);
+    frontend::AssertionConverter assertionConverter(ctx, exprConverter);
+    frontend::StmtConverter stmtConverter(ctx, exprConverter, assertionConverter);
+    frontend::SymbolConverter symbolConverter(ctx, exprConverter, stmtConverter);
+
+    const auto& top = ctx.topInstance();
+
+    // Pass 1: Flatten hierarchy and register all variables/nets.
+    symbolConverter.collectHierarchy(top);
+
+    // Pass 2: Convert port connections, continuous assigns, procedural blocks, and properties.
+    symbolConverter.convertHierarchy(top);
+
+    return ctx.takeTransitionSystem();
+}
+
+ir::TransitionSystem convert(Design& design) {
+    return AstConverter(design).convert();
+}
+
+} // namespace formalrnm

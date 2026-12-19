@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+//
+// Command-line argument parser and usage printer for FormalRNM.
+#pragma once
+
+#include "session.hpp"
+
+#include <cstdint>
+#include <iosfwd>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace formalrnm {
+
+struct CliCommand {
+    enum class Kind : uint8_t {
+        Help,
+        Version,
+        Elaborate,
+        Check,
+        RunJob,
+        RunTcl,
+        TclShell,
+    };
+
+    Kind kind = Kind::Help;
+    JobConfig job;        ///< Populated for Elaborate and Check.
+    std::string jobFile;  ///< Populated for RunJob (.toml).
+    std::string tclFile;  ///< Populated for RunTcl (.tcl).
+    std::optional<uint32_t> overrideDepth;
+    std::optional<Engine> overrideEngine;
+    std::optional<bool> overrideEnableCoi;
+    std::optional<std::string> overrideProperty;
+    std::optional<std::string> overrideVcd;
+    std::optional<bool> overrideDumpIr;
+    std::optional<bool> overrideShowMonitors;
+};
+
+class CliParser {
+public:
+    /// Parses argv into a `CliCommand`. Throws `std::runtime_error` on bad usage.
+    CliCommand parse(int argc, const char* const* argv) const;
+
+    /// Prints CLI usage help.
+    static void printUsage(std::ostream& os);
+
+private:
+    static bool parseSubcommand(int argc, const char* const* argv, CliCommand& cmd);
+    static bool parseOption(int argc, const char* const* argv, int& i, CliCommand& cmd);
+    static void validateCommand(CliCommand& cmd);
+
+    static Engine parseEngine(std::string_view val);
+    static uint32_t parsePositiveUint(std::string_view s, const char* flagName);
+    static std::string requireValue(int argc, const char* const* argv, int& i,
+                                    std::string_view flag);
+};
+
+/// Parses argv into a `CliCommand`. Throws `std::runtime_error` on bad usage.
+CliCommand parseCliArgs(int argc, const char* const* argv);
+
+/// Prints CLI usage help.
+void printUsage(std::ostream& os);
+
+} // namespace formalrnm

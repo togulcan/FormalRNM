@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for slang AST -> formalrnm::ir::TransitionSystem lowering.
-// (TDD specification: drives implementation of src/lower.cpp.)
+// Unit tests for slang AST -> formalrnm::ir::TransitionSystem conversion.
 
-#include "lower.hpp"
+#include "convert.hpp"
 #include "frontend_test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -11,7 +10,7 @@ using namespace formalrnm;
 using namespace formalrnm::ir;
 using namespace formalrnm::test;
 
-TEST_CASE("lower maps top-level ports and sorts accurately", "[lower]") {
+TEST_CASE("convert maps top-level ports and sorts accurately", "[convert]") {
     const std::string sv = R"(
         module ports_m (
             input  logic              clk,
@@ -26,7 +25,7 @@ TEST_CASE("lower maps top-level ports and sorts accurately", "[lower]") {
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     CHECK(ts.top == "ports_m");
 
     auto idU8 = ts.find("u8_in");
@@ -60,7 +59,7 @@ TEST_CASE("lower maps top-level ports and sorts accurately", "[lower]") {
     CHECK(ts.signals[*idFlag].def != nullptr);
 }
 
-TEST_CASE("lower handles always_comb with if/else, case, and blocking SSA", "[lower]") {
+TEST_CASE("convert handles always_comb with if/else, case, and blocking SSA", "[convert]") {
     const std::string sv = R"(
         module comb_m (
             input  logic [1:0] sel,
@@ -85,7 +84,7 @@ TEST_CASE("lower handles always_comb with if/else, case, and blocking SSA", "[lo
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     auto idY = ts.find("y");
     REQUIRE(idY.has_value());
     CHECK(ts.signals[*idY].kind == SignalKind::Wire);
@@ -93,7 +92,7 @@ TEST_CASE("lower handles always_comb with if/else, case, and blocking SSA", "[lo
     CHECK(ts.signals[*idY].def != nullptr);
 }
 
-TEST_CASE("lower handles always_ff state registers with reset and hold", "[lower]") {
+TEST_CASE("convert handles always_ff state registers with reset and hold", "[convert]") {
     const std::string sv = R"(
         module seq_m (
             input  logic       clk,
@@ -115,7 +114,7 @@ TEST_CASE("lower handles always_ff state registers with reset and hold", "[lower
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     auto idCnt = ts.find("cnt");
     auto idVhold = ts.find("v_hold");
     REQUIRE(idCnt.has_value());
@@ -132,7 +131,7 @@ TEST_CASE("lower handles always_ff state registers with reset and hold", "[lower
     CHECK(ts.signals[*idVhold].next != nullptr);
 }
 
-TEST_CASE("lower handles bit-selects, part-selects, concat, and replication", "[lower]") {
+TEST_CASE("convert handles bit-selects, part-selects, concat, and replication", "[convert]") {
     const std::string sv = R"(
         module bits_m (
             input  logic [7:0] x,
@@ -146,7 +145,7 @@ TEST_CASE("lower handles bit-selects, part-selects, concat, and replication", "[
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     for (const char* name : {"swapped", "rep", "msb"}) {
         auto id = ts.find(name);
         REQUIRE(id.has_value());
@@ -155,7 +154,7 @@ TEST_CASE("lower handles bit-selects, part-selects, concat, and replication", "[
     }
 }
 
-TEST_CASE("lower handles mixed-signal domain bridges ($itor and $rtoi)", "[lower]") {
+TEST_CASE("convert handles mixed-signal domain bridges ($itor and $rtoi)", "[convert]") {
     const std::string sv = R"(
         module bridge_m (
             input  logic [3:0] code,
@@ -170,7 +169,7 @@ TEST_CASE("lower handles mixed-signal domain bridges ($itor and $rtoi)", "[lower
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     auto idVout = ts.find("vout");
     auto idQuant = ts.find("quant");
     REQUIRE(idVout.has_value());
@@ -179,7 +178,7 @@ TEST_CASE("lower handles mixed-signal domain bridges ($itor and $rtoi)", "[lower
     CHECK(ts.signals[*idQuant].sort == Sort::bv(8));
 }
 
-TEST_CASE("lower extracts immediate assume/assert with path conditions", "[lower]") {
+TEST_CASE("convert extracts immediate assume/assert with path conditions", "[convert]") {
     const std::string sv = R"(
         module imm_props (
             input logic en,
@@ -195,7 +194,7 @@ TEST_CASE("lower extracts immediate assume/assert with path conditions", "[lower
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     CHECK(ts.assumes().size() == 2);
     CHECK(ts.asserts().size() == 1);
     // The guarded assert must carry an enable condition that is not trivially constant true.
@@ -203,7 +202,7 @@ TEST_CASE("lower extracts immediate assume/assert with path conditions", "[lower
     CHECK_FALSE(ts.asserts()[0]->enable->constBool().value_or(false));
 }
 
-TEST_CASE("lower extracts concurrent properties with disable iff, |->, and |=>", "[lower]") {
+TEST_CASE("convert extracts concurrent properties with disable iff, |->, and |=>", "[convert]") {
     const std::string sv = R"(
         module conc_props (
             input logic clk,
@@ -216,7 +215,7 @@ TEST_CASE("lower extracts concurrent properties with disable iff, |->, and |=>",
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     auto* pOver = findProperty(ts, "p_overlapped");
     auto* pNext = findProperty(ts, "p_next_cycle");
     REQUIRE(pOver != nullptr);
@@ -233,7 +232,7 @@ TEST_CASE("lower extracts concurrent properties with disable iff, |->, and |=>",
     CHECK(hasMonitor);
 }
 
-TEST_CASE("lower supports $past() in concurrent properties", "[lower]") {
+TEST_CASE("convert supports $past() in concurrent properties", "[convert]") {
     const std::string sv = R"(
         module past_m (
             input logic clk,
@@ -245,7 +244,7 @@ TEST_CASE("lower supports $past() in concurrent properties", "[lower]") {
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     REQUIRE(findProperty(ts, "p_slew") != nullptr);
     bool hasRealMonitor = false;
     for (const auto& sig : ts.signals) {
@@ -255,11 +254,11 @@ TEST_CASE("lower supports $past() in concurrent properties", "[lower]") {
     CHECK(hasRealMonitor);
 }
 
-TEST_CASE("lower flattens module hierarchy and parameterized instances", "[lower]") {
+TEST_CASE("convert flattens module hierarchy and parameterized instances", "[convert]") {
     auto res = elaborate({.files = {FORMALRNM_EXAMPLES_DIR "/hierarchical_pmic.sv"}});
     REQUIRE(res.ok());
 
-    auto ts = lower(*res.design);
+    auto ts = convert(*res.design);
     CHECK(ts.top == "hierarchical_pmic");
     CHECK(ts.find("vcore").has_value());
     CHECK(ts.find("vio").has_value());
@@ -268,7 +267,7 @@ TEST_CASE("lower flattens module hierarchy and parameterized instances", "[lower
     CHECK(findProperty(ts, "p_vcore_never_trips_above_0v8") != nullptr);
 }
 
-TEST_CASE("lower handles generate-if and generate-for blocks", "[lower]") {
+TEST_CASE("convert handles generate-if and generate-for blocks", "[convert]") {
     const std::string sv = R"(
         module gen_m #(parameter bit USE_OFFSET = 1) (
             input  real vin,
@@ -284,13 +283,13 @@ TEST_CASE("lower handles generate-if and generate-for blocks", "[lower]") {
         endmodule
     )";
 
-    auto ts = lowerInline(sv);
+    auto ts = convertInline(sv);
     auto idVout = ts.find("vout");
     REQUIRE(idVout.has_value());
     CHECK(ts.signals[*idVout].def != nullptr);
 }
 
-TEST_CASE("lower throws LowerError on unsupported constructs", "[lower]") {
+TEST_CASE("convert throws ConvertError on unsupported constructs", "[convert]") {
     const std::string sv = R"(
         module unsup_m (
             input  logic       clk,
@@ -309,5 +308,5 @@ TEST_CASE("lower throws LowerError on unsupported constructs", "[lower]") {
     )";
 
     auto design = elaborateInline(sv);
-    CHECK_THROWS_AS(lower(*design), LowerError);
+    CHECK_THROWS_AS(convert(*design), ConvertError);
 }

@@ -76,6 +76,11 @@ TEST_CASE("writeVcd includes monitor signals when requested", "[vcd]") {
     std::ostringstream os;
     writeVcd(os, ts, cex, /*includeMonitors=*/true);
     CHECK(os.str().find("__mon_past") != std::string::npos);
+
+    // Direct VcdWriter usage matches free-function wrapper.
+    std::ostringstream os2;
+    VcdWriter(ts, /*includeMonitors=*/true).write(os2, cex);
+    CHECK(os2.str() == os.str());
 }
 
 TEST_CASE("writeVcdFile writes to disk and throws on invalid path", "[vcd]") {

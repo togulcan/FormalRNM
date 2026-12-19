@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MIT
+#include "z3_encoder.hpp"
+
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+namespace formalrnm::detail {
+
+Z3TsEncoder::Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix) :
+    ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)) {}
+
+void Z3TsEncoder::ensureCycle(uint32_t t) {
+    while (cycleVars_.size() <= t) {
+        const uint32_t cur = static_cast<uint32_t>(cycleVars_.size());
+        std::vector<z3::expr> vars;
+        vars.reserve(ts_.signals.size());
+        for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
+            const auto& sig = ts_.signals[id];
+            std::string symName = symPrefix_ + std::to_string(id) + "@" + std::to_string(cur);
+            if (sig.sort.isReal())
+                vars.push_back(ctx_.real_const(symName.c_str()));
+            else
+                vars.push_back(ctx_.bv_const(symName.c_str(), sig.sort.width));
+        }
+        cycleVars_.push_back(std::move(vars));
+        cycleMemo_.emplace_back();
+    }
+}
+
+z3::expr Z3TsEncoder::sigVar(uint32_t t, ir::SignalId id) {
+    ensureCycle(t);
+    return cycleVars_[t][id];
+}
+
+void Z3TsEncoder::assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit) {
+    ensureCycle(t);
+    if (t > 0)
+        ensureCycle(t - 1);
+
+    for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
+        const auto& sig = ts_.signals[id];
+        z3::expr curVar = sigVar(t, id);
+
+        if (sig.kind == ir::SignalKind::Wire) {
+            if (sig.def)
+                solver.add(curVar == encodeExpr(t, sig.def));
+        } else if (sig.kind == ir::SignalKind::State) {
+            if (t == 0) {
+                if (constrainInit && sig.init)
+                    solver.add(curVar == encodeExpr(0, sig.init));
+            } else {
+                if (sig.next)
+                    solver.add(curVar == encodeExpr(t - 1, sig.next));
+                else
+                    solver.add(curVar == sigVar(t - 1, id));
+            }
+        }
+    }
+
+    for (const auto* prop : ts_.assumes()) {
+        z3::expr en = prop->enable ? toBool(encodeExpr(t, prop->enable)) : ctx_.bool_val(true);
+        z3::expr cond = toBool(encodeExpr(t, prop->cond));
+        solver.add(z3::implies(en, cond));
+    }
+
+    flushAux(solver);
+}
+
+void Z3TsEncoder::flushAux(z3::solver& solver) {
+    for (const auto& c : pendingAux_)
+        solver.add(c);
+    pendingAux_.clear();
+}
+
+z3::expr Z3TsEncoder::encodePropertyHolds(uint32_t t, const ir::Property& prop) {
+    z3::expr en = prop.enable ? toBool(encodeExpr(t, prop.enable)) : ctx_.bool_val(true);
+    z3::expr cond = toBool(encodeExpr(t, prop.cond));
+    return z3::implies(en, cond);
+}
+
+z3::expr Z3TsEncoder::encodePropertyViolation(uint32_t t, const ir::Property& prop) {
+    z3::expr en = prop.enable ? toBool(encodeExpr(t, prop.enable)) : ctx_.bool_val(true);
+    z3::expr cond = toBool(encodeExpr(t, prop.cond));
+    return en && !cond;
+}
+
+z3::expr Z3TsEncoder::toBool(const z3::expr& e) {
+    if (e.is_bool())
+        return e;
+    if (e.is_bv())
+        return e != ctx_.bv_val(0, e.get_sort().bv_size());
+    if (e.is_real())
+        return e != ctx_.real_val(0);
+    throw std::runtime_error("cannot convert Z3 expression to boolean");
+}
+
+z3::expr Z3TsEncoder::bv1FromBool(const z3::expr& b) {
+    return z3::ite(b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1));
+}
+
+z3::expr Z3TsEncoder::linearIntToBV(const z3::expr& k, uint32_t width) {
+    std::string idx = symPrefix_ + "_" + std::to_string(auxCounter_++);
+    z3::expr res = ctx_.bv_const(("__r2i_bv_" + idx).c_str(), width);
+    z3::expr q = ctx_.int_const(("__r2i_q_" + idx).c_str());
+
+    z3::expr modulus = ctx_.int_val(1);
+    if (width < 63) {
+        modulus = ctx_.int_val(static_cast<int64_t>(uint64_t{1} << width));
+    } else {
+        z3::expr chunk = ctx_.int_val(static_cast<int64_t>(uint64_t{1} << 32));
+        uint32_t rem = width;
+        while (rem >= 32) {
+            modulus = modulus * chunk;
+            rem -= 32;
+        }
+        if (rem > 0)
+            modulus = modulus * ctx_.int_val(static_cast<int64_t>(uint64_t{1} << rem));
+    }
+
+    pendingAux_.push_back(k == q * modulus + z3::bv2int(res, /*is_signed=*/false));
+    return res;
+}
+
+z3::expr Z3TsEncoder::resizeBV(const z3::expr& a, uint32_t targetWidth, bool isSigned) {
+    uint32_t srcWidth = a.get_sort().bv_size();
+    if (srcWidth == targetWidth)
+        return a;
+    if (targetWidth < srcWidth)
+        return a.extract(targetWidth - 1, 0);
+    uint32_t diff = targetWidth - srcWidth;
+    return isSigned ? z3::sext(a, diff) : z3::zext(a, diff);
+}
+
+z3::expr Z3TsEncoder::encodeExpr(uint32_t t, const ir::ExprPtr& e) {
+    if (!e)
+        throw std::runtime_error("null IR expression encountered during SMT encoding");
+
+    ensureCycle(t);
+    auto& memo = cycleMemo_[t];
+    if (auto it = memo.find(e.get()); it != memo.end())
+        return it->second;
+
+    z3::expr res = encodeExprUncached(t, e);
+    memo.emplace(e.get(), res);
+    return res;
+}
+
+z3::expr Z3TsEncoder::encodeConst(const ir::ExprPtr& e) {
+    if (e->op == ir::Op::ConstBV) {
+        const uint32_t w = e->sort.width;
+        std::unique_ptr<bool[]> bits(new bool[w]);
+        for (uint32_t i = 0; i < w; ++i)
+            bits[i] = (i < e->bits.size()) && e->bits[i];
+        return ctx_.bv_val(w, bits.get());
+    }
+    return ctx_.real_val(e->text.c_str());
+}
+
+z3::expr Z3TsEncoder::encodeUnary(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    z3::expr a = encodeExpr(t, e->args[0]);
+    switch (e->op) {
+        case Op::BitNot: return ~a;
+        case Op::Neg: return -a;
+        case Op::LogNot: return bv1FromBool(!toBool(a));
+        case Op::RedAnd:
+            return bv1FromBool(a == ~ctx_.bv_val(0, a.get_sort().bv_size()));
+        case Op::RedOr:
+            return bv1FromBool(a != ctx_.bv_val(0, a.get_sort().bv_size()));
+        case Op::RedXor: {
+            uint32_t w = a.get_sort().bv_size();
+            z3::expr acc = a.extract(0, 0);
+            for (uint32_t i = 1; i < w; ++i)
+                acc = acc ^ a.extract(i, i);
+            return acc;
+        }
+        default:
+            throw std::runtime_error("unexpected unary operator in SMT encoder");
+    }
+}
+
+z3::expr Z3TsEncoder::encodeBinaryArith(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    z3::expr a = encodeExpr(t, e->args[0]);
+    z3::expr b = encodeExpr(t, e->args[1]);
+    switch (e->op) {
+        case Op::Add: return a + b;
+        case Op::Sub: return a - b;
+        case Op::Mul: return a * b;
+        case Op::Div:
+            if (e->sort.isReal())
+                return a / b;
+            return e->sort.isSigned ? (a / b) : z3::udiv(a, b);
+        case Op::Mod:
+            return e->sort.isSigned ? z3::srem(a, b) : z3::urem(a, b);
+        default:
+            throw std::runtime_error("unexpected arithmetic operator in SMT encoder");
+    }
+}
+
+z3::expr Z3TsEncoder::encodeBitwiseAndShift(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    z3::expr a = encodeExpr(t, e->args[0]);
+    z3::expr b = encodeExpr(t, e->args[1]);
+    switch (e->op) {
+        case Op::BitAnd: return a & b;
+        case Op::BitOr: return a | b;
+        case Op::BitXor: return a ^ b;
+        case Op::Shl:
+            return z3::shl(a, resizeBV(b, a.get_sort().bv_size(), false));
+        case Op::LShr:
+            return z3::lshr(a, resizeBV(b, a.get_sort().bv_size(), false));
+        case Op::AShr:
+            return z3::ashr(a, resizeBV(b, a.get_sort().bv_size(), false));
+        default:
+            throw std::runtime_error("unexpected bitwise/shift operator in SMT encoder");
+    }
+}
+
+z3::expr Z3TsEncoder::encodeCompare(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    z3::expr a = encodeExpr(t, e->args[0]);
+    z3::expr b = encodeExpr(t, e->args[1]);
+    if (e->op == Op::Eq)
+        return bv1FromBool(a == b);
+    if (e->op == Op::Ne)
+        return bv1FromBool(a != b);
+
+    const bool useSignedOrReal = e->args[0]->sort.isReal() || e->args[0]->sort.isSigned;
+    if (useSignedOrReal) {
+        if (e->op == Op::Lt) return bv1FromBool(a < b);
+        if (e->op == Op::Le) return bv1FromBool(a <= b);
+        if (e->op == Op::Gt) return bv1FromBool(a > b);
+        return bv1FromBool(a >= b);
+    }
+    if (e->op == Op::Lt) return bv1FromBool(z3::ult(a, b));
+    if (e->op == Op::Le) return bv1FromBool(z3::ule(a, b));
+    if (e->op == Op::Gt) return bv1FromBool(z3::ugt(a, b));
+    return bv1FromBool(z3::uge(a, b));
+}
+
+z3::expr Z3TsEncoder::encodeDomainBridge(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    if (e->op == Op::IntToReal) {
+        z3::expr a = encodeExpr(t, e->args[0]);
+        return z3::to_real(z3::bv2int(a, e->args[0]->sort.isSigned));
+    }
+
+    z3::expr r = encodeExpr(t, e->args[0]);
+    z3::expr k = ctx_.int_const(
+        ("__r2i_k_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str());
+    z3::expr kr = z3::to_real(k);
+    z3::expr zero = ctx_.real_val(0);
+
+    if (e->op == Op::RealToIntTrunc) {
+        z3::expr one = ctx_.real_val(1);
+        pendingAux_.push_back(z3::implies(r >= zero, kr <= r && r < kr + one));
+        pendingAux_.push_back(z3::implies(r < zero, kr - one < r && r <= kr));
+        return linearIntToBV(k, e->sort.width);
+    }
+
+    z3::expr half = ctx_.real_val("1/2");
+    pendingAux_.push_back(z3::implies(r >= zero, kr - half <= r && r < kr + half));
+    pendingAux_.push_back(z3::implies(r < zero, kr - half < r && r <= kr + half));
+    return linearIntToBV(k, e->sort.width);
+}
+
+z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::ExprPtr& e) {
+    using ir::Op;
+    switch (e->op) {
+        case Op::ConstBV:
+        case Op::ConstReal:
+            return encodeConst(e);
+
+        case Op::Var:
+            return sigVar(t, e->var);
+
+        case Op::BitNot:
+        case Op::Neg:
+        case Op::LogNot:
+        case Op::RedAnd:
+        case Op::RedOr:
+        case Op::RedXor:
+            return encodeUnary(t, e);
+
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+        case Op::Div:
+        case Op::Mod:
+            return encodeBinaryArith(t, e);
+
+        case Op::BitAnd:
+        case Op::BitOr:
+        case Op::BitXor:
+        case Op::Shl:
+        case Op::LShr:
+        case Op::AShr:
+            return encodeBitwiseAndShift(t, e);
+
+        case Op::Eq:
+        case Op::Ne:
+        case Op::Lt:
+        case Op::Le:
+        case Op::Gt:
+        case Op::Ge:
+            return encodeCompare(t, e);
+
+        case Op::LogAnd:
+            return bv1FromBool(toBool(encodeExpr(t, e->args[0])) &&
+                               toBool(encodeExpr(t, e->args[1])));
+
+        case Op::LogOr:
+            return bv1FromBool(toBool(encodeExpr(t, e->args[0])) ||
+                               toBool(encodeExpr(t, e->args[1])));
+
+        case Op::Ite:
+            return z3::ite(toBool(encodeExpr(t, e->args[0])), encodeExpr(t, e->args[1]),
+                           encodeExpr(t, e->args[2]));
+
+        case Op::Concat: {
+            z3::expr acc = encodeExpr(t, e->args[0]);
+            for (size_t i = 1; i < e->args.size(); ++i)
+                acc = z3::concat(acc, encodeExpr(t, e->args[i]));
+            return acc;
+        }
+
+        case Op::Extract:
+            return encodeExpr(t, e->args[0]).extract(e->hi, e->lo);
+
+        case Op::ZExt:
+            return resizeBV(encodeExpr(t, e->args[0]), e->sort.width, /*isSigned=*/false);
+
+        case Op::SExt:
+            return resizeBV(encodeExpr(t, e->args[0]), e->sort.width, /*isSigned=*/true);
+
+        case Op::IntToReal:
+        case Op::RealToIntTrunc:
+        case Op::RealToIntRound:
+            return encodeDomainBridge(t, e);
+    }
+    throw std::runtime_error("unsupported IR operator in SMT encoder");
+}
+
+} // namespace formalrnm::detail

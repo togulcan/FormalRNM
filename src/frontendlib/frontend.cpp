@@ -24,36 +24,45 @@ const slang::ast::InstanceSymbol& Design::top() const {
     return *tops[0];
 }
 
-ElaborationResult elaborate(const FrontendOptions& options) {
+FrontendDriver::FrontendDriver(const FrontendOptions& options) : options_(options) {}
+
+void FrontendDriver::configureDiagnostics(slang::driver::Driver& driver) {
+    // Capture diagnostics in a buffer rather than letting slang print them.
+    driver.diagEngine.removeClient(driver.textDiagClient);
+    driver.textDiagClient = std::make_shared<slang::TextDiagnosticClient>();
+    driver.diagEngine.addClient(driver.textDiagClient);
+}
+
+std::vector<std::string> FrontendDriver::buildCommandLineArgs() const {
+    std::vector<std::string> args{"formalrnm", "-DFORMAL"};
+    for (const auto& def : options_.defines)
+        args.push_back("-D" + def);
+    for (const auto& inc : options_.includeDirs)
+        args.push_back("-I" + inc);
+    for (const auto& [name, value] : options_.params)
+        args.push_back("-G" + name + "=" + value);
+    if (options_.top) {
+        args.push_back("--top");
+        args.push_back(*options_.top);
+    }
+    for (const auto& f : options_.files)
+        args.push_back(f);
+    return args;
+}
+
+ElaborationResult FrontendDriver::elaborate() const {
     ElaborationResult result;
 
     auto driver = std::make_unique<slang::driver::Driver>();
     auto& d = *driver;
 
-    // Capture diagnostics in a buffer rather than letting slang print them.
-    d.diagEngine.removeClient(d.textDiagClient);
-    d.textDiagClient = std::make_shared<slang::TextDiagnosticClient>();
-    d.diagEngine.addClient(d.textDiagClient);
-
+    configureDiagnostics(d);
     d.addStandardArgs();
 
-    std::vector<std::string> args{"formalrnm", "-DFORMAL"};
-    for (auto& def : options.defines)
-        args.push_back("-D" + def);
-    for (auto& inc : options.includeDirs)
-        args.push_back("-I" + inc);
-    for (const auto& [name, value] : options.params)
-        args.push_back("-G" + name + "=" + value);
-    if (options.top) {
-        args.push_back("--top");
-        args.push_back(*options.top);
-    }
-    for (auto& f : options.files)
-        args.push_back(f);
-
+    auto args = buildCommandLineArgs();
     std::vector<const char*> argv;
     argv.reserve(args.size());
-    for (auto& a : args)
+    for (const auto& a : args)
         argv.push_back(a.c_str());
 
     auto fail = [&](const std::string& why) {
@@ -63,7 +72,7 @@ ElaborationResult elaborate(const FrontendOptions& options) {
         return std::move(result);
     };
 
-    if (options.files.empty())
+    if (options_.files.empty())
         return fail("error: no input files");
     if (!d.parseCommandLine(static_cast<int>(argv.size()), argv.data()))
         return fail("error: invalid frontend arguments");
@@ -87,6 +96,10 @@ ElaborationResult elaborate(const FrontendOptions& options) {
     result.diagnostics = d.textDiagClient->getString();
     result.design = std::make_unique<Design>(std::move(driver), std::move(compilation));
     return result;
+}
+
+ElaborationResult elaborate(const FrontendOptions& options) {
+    return FrontendDriver(options).elaborate();
 }
 
 } // namespace formalrnm

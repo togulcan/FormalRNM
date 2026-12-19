@@ -7,7 +7,7 @@ Each library under `src/` owns its `include/` headers and `unittest/` suite:
 | Library | Depends On | Owns |
 | :--- | :--- | :--- |
 | `irlib` | STL only | Mixed-domain `TransitionSystem` IR (`BitVec` + exact `Real`) |
-| `frontendlib` | `irlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST lowering |
+| `frontendlib` | `irlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST conversion |
 | `proverlib` | `irlib`, `Z3` | Z3 BMC engine (`QF_BV` + `QF_LRA`), report formatting & VCD writer |
 | `sessionlib` | `frontendlib`, `proverlib`, `tomlplusplus` | Stateful `Session` lifecycle & TOML job loader |
 | `tcllib` | `sessionlib`, `libtcl` | Embedded Tcl interpreter & interactive REPL |
@@ -37,7 +37,7 @@ ctest --test-dir build --output-on-failure -j$(nproc)
 
 ### Unit Tests Only
 ```bash
-# All C++ unit tests (ir, frontend, lower, bmc, vcd, session, tcl, cli)
+# All C++ unit tests (ir, frontend, convert, bmc, vcd, session, tcl, cli)
 ctest --test-dir build --output-on-failure -R "^unit:"
 
 # C++ + Python unit tests
@@ -72,7 +72,7 @@ Run individual test executables with Catch2 tag or name filters:
 ```bash
 ./build/src/irlib/unittest/irlib_tests
 ./build/src/frontendlib/unittest/frontendlib_tests "[frontend]"
-./build/src/frontendlib/unittest/frontendlib_tests "[lower]"
+./build/src/frontendlib/unittest/frontendlib_tests "[convert]"
 ./build/src/proverlib/unittest/proverlib_tests "[bmc]"
 ./build/src/proverlib/unittest/proverlib_tests "[vcd]"
 ./build/src/proverlib/unittest/proverlib_tests "*counter*"
@@ -85,7 +85,7 @@ Run individual test executables with Catch2 tag or name filters:
 
 ## Adding New Tests
 
-- **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[lower]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
+- **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
 - **Tcl regression test:**
   1. Place any new SV-RNM design under `tests/regression/designs/<name>.sv`.
   2. Create `tests/regression/<NN>_<name>.tcl` sourcing `common.tcl`:

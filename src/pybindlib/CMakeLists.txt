@@ -31,7 +31,8 @@ if(NOT nanobind_FOUND)
   FetchContent_MakeAvailable(nanobind)
 endif()
 
-nanobind_add_module(_formalrnm NB_STATIC bindings.cpp)
+nanobind_add_module(_formalrnm NB_STATIC bindings.cpp bind_ir.cpp bind_prover.cpp
+                    bind_session.cpp)
 target_link_libraries(_formalrnm PRIVATE formalrnm::sessionlib)
 target_compile_definitions(_formalrnm
                            PRIVATE FORMALRNM_VERSION="${PROJECT_VERSION}")

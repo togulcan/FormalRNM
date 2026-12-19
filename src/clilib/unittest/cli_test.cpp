@@ -215,4 +215,18 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         CHECK(r.code == 1);
         CHECK(r.out.find("[FAIL] p_no_glitch_reset") != std::string::npos);
     }
+
+    SECTION("CliParser and CliRunner direct OOP invocation") {
+        std::vector<const char*> args{"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                                      "--kinduction", "--depth", "5", "--property",
+                                      "p_reset_when_low"};
+        auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
+        CHECK(cmd.kind == CliCommand::Kind::Check);
+        CHECK(cmd.job.bmc.engine == Engine::KInduction);
+
+        std::ostringstream out, err;
+        int rc = CliRunner(out, err).execute(cmd);
+        CHECK(rc == 0);
+        CHECK(out.str().find("[PROVEN] p_reset_when_low") != std::string::npos);
+    }
 }

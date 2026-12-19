@@ -12,7 +12,10 @@
 
 #include <cstddef>
 #include <optional>
+#include <queue>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace formalrnm {
@@ -29,10 +32,28 @@ struct CoiResult {
     size_t removedSignalCount() const { return originalSignalCount - prunedSignalCount; }
 };
 
+class CoiPruner {
+public:
+    explicit CoiPruner(const ir::TransitionSystem& ts);
+
+    /// Prunes the transition system to the COI of `targetAssertions`
+    /// (or all assertions when empty), retaining all `Assume` properties.
+    CoiResult prune(const std::vector<std::string>& targetAssertions = {}) const;
+
+private:
+    static void collectExprVars(const ir::ExprPtr& expr, std::vector<bool>& live,
+                                std::queue<ir::SignalId>& worklist,
+                                std::unordered_set<const ir::Expr*>& visited);
+
+    static ir::ExprPtr remapExpr(const ir::ExprPtr& expr,
+                                 const std::vector<std::optional<ir::SignalId>>& origToPruned,
+                                 std::unordered_map<const ir::Expr*, ir::ExprPtr>& memo);
+
+    const ir::TransitionSystem& ts_;
+};
+
 /// Prunes `ts` to the Cone of Influence of the specified assertion names
 /// (or all assertions in `ts` if `targetAssertions` is empty).
-/// All `Assume` properties are retained to guarantee vacuity soundness; wires,
-/// states, and inputs outside the backward dependency cone are removed.
 CoiResult pruneConeOfInfluence(const ir::TransitionSystem& ts,
                                const std::vector<std::string>& targetAssertions = {});
 

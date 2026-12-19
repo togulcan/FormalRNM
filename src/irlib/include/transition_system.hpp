@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+//
+// Transition system container holding signals, properties, and diagnostics.
+#pragma once
+
+#include "expr.hpp"
+#include "property.hpp"
+#include "signal.hpp"
+
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace formalrnm::ir {
+
+struct TransitionSystem {
+    std::string top;
+    std::vector<Signal> signals;
+    std::vector<Property> properties;
+    std::vector<std::string> warnings;
+
+    SignalId addSignal(Signal s);
+    std::optional<SignalId> find(const std::string& name) const;
+    ExprPtr ref(SignalId id) const { return mkVar(id, signals.at(id).sort); }
+
+    std::vector<const Property*> asserts() const { return filter(Property::Kind::Assert); }
+    std::vector<const Property*> assumes() const { return filter(Property::Kind::Assume); }
+
+private:
+    std::unordered_map<std::string, SignalId> byName;
+
+    std::vector<const Property*> filter(Property::Kind k) const;
+};
+
+} // namespace formalrnm::ir

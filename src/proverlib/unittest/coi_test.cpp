@@ -154,6 +154,11 @@ TEST_CASE("COI preserves contradictory assumes for vacuity soundness", "[coi]") 
     CHECK(coi.pruned.find("v").has_value());
     CHECK_FALSE(coi.pruned.find("unused").has_value());
 
+    // Direct CoiPruner usage matches free-function wrapper.
+    auto coiDirect = CoiPruner(ts).prune({"p_false"});
+    CHECK(coiDirect.prunedSignalCount == coi.prunedSignalCount);
+    CHECK(coiDirect.removedSignalCount() == coi.removedSignalCount());
+
     auto reportOn = check(ts, {.depth = 2, .enableCoi = true});
     auto reportOff = check(ts, {.depth = 2, .enableCoi = false});
     CHECK(reportOn.allPassed());

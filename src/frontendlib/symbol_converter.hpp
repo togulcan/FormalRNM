@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MIT
+// Symbol and hierarchy conversion: instances, scopes, ports, assigns, processes.
+#pragma once
+
+#include "ast_converter_base.hpp"
+#include "ir.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace slang::ast {
+class Expression;
+class InstanceSymbol;
+class ProceduralBlockSymbol;
+class Scope;
+class Statement;
+class Symbol;
+class TimingControl;
+} // namespace slang::ast
+
+namespace formalrnm::frontend {
+
+class ExprConverter;
+class StmtConverter;
+
+class SymbolConverter final : public AstConverterBase {
+public:
+    SymbolConverter(ConvertContext& ctx, ExprConverter& exprConverter,
+                    StmtConverter& stmtConverter);
+
+    std::string_view converterName() const override { return "SymbolConverter"; }
+
+    void collectHierarchy(const slang::ast::InstanceSymbol& top);
+    void convertHierarchy(const slang::ast::InstanceSymbol& top);
+
+private:
+    struct ResetInfo {
+        const slang::ast::Symbol* sym = nullptr;
+        bool activeLow = false;
+    };
+
+    void collectInstance(const slang::ast::InstanceSymbol& inst, const std::string& prefix,
+                         bool isTop);
+    void collectScope(const slang::ast::Scope& scope, const std::string& prefix,
+                      const std::unordered_map<const slang::ast::Symbol*, bool>& topPorts);
+
+    void convertInstance(const slang::ast::InstanceSymbol& inst);
+    void convertScope(const slang::ast::Scope& scope);
+    void convertChildPortConnections(const slang::ast::InstanceSymbol& child);
+    void convertContinuousAssign(const slang::ast::Expression& expr);
+    void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs);
+
+    void convertProceduralBlock(const slang::ast::ProceduralBlockSymbol& proc);
+    void convertCombinationalBlock(const slang::ast::Statement& body);
+    void convertSequentialBlock(const slang::ast::Statement& body, bool initiallyClocked);
+    void convertInitialBlock(const slang::ast::Statement& body);
+
+    static std::optional<ResetInfo> detectAsyncReset(const slang::ast::TimingControl& timing);
+    static bool matchesResetCond(const slang::ast::Expression& condExpr,
+                                 const std::optional<ResetInfo>& rstInfo);
+    static const slang::ast::Statement* findResetBranch(const slang::ast::Statement& stmt,
+                                                        const std::optional<ResetInfo>& rstInfo);
+
+    ExprConverter& exprConverter_;
+    StmtConverter& stmtConverter_;
+};
+
+} // namespace formalrnm::frontend

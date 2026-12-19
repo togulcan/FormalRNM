@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Comprehensive unit tests for the Z3-backed Bounded Model Checker (QF_BV + QF_LRA).
 // Builds ir::TransitionSystem directly so the prover/disprover can be heavily
-// tested and TDD'd completely independently of slang lowering.
+// tested and TDD'd completely independently of slang conversion.
 
 #include "bmc.hpp"
 #include "ir.hpp"
@@ -793,4 +793,40 @@ TEST_CASE("formatTrace renders cycle table and filters monitor signals", "[bmc]"
 
     auto shown = formatTrace(ts, cex, /*includeMonitors=*/true);
     CHECK(shown.find("__mon_0") != std::string::npos);
+
+    // Direct ReportFormatter usage matches free-function wrappers.
+    ReportFormatter fmt(ts, /*includeMonitors=*/false);
+    CHECK(fmt.formatTrace(cex) == hidden);
+    CHECK(ReportFormatter(ts, /*includeMonitors=*/true).formatTrace(cex) == shown);
+}
+
+TEST_CASE("ModelChecker::create dispatches polymorphic BmcEngine and KInductionEngine", "[bmc]") {
+    TransitionSystem ts;
+    ts.top = "poly_check";
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::real(), .kind = SignalKind::Input});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_reflexive",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), ts.ref(idX)}),
+        .enable = mkTrue(),
+    });
+
+    auto bmc = ModelChecker::create(Engine::Bmc);
+    REQUIRE(bmc != nullptr);
+    CHECK(bmc->engineKind() == Engine::Bmc);
+    auto bmcRep = bmc->check(ts, {.depth = 3, .engine = Engine::Bmc});
+    CHECK(bmcRep.allPassed());
+    CHECK(bmcRep.engine == Engine::Bmc);
+
+    auto kind = ModelChecker::create(Engine::KInduction);
+    REQUIRE(kind != nullptr);
+    CHECK(kind->engineKind() == Engine::KInduction);
+    auto kindRep = kind->check(ts, {.depth = 3, .engine = Engine::KInduction});
+    CHECK(kindRep.allProven());
+    CHECK(kindRep.engine == Engine::KInduction);
+
+    BmcEngine directBmc;
+    CHECK(directBmc.check(ts, {.depth = 2}).allPassed());
+    KInductionEngine directKind;
+    CHECK(directKind.check(ts, {.depth = 2}).allProven());
 }

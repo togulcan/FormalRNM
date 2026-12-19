@@ -90,9 +90,12 @@ TEST_CASE("TclShell executes staged read, elaborate, and configuration commands"
     REQUIRE(shell.eval("get_state"));
     CHECK(shell.lastResult() == "empty");
 
-    // Re-elaborate cleanly, then reset.
+    // Re-elaborate cleanly, convert, then reset.
     REQUIRE(shell.eval("elaborate"));
     CHECK(shell.lastResult() == "uvlo_monitor");
+    REQUIRE(shell.eval("convert"));
+    REQUIRE(shell.eval("get_state"));
+    CHECK(shell.lastResult() == "converted");
     REQUIRE(shell.eval("reset"));
     REQUIRE(shell.eval("get_state"));
     CHECK(shell.lastResult() == "empty");

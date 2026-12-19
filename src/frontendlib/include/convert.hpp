@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Lowering: slang elaborated AST -> formalrnm::ir::TransitionSystem.
+// Conversion: slang elaborated AST -> formalrnm::ir::TransitionSystem.
 //
 // Supported synthesizable subset (Phase 1):
 //   * Module hierarchy (flattened), ports, generate-if/for blocks
@@ -23,13 +23,26 @@ namespace formalrnm {
 class Design;
 
 /// Raised when the design uses a construct outside the supported subset.
-class LowerError : public std::runtime_error {
+class ConvertError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
-/// Lowers the elaborated top instance of `design` into a transition system.
-/// Throws LowerError on unsupported constructs.
-ir::TransitionSystem lower(Design& design);
+/// Orchestrates the two-pass AST -> TransitionSystem conversion pipeline.
+class AstConverter {
+public:
+    explicit AstConverter(Design& design);
+
+    /// Converts the elaborated top instance into a transition system.
+    /// Throws ConvertError on unsupported constructs.
+    ir::TransitionSystem convert();
+
+private:
+    Design& design_;
+};
+
+/// Converts the elaborated top instance of `design` into a transition system.
+/// Throws ConvertError on unsupported constructs.
+ir::TransitionSystem convert(Design& design);
 
 } // namespace formalrnm

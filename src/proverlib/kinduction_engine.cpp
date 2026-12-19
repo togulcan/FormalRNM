@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: MIT
-#include "bmc.hpp"
+#include "kinduction_engine.hpp"
+
+#include "cex_extractor.hpp"
 #include "coi.hpp"
 #include "z3_encoder.hpp"
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-namespace formalrnm::detail {
+namespace formalrnm {
 
-namespace {
-
-PropertyResult proveSinglePropertyKInduction(const ir::TransitionSystem& origTs,
-                                             const ir::Property& origProp,
-                                             const BmcOptions& options) {
+PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem& origTs,
+                                                     const ir::Property& origProp,
+                                                     const BmcOptions& options) {
     PropertyResult res;
     res.name = origProp.name;
     res.location = origProp.location;
@@ -28,7 +29,7 @@ PropertyResult proveSinglePropertyKInduction(const ir::TransitionSystem& origTs,
     const ir::Property* workProp = &origProp;
 
     if (options.enableCoi) {
-        coi = pruneConeOfInfluence(origTs, {origProp.name});
+        coi = CoiPruner(origTs).prune({origProp.name});
         workTs = &coi->pruned;
         workProp = nullptr;
         for (const auto* p : workTs->asserts()) {
@@ -44,8 +45,9 @@ PropertyResult proveSinglePropertyKInduction(const ir::TransitionSystem& origTs,
     z3::context ctx;
     z3::solver baseSolver(ctx);
     z3::solver indSolver(ctx);
-    Z3TsEncoder baseEnc(*workTs, ctx, "b");
-    Z3TsEncoder indEnc(*workTs, ctx, "i");
+    detail::Z3TsEncoder baseEnc(*workTs, ctx, "b");
+    detail::Z3TsEncoder indEnc(*workTs, ctx, "i");
+    detail::CounterexampleExtractor baseExtractor(baseEnc);
 
     for (uint32_t k = 0; k < options.depth; ++k) {
         // --- 1. Base case at cycle k (constrained by initial state I(s_0)) ---
@@ -57,9 +59,10 @@ PropertyResult proveSinglePropertyKInduction(const ir::TransitionSystem& origTs,
         baseSolver.add(baseViol);
         z3::check_result baseRes = baseSolver.check();
         if (baseRes == z3::sat) {
-            Counterexample rawCex = baseEnc.extractCounterexample(baseSolver.get_model(), k);
+            Counterexample rawCex = baseExtractor.extract(baseSolver.get_model(), k);
             res.status = CheckStatus::Fail;
-            res.cex = coi ? liftCounterexample(rawCex, origTs, *coi) : std::move(rawCex);
+            res.cex = coi ? detail::CounterexampleExtractor::lift(rawCex, origTs, *coi)
+                          : std::move(rawCex);
             baseSolver.pop();
             return res;
         }
@@ -102,9 +105,7 @@ PropertyResult proveSinglePropertyKInduction(const ir::TransitionSystem& origTs,
     return res;
 }
 
-} // namespace
-
-BmcReport runKInductionEngine(const ir::TransitionSystem& ts, const BmcOptions& options) {
+BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptions& options) const {
     BmcReport report;
     report.depth = options.depth;
     report.engine = Engine::KInduction;
@@ -121,9 +122,9 @@ BmcReport runKInductionEngine(const ir::TransitionSystem& ts, const BmcOptions& 
 
     report.results.reserve(targets.size());
     for (const auto* prop : targets)
-        report.results.push_back(proveSinglePropertyKInduction(ts, *prop, options));
+        report.results.push_back(proveSingleProperty(ts, *prop, options));
 
     return report;
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm

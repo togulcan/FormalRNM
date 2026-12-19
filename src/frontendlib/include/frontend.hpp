@@ -57,6 +57,20 @@ struct ElaborationResult {
     bool ok() const { return design != nullptr; }
 };
 
+/// Configures and runs slang parsing and elaboration for a set of options.
+class FrontendDriver {
+public:
+    explicit FrontendDriver(const FrontendOptions& options);
+
+    ElaborationResult elaborate() const;
+
+private:
+    std::vector<std::string> buildCommandLineArgs() const;
+    static void configureDiagnostics(slang::driver::Driver& driver);
+
+    const FrontendOptions& options_;
+};
+
 /// Parses and elaborates the given sources with `-DFORMAL`.
 ElaborationResult elaborate(const FrontendOptions& options);
 

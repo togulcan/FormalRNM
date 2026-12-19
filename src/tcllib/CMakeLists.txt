@@ -1,5 +1,10 @@
 # tcllib: Tcl scripting and interactive REPL shell bound to Session.
-add_library(tcllib STATIC tcl_shell.cpp)
+add_library(
+  tcllib STATIC
+  tcl_shell.cpp
+  tcl_design_commands.cpp
+  tcl_prover_commands.cpp
+  tcl_utility_commands.cpp)
 add_library(formalrnm::tcllib ALIAS tcllib)
 
 target_include_directories(

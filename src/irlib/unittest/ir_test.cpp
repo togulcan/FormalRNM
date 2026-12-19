@@ -154,4 +154,9 @@ TEST_CASE("TransitionSystem signal registry and property filtering", "[ir]") {
     CHECK(dumped.find("state bv4 cnt") != std::string::npos);
     CHECK(dumped.find("assume a_bound:") != std::string::npos);
     CHECK(dumped.find("assert p_ok:") != std::string::npos);
+
+    // Direct IrPrinter usage matches free-function wrappers.
+    IrPrinter printer(ts);
+    CHECK(printer.formatExpr(ts.signals[idVout].def) == exprStr);
+    CHECK(printer.dump() == dumped);
 }

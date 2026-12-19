@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT
+// Internal counterexample extraction and COI witness lifting.
+#pragma once
+
+#include "coi.hpp"
+#include "report.hpp"
+#include "z3_encoder.hpp"
+
+#include <z3++.h>
+
+#include <cstdint>
+
+namespace formalrnm::detail {
+
+class CounterexampleExtractor {
+public:
+    explicit CounterexampleExtractor(Z3TsEncoder& encoder);
+
+    /// Extracts a typed counterexample trace from `model` for cycles `0..failCycle`.
+    Counterexample extract(const z3::model& model, uint32_t failCycle) const;
+
+    /// Lifts a counterexample extracted from a COI-pruned TransitionSystem back
+    /// into the full original signal space so pruned wires/states remain consistent.
+    static Counterexample lift(const Counterexample& prunedCex,
+                               const ir::TransitionSystem& origTs, const CoiResult& coi);
+
+private:
+    Z3TsEncoder& encoder_;
+};
+
+} // namespace formalrnm::detail

@@ -16,7 +16,7 @@
 //   select_property <name>
 //   clear_property
 //   set_show_monitors <bool>
-//   lower
+//   convert
 //   dump_ir
 //   prove [-depth N] [-property P] [-vcd FILE] [-show_monitors]
 //   write_vcd <path> [-property P]

@@ -1,5 +1,5 @@
 # clilib: CLI argument parser and command dispatcher.
-add_library(clilib STATIC cli.cpp)
+add_library(clilib STATIC cli_parser.cpp cli_runner.cpp)
 add_library(formalrnm::clilib ALIAS clilib)
 
 target_include_directories(

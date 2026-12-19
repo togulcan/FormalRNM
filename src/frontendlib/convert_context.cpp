@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+#include "convert_context.hpp"
+
+#include "convert.hpp"
+#include "frontend.hpp"
+#include "type_converter.hpp"
+
+#include <slang/ast/EvalContext.h>
+#include <slang/ast/Expression.h>
+#include <slang/ast/expressions/SelectExpressions.h>
+#include <slang/ast/symbols/InstanceSymbols.h>
+#include <slang/ast/types/Type.h>
+#include <slang/driver/Driver.h>
+#include <slang/numeric/ConstantValue.h>
+#include <slang/text/SourceLocation.h>
+#include <slang/text/SourceManager.h>
+
+#include <algorithm>
+#include <filesystem>
+
+namespace formalrnm::frontend {
+
+namespace ast = slang::ast;
+
+ConvertContext::ConvertContext(Design& design) :
+    design_(design), sm_(design.driver().sourceManager) {
+    ts_.top = std::string(design_.top().name);
+}
+
+const ast::InstanceSymbol& ConvertContext::topInstance() const {
+    return design_.top();
+}
+
+std::string ConvertContext::locString(slang::SourceLocation loc) const {
+    if (!loc)
+        return {};
+    auto file = sm_.getFileName(loc);
+    auto line = sm_.getLineNumber(loc);
+    std::string base = std::filesystem::path(file).filename().string();
+    return base + ":" + std::to_string(line);
+}
+
+std::optional<int64_t> ConvertContext::evalConstInt(const ast::Expression& expr) const {
+    ast::EvalContext ctx(design_.top());
+    auto cv = expr.eval(ctx);
+    if (!cv || !cv.isInteger())
+        return std::nullopt;
+    return cv.integer().as<int64_t>();
+}
+
+std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBounds(
+    const ast::RangeSelectExpression& sel) const {
+    auto range = sel.value().type->getFixedRange();
+    auto lOpt = evalConstInt(sel.left());
+    auto rOpt = evalConstInt(sel.right());
+    if (!lOpt || !rOpt)
+        throw ConvertError("non-constant range-select bounds are not supported");
+
+    int32_t lIdx = 0;
+    int32_t rIdx = 0;
+    switch (sel.getSelectionKind()) {
+        case ast::RangeSelectionKind::Simple:
+            lIdx = range.translateIndex(static_cast<int32_t>(*lOpt));
+            rIdx = range.translateIndex(static_cast<int32_t>(*rOpt));
+            break;
+        case ast::RangeSelectionKind::IndexedUp: {
+            int32_t base = range.translateIndex(static_cast<int32_t>(*lOpt));
+            int32_t width = static_cast<int32_t>(*rOpt);
+            rIdx = base;
+            lIdx = base + width - 1;
+            break;
+        }
+        case ast::RangeSelectionKind::IndexedDown: {
+            int32_t base = range.translateIndex(static_cast<int32_t>(*lOpt));
+            int32_t width = static_cast<int32_t>(*rOpt);
+            lIdx = base;
+            rIdx = base - width + 1;
+            break;
+        }
+    }
+    uint32_t hi = static_cast<uint32_t>(std::max(lIdx, rIdx));
+    uint32_t lo = static_cast<uint32_t>(std::min(lIdx, rIdx));
+    return {hi, lo};
+}
+
+ir::SignalId ConvertContext::registerSignal(const ast::Symbol* sym, ir::Signal sig) {
+    auto id = ts_.addSignal(std::move(sig));
+    symToSig_[sym] = id;
+    return id;
+}
+
+std::optional<ir::SignalId> ConvertContext::findSignal(const ast::Symbol* sym) const {
+    if (auto it = symToSig_.find(sym); it != symToSig_.end())
+        return it->second;
+    return std::nullopt;
+}
+
+ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blockingEnv) const {
+    if (auto it = blockingEnv.find(&sym); it != blockingEnv.end())
+        return it->second;
+    if (auto it = symToSig_.find(&sym); it != symToSig_.end())
+        return ts_.ref(it->second);
+    throw ConvertError("reference to unknown symbol: " + std::string(sym.name));
+}
+
+void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs) {
+    auto& sig = ts_.signals[id];
+    sig.kind = ir::SignalKind::Wire;
+    sig.def = TypeConverter::coerceSort(rhs, sig.sort);
+}
+
+void ConvertContext::bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo,
+                                         const ir::ExprPtr& rhs) {
+    auto& sig = ts_.signals[id];
+    sig.kind = ir::SignalKind::Wire;
+    ir::ExprPtr base = sig.def ? sig.def : TypeConverter::defaultZero(sig.sort);
+    sig.def = TypeConverter::replaceSlice(base, sig.sort.width, hi, lo, rhs);
+}
+
+void ConvertContext::bindStateInit(ir::SignalId id, const ir::ExprPtr& val) {
+    auto& sig = ts_.signals[id];
+    sig.kind = ir::SignalKind::State;
+    sig.init = TypeConverter::coerceSort(val, sig.sort);
+}
+
+void ConvertContext::bindStateNext(ir::SignalId id, const ir::ExprPtr& val) {
+    auto& sig = ts_.signals[id];
+    sig.kind = ir::SignalKind::State;
+    sig.next = TypeConverter::coerceSort(val, sig.sort);
+}
+
+ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
+                                               const ir::ExprPtr& init, const ir::ExprPtr& next) {
+    std::string name = "__mon_" + prefix + "_" + std::to_string(monCounter_++);
+    return ts_.addSignal({
+        .name = std::move(name),
+        .sort = sort,
+        .kind = ir::SignalKind::State,
+        .next = next,
+        .init = init,
+        .isMonitor = true,
+    });
+}
+
+std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concurrent,
+                                             const std::string& label) {
+    if (!label.empty())
+        return label;
+    const char* prefix = nullptr;
+    if (concurrent)
+        prefix = (kind == ir::Property::Kind::Assert) ? "prop_assert_" : "prop_assume_";
+    else
+        prefix = (kind == ir::Property::Kind::Assert) ? "assert_" : "assume_";
+    return std::string(prefix) + std::to_string(propCounter_++);
+}
+
+void ConvertContext::addProperty(ir::Property prop) {
+    ts_.properties.push_back(std::move(prop));
+}
+
+} // namespace formalrnm::frontend

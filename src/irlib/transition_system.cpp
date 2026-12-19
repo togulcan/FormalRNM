@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT
+#include "transition_system.hpp"
+
+#include <utility>
+
+namespace formalrnm::ir {
+
+SignalId TransitionSystem::addSignal(Signal s) {
+    auto id = static_cast<SignalId>(signals.size());
+    byName.emplace(s.name, id);
+    signals.push_back(std::move(s));
+    return id;
+}
+
+std::optional<SignalId> TransitionSystem::find(const std::string& name) const {
+    if (auto it = byName.find(name); it != byName.end())
+        return it->second;
+    return std::nullopt;
+}
+
+std::vector<const Property*> TransitionSystem::filter(Property::Kind k) const {
+    std::vector<const Property*> out;
+    for (const auto& p : properties) {
+        if (p.kind == k)
+            out.push_back(&p);
+    }
+    return out;
+}
+
+} // namespace formalrnm::ir

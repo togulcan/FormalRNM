@@ -185,10 +185,27 @@ TEST_CASE("Session end-to-end staged prove and re-prove without re-elaborating",
     CHECK(s.design() == firstDesign); // did not re-elaborate
     CHECK(r1.allPassed());
 
-    // Switch property without re-elaborating or re-lowering.
+    // Switch property without re-elaborating or re-converting.
     s.selectProperty("p_no_glitch_reset");
-    CHECK(s.state() == Session::State::Lowered);
+    CHECK(s.state() == Session::State::Converted);
     const auto& r2 = s.prove();
     CHECK_FALSE(r2.allPassed());
     CHECK(s.design() == firstDesign);
+
+    // Direct JobConfigLoader, FrontendDriver, and AstConverter usage.
+    auto job = JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+[bmc]
+engine = "kinduction"
+depth = 4
+)",
+                                          FORMALRNM_EXAMPLES_DIR);
+    CHECK(job.bmc.engine == Engine::KInduction);
+    CHECK(job.bmc.depth == 4);
+
+    auto elabRes = FrontendDriver(job.frontend).elaborate();
+    REQUIRE(elabRes.ok());
+    auto converted = AstConverter(*elabRes.design).convert();
+    CHECK(converted.top == "uvlo_monitor");
 }

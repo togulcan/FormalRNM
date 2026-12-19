@@ -4,7 +4,7 @@
 
 #include "frontend.hpp"
 #include "ir.hpp"
-#include "lower.hpp"
+#include "convert.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -51,10 +51,10 @@ inline std::unique_ptr<Design> elaborateInline(const std::string& sv,
     return std::move(res.design);
 }
 
-/// Elaborates and lowers an inline SystemVerilog snippet.
-inline ir::TransitionSystem lowerInline(const std::string& sv, FrontendOptions opts = {}) {
+/// Elaborates and converts an inline SystemVerilog snippet.
+inline ir::TransitionSystem convertInline(const std::string& sv, FrontendOptions opts = {}) {
     auto design = elaborateInline(sv, std::move(opts));
-    return lower(*design);
+    return convert(*design);
 }
 
 /// Finds a property by name inside a TransitionSystem.
