@@ -1,0 +1,33 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+
+# Local toolchains / virtual environments
+.tools/
+.venv/
+
+# CMake / Ninja / compiler artifacts
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Waveform outputs
+*.vcd
+*.fst
+
+# Editor & OS files
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
+.DS_Store
