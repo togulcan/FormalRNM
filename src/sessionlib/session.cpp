@@ -120,7 +120,8 @@ JobConfig parseJobToml(std::string_view tomlText, const std::filesystem::path& b
         const auto* bmcTbl = bmcNode->as_table();
         if (!bmcTbl)
             throw std::runtime_error("'bmc' must be a table");
-        rejectUnknownKeys(*bmcTbl, "bmc", {"depth", "property", "show_monitors"});
+        rejectUnknownKeys(*bmcTbl, "bmc",
+                          {"depth", "property", "show_monitors", "engine", "coi"});
 
         if (const auto* depthNode = bmcTbl->get("depth")) {
             auto v = depthNode->value<int64_t>();
@@ -141,6 +142,26 @@ JobConfig parseJobToml(std::string_view tomlText, const std::filesystem::path& b
             if (!b)
                 throw std::runtime_error("'bmc.show_monitors' must be a boolean");
             job.bmc.showMonitors = *b;
+        }
+
+        if (const auto* engNode = bmcTbl->get("engine")) {
+            auto s = engNode->value<std::string>();
+            if (!s)
+                throw std::runtime_error("'bmc.engine' must be a string");
+            if (*s == "bmc")
+                job.bmc.engine = Engine::Bmc;
+            else if (*s == "kinduction" || *s == "k-induction" || *s == "ind")
+                job.bmc.engine = Engine::KInduction;
+            else
+                throw std::runtime_error("unknown 'bmc.engine': '" + *s +
+                                         "' (expected 'bmc' or 'kinduction')");
+        }
+
+        if (const auto* coiNode = bmcTbl->get("coi")) {
+            auto b = coiNode->value<bool>();
+            if (!b)
+                throw std::runtime_error("'bmc.coi' must be a boolean");
+            job.bmc.enableCoi = *b;
         }
     }
 
@@ -283,6 +304,18 @@ const ir::TransitionSystem& Session::lower() {
 
 Session& Session::setDepth(uint32_t depth) {
     bmc_.depth = depth;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setEngine(Engine engine) {
+    bmc_.engine = engine;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setEnableCoi(bool enable) {
+    bmc_.enableCoi = enable;
     invalidateProof();
     return *this;
 }

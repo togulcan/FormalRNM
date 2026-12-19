@@ -77,8 +77,10 @@ public:
     /// Throws `std::runtime_error` on elaboration failure or `LowerError`.
     const ir::TransitionSystem& lower();
 
-    /// BMC configuration tweaks preserve cached elaboration and lowering.
+    /// BMC / k-Induction configuration tweaks preserve cached elaboration and lowering.
     Session& setDepth(uint32_t depth);
+    Session& setEngine(Engine engine);
+    Session& setEnableCoi(bool enable);
     Session& selectProperty(std::string propertyName);
     Session& clearPropertySelection();
     Session& setShowMonitors(bool show);

@@ -29,8 +29,14 @@ NB_MODULE(_formalrnm, m) {
     // -----------------------------------------------------------------------
     // Enums
     // -----------------------------------------------------------------------
+    nb::enum_<Engine>(m, "Engine")
+        .value("BMC", Engine::Bmc)
+        .value("KINDUCTION", Engine::KInduction)
+        .def("__str__", [](Engine e) { return std::string(toString(e)); });
+
     nb::enum_<CheckStatus>(m, "CheckStatus")
         .value("PASS", CheckStatus::Pass)
+        .value("PROVEN", CheckStatus::Proven)
         .value("FAIL", CheckStatus::Fail)
         .value("UNKNOWN", CheckStatus::Unknown)
         .def("__str__", [](CheckStatus s) { return std::string(toString(s)); });
@@ -112,16 +118,20 @@ NB_MODULE(_formalrnm, m) {
         .def_ro("location", &PropertyResult::location)
         .def_ro("status", &PropertyResult::status)
         .def_ro("cex", &PropertyResult::cex)
+        .def_ro("induction_k", &PropertyResult::inductionK)
         .def_ro("detail", &PropertyResult::detail)
-        .def_prop_ro("passed", [](const PropertyResult& r) { return r.status == CheckStatus::Pass; })
+        .def_prop_ro("passed", &PropertyResult::passed)
+        .def_prop_ro("proven", &PropertyResult::proven)
         .def("__repr__", [](const PropertyResult& r) {
             return "PropertyResult(" + r.name + ": " + toString(r.status) + ")";
         });
 
     nb::class_<BmcReport>(m, "BmcReport")
         .def_ro("depth", &BmcReport::depth)
+        .def_ro("engine", &BmcReport::engine)
         .def_ro("results", &BmcReport::results)
         .def_prop_ro("all_passed", &BmcReport::allPassed)
+        .def_prop_ro("all_proven", &BmcReport::allProven)
         .def("__len__", [](const BmcReport& r) { return r.results.size(); })
         .def("__getitem__",
              [](const BmcReport& r, const std::string& name) -> const PropertyResult& {
@@ -178,6 +188,14 @@ NB_MODULE(_formalrnm, m) {
             [](const JobConfig& j) { return j.bmc.depth; },
             [](JobConfig& j, uint32_t d) { j.bmc.depth = d; })
         .def_prop_rw(
+            "engine",
+            [](const JobConfig& j) { return j.bmc.engine; },
+            [](JobConfig& j, Engine e) { j.bmc.engine = e; })
+        .def_prop_rw(
+            "enable_coi",
+            [](const JobConfig& j) { return j.bmc.enableCoi; },
+            [](JobConfig& j, bool c) { j.bmc.enableCoi = c; })
+        .def_prop_rw(
             "property",
             [](const JobConfig& j) { return j.bmc.property; },
             [](JobConfig& j, std::optional<std::string> p) { j.bmc.property = std::move(p); })
@@ -230,6 +248,10 @@ NB_MODULE(_formalrnm, m) {
              },
              "Lower elaborated AST into IR and return the signal table.")
         .def("set_depth", &Session::setDepth, nb::arg("depth"), nb::rv_policy::reference_internal)
+        .def("set_engine", &Session::setEngine, nb::arg("engine"),
+             nb::rv_policy::reference_internal)
+        .def("set_coi", &Session::setEnableCoi, nb::arg("enable"),
+             nb::rv_policy::reference_internal)
         .def("select_property", &Session::selectProperty, nb::arg("property_name"),
              nb::rv_policy::reference_internal)
         .def("clear_property_selection", &Session::clearPropertySelection,
@@ -295,6 +317,8 @@ NB_MODULE(_formalrnm, m) {
                      [](const Session& s) { return s.frontendOptions().includeDirs; })
         .def_prop_ro("params", [](const Session& s) { return s.frontendOptions().params; })
         .def_prop_ro("depth", [](const Session& s) { return s.bmcOptions().depth; })
+        .def_prop_ro("engine", [](const Session& s) { return s.bmcOptions().engine; })
+        .def_prop_ro("enable_coi", [](const Session& s) { return s.bmcOptions().enableCoi; })
         .def_prop_ro("selected_property", [](const Session& s) { return s.bmcOptions().property; })
         .def_prop_ro("show_monitors", [](const Session& s) { return s.bmcOptions().showMonitors; })
         .def_prop_ro("last_report",

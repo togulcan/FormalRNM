@@ -21,11 +21,17 @@ TEST_CASE("Session staged read -> elaborate lifecycle and cache invalidation", "
     REQUIRE(s.design() != nullptr);
     CHECK(s.design()->top().name == "uvlo_monitor");
 
-    // Tweaking BMC options must preserve the elaborated Design!
-    s.setDepth(20).selectProperty("p_reset_when_low").setShowMonitors(true);
+    // Tweaking BMC / k-Induction options must preserve the elaborated Design!
+    s.setDepth(20)
+        .setEngine(Engine::KInduction)
+        .setEnableCoi(false)
+        .selectProperty("p_reset_when_low")
+        .setShowMonitors(true);
     CHECK(s.state() == Session::State::Elaborated);
     CHECK(s.design() != nullptr);
     CHECK(s.bmcOptions().depth == 20);
+    CHECK(s.bmcOptions().engine == Engine::KInduction);
+    CHECK(s.bmcOptions().enableCoi == false);
     CHECK(s.bmcOptions().property == "p_reset_when_low");
     CHECK(s.bmcOptions().showMonitors == true);
 
@@ -85,6 +91,8 @@ TEST_CASE("parseJobToml parses full and minimal configs with path resolution", "
 
             [bmc]
             depth = 25
+            engine = "kinduction"
+            coi = false
             property = "p_safe"
             show_monitors = true
 
@@ -105,6 +113,8 @@ TEST_CASE("parseJobToml parses full and minimal configs with path resolution", "
         CHECK(job.frontend.params.at("WIDTH") == "8");
 
         CHECK(job.bmc.depth == 25);
+        CHECK(job.bmc.engine == Engine::KInduction);
+        CHECK(job.bmc.enableCoi == false);
         CHECK(job.bmc.property == "p_safe");
         CHECK(job.bmc.showMonitors == true);
 
@@ -139,6 +149,8 @@ TEST_CASE("parseJobToml rejects invalid configs", "[session][toml]") {
     CHECK_THROWS_AS(parseJobToml("[design]\nfiles = [\"a.sv\"]\n[bmc]\ndepth = 0\n"),
                     std::runtime_error);
     CHECK_THROWS_AS(parseJobToml("[design]\nfiles = [\"a.sv\"]\n[bmc]\ndepth = -3\n"),
+                    std::runtime_error);
+    CHECK_THROWS_AS(parseJobToml("[design]\nfiles = [\"a.sv\"]\n[bmc]\nengine = \"bogus\"\n"),
                     std::runtime_error);
     CHECK_THROWS_AS(parseJobToml("[design]\nfiles = [123]\n"), std::runtime_error);
 }

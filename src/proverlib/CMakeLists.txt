@@ -1,6 +1,6 @@
-# proverlib: Z3-backed Bounded Model Checker (QF_BV + QF_LRA) and VCD writer.
-# Depends only on irlib + Z3 (no slang dependency).
-add_library(proverlib STATIC bmc.cpp vcd.cpp)
+# proverlib: Formal verification engines (COI pruning, BMC, unbounded k-Induction)
+# and VCD writer, backed by Z3 (no slang dependency).
+add_library(proverlib STATIC coi.cpp bmc.cpp kinduction.cpp vcd.cpp)
 add_library(formalrnm::proverlib ALIAS proverlib)
 
 target_include_directories(

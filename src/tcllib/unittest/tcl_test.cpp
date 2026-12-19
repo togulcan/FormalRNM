@@ -61,6 +61,15 @@ TEST_CASE("TclShell executes staged read, elaborate, and configuration commands"
     CHECK(shell.session().bmcOptions().depth == 20);
     CHECK(shell.session().state() == Session::State::Elaborated);
 
+    REQUIRE(shell.eval("set_engine kinduction"));
+    CHECK(shell.lastResult() == "kinduction");
+    CHECK(shell.session().bmcOptions().engine == Engine::KInduction);
+    REQUIRE(shell.eval("set_coi false"));
+    CHECK(shell.session().bmcOptions().enableCoi == false);
+    REQUIRE(shell.eval("set_engine bmc"));
+    REQUIRE(shell.eval("set_coi true"));
+    CHECK_FALSE(shell.eval("set_engine bogus"));
+
     REQUIRE(shell.eval("select_property p_reset_when_low"));
     CHECK(shell.session().bmcOptions().property == "p_reset_when_low");
     REQUIRE(shell.eval("set_show_monitors true"));
@@ -190,11 +199,12 @@ TEST_CASE("TclShell end-to-end read -> elaborate -> prove flow", "[tcl][e2e]") {
         elaborate -top uvlo_monitor
         set_depth 10
         set r1 [prove -property p_reset_when_low]
-        set r2 [prove -property p_no_glitch_reset]
-        list $r1 $r2
+        set r2 [prove -engine kinduction -depth 5 -property p_reset_when_low]
+        set r3 [prove -engine bmc -depth 10 -property p_no_glitch_reset]
+        list $r1 $r2 $r3
     )";
 
     INFO("stderr:\n" << err.str() << "\nlastResult: " << shell.lastResult());
     REQUIRE(shell.eval(script));
-    CHECK(shell.lastResult() == "PASS FAIL");
+    CHECK(shell.lastResult() == "PASS PROVEN FAIL");
 }

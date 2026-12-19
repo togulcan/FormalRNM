@@ -73,14 +73,16 @@ void printTclHelp(std::ostream& out) {
         << "  clear_params              Clear parameter overrides\n"
         << "  add_define <M[=V]>        Add preprocessor macro\n"
         << "  add_include <dir>         Add include search directory\n"
-        << "  set_depth <N>             Set BMC unrolling depth (preserves elaboration)\n"
+        << "  set_depth <N>             Set BMC unrolling depth / max k (preserves elaboration)\n"
+        << "  set_engine <bmc|kinduction> Select verification engine\n"
+        << "  set_coi <bool>            Enable/disable Cone-of-Influence pruning\n"
         << "  select_property <name>    Restrict prove to one assertion\n"
         << "  clear_property            Prove all assertions\n"
         << "  set_show_monitors <bool>  Include internal monitors in traces/VCD\n"
         << "  lower                     Lower elaborated AST into IR (returns signal count)\n"
         << "  dump_ir                   Print and return the lowered IR\n"
-        << "  prove [-depth N] [-property P] [-vcd FILE] [-show_monitors]\n"
-        << "      Run Z3 BMC and print results (returns PASS or FAIL)\n"
+        << "  prove [-depth N] [-property P] [-engine E] [-vcd FILE] [-show_monitors]\n"
+        << "      Run verification and print results (returns PROVEN, PASS, or FAIL)\n"
         << "  write_vcd <path> [-property P]\n"
         << "      Write counterexample trace to VCD (returns 1 if written, 0 otherwise)\n"
         << "  get_state                 Return session state (empty|elaborated|lowered|proved)\n"
@@ -148,6 +150,8 @@ struct TclShell::Impl {
         addCmd<&Impl::cmdAddDefine>("add_define");
         addCmd<&Impl::cmdAddInclude>("add_include");
         addCmd<&Impl::cmdSetDepth>("set_depth");
+        addCmd<&Impl::cmdSetEngine>("set_engine");
+        addCmd<&Impl::cmdSetCoi>("set_coi");
         addCmd<&Impl::cmdSelectProperty>("select_property");
         addCmd<&Impl::cmdClearProperty>("clear_property");
         addCmd<&Impl::cmdSetShowMonitors>("set_show_monitors");
@@ -290,6 +294,34 @@ struct TclShell::Impl {
         return TCL_OK;
     }
 
+    static Engine parseEngineName(std::string_view s) {
+        if (s == "bmc")
+            return Engine::Bmc;
+        if (s == "kinduction" || s == "k-induction" || s == "ind")
+            return Engine::KInduction;
+        throw std::runtime_error("unknown engine '" + std::string(s) +
+                                 "' (expected 'bmc' or 'kinduction')");
+    }
+
+    int cmdSetEngine(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[]) {
+        if (objc != 2)
+            return setError(ip, "usage: set_engine <bmc|kinduction>");
+        Engine eng = parseEngineName(objView(objv[1]));
+        session->setEngine(eng);
+        return setStringResult(ip, toString(eng));
+    }
+
+    int cmdSetCoi(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[]) {
+        if (objc != 2)
+            return setError(ip, "usage: set_coi <bool>");
+        int flag = 0;
+        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
+            return TCL_ERROR;
+        session->setEnableCoi(flag != 0);
+        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
+        return TCL_OK;
+    }
+
     int cmdSelectProperty(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[]) {
         if (objc != 2)
             return setError(ip, "usage: select_property <name>");
@@ -333,7 +365,7 @@ struct TclShell::Impl {
         return setStringResult(ip, text);
     }
 
-    // prove [-depth N] [-property P] [-vcd FILE] [-show_monitors]
+    // prove [-depth N] [-property P] [-engine bmc|kinduction] [-no_coi] [-vcd FILE] [-show_monitors]
     int cmdProve(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[]) {
         std::optional<std::string> vcdPath;
         for (int i = 1; i < objc; ++i) {
@@ -346,6 +378,12 @@ struct TclShell::Impl {
                 if (++i >= objc)
                     return setError(ip, "missing value for -property");
                 session->selectProperty(std::string(objView(objv[i])));
+            } else if (arg == "-engine") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -engine");
+                session->setEngine(parseEngineName(objView(objv[i])));
+            } else if (arg == "-no_coi") {
+                session->setEnableCoi(false);
             } else if (arg == "-vcd") {
                 if (++i >= objc)
                     return setError(ip, "missing value for -vcd");
@@ -353,8 +391,9 @@ struct TclShell::Impl {
             } else if (arg == "-show_monitors") {
                 session->setShowMonitors(true);
             } else {
-                return setError(ip, "unknown option '" + std::string(arg) +
-                                        "' for prove (expected -depth, -property, -vcd, -show_monitors)");
+                return setError(
+                    ip, "unknown option '" + std::string(arg) +
+                            "' for prove (expected -depth, -property, -engine, -no_coi, -vcd, -show_monitors)");
             }
         }
 
@@ -367,7 +406,11 @@ struct TclShell::Impl {
                 *out << "Wrote counterexample VCD to " << *vcdPath << '\n';
         }
 
-        return setStringResult(ip, report.allPassed() ? "PASS" : "FAIL");
+        if (!report.allPassed())
+            return setStringResult(ip, "FAIL");
+        if (!report.results.empty() && report.allProven())
+            return setStringResult(ip, "PROVEN");
+        return setStringResult(ip, "PASS");
     }
 
     // write_vcd <path> [-property P]

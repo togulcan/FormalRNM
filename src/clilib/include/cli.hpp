@@ -37,6 +37,8 @@ struct CliCommand {
     std::string jobFile;  ///< Populated for RunJob (.toml).
     std::string tclFile;  ///< Populated for RunTcl (.tcl).
     std::optional<uint32_t> overrideDepth;
+    std::optional<Engine> overrideEngine;
+    std::optional<bool> overrideEnableCoi;
     std::optional<std::string> overrideProperty;
     std::optional<std::string> overrideVcd;
     std::optional<bool> overrideDumpIr;

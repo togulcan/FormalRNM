@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Interactive Python example: staged elaboration & parameter sweep on UVLO monitor.
+"""Interactive Python example: staged elaboration, BMC proof, and waveform extraction.
 
 Run from the repo root after building:
     PYTHONPATH=build/python python3 examples/sweep_uvlo.py
@@ -20,21 +20,16 @@ def main() -> None:
     if not session.elaborate():
         raise SystemExit(f"Elaboration failed:\n{session.diagnostics}")
 
-    print(f"Elaborated top module: {session.top_module}")
-    print(f"Configured depth:      {session.depth}")
-    print(f"State:                 {session.state}")
-
-    # Once lower.cpp and bmc.cpp are implemented, you can interactively prove
-    # properties, sweep depths/defines, and plot real counterexample waveforms:
-    #
-    #   report = session.prove()
-    #   for res in report.results:
-    #       print(res)
-    #       if res.cex:
-    #           wf = fr.cex_to_waveforms(session.signal_names(), res.cex)
-    #           print("vdd waveform:", wf["vdd"])
-    #           fr.plot_cex(wf, signals=["vdd", "comp_low", "uvlo_rst_n"],
-    #                       save_path="uvlo_cex.png")
+    print(f"Elaborated top module: {session.top_module} (depth={session.depth})")
+    report = session.prove()
+    for res in report.results:
+        print(f"  {res}")
+        if res.cex is not None:
+            wf = fr.cex_to_waveforms(session.signal_names(), res.cex)
+            print(f"    fail_cycle={res.cex.fail_cycle}")
+            print(f"    vdd:        {[round(v, 4) for v in wf['vdd']]}")
+            print(f"    comp_low:   {wf['comp_low']}")
+            print(f"    uvlo_rst_n: {wf['uvlo_rst_n']}")
 
 
 if __name__ == "__main__":

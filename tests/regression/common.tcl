@@ -7,19 +7,27 @@ set ::examples_dir [file join $::repo_root examples]
 set ::designs_dir  [file join $::reg_dir designs]
 
 proc expect_hold {prop {depth 10}} {
-    set res [prove -depth $depth -property $prop]
+    set res [prove -engine bmc -depth $depth -property $prop]
     if {$res ne "PASS"} {
         error "REGRESSION FAILED: expected '$prop' to HOLD (PASS) at depth $depth, got '$res'"
     }
     puts "  OK (HOLD): $prop (depth=$depth)"
 }
 
-proc expect_fail {prop {depth 10}} {
-    set res [prove -depth $depth -property $prop]
+proc expect_proven {prop {max_k 10}} {
+    set res [prove -engine kinduction -depth $max_k -property $prop]
+    if {$res ne "PROVEN"} {
+        error "REGRESSION FAILED: expected '$prop' to be PROVEN (unbounded) within k<$max_k, got '$res'"
+    }
+    puts "  OK (PROVEN unbounded): $prop"
+}
+
+proc expect_fail {prop {depth 10} {engine bmc}} {
+    set res [prove -engine $engine -depth $depth -property $prop]
     if {$res ne "FAIL"} {
         error "REGRESSION FAILED: expected '$prop' to FAIL (SAT) at depth $depth, got '$res'"
     }
-    puts "  OK (FAIL): $prop (depth=$depth)"
+    puts "  OK (FAIL): $prop (depth=$depth, engine=$engine)"
 }
 
 proc expect_elab_ok {expected_top args} {

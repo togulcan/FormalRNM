@@ -82,7 +82,10 @@ void printUsage(std::ostream& os) {
        << "  formalrnm --help | --version\n\n"
        << "Options:\n"
        << "  --top <module>        Select top-level module\n"
-       << "  --depth, -k <N>       BMC unrolling depth in cycles (default: 10)\n"
+       << "  --depth, -k <N>       BMC depth / max k-induction bound (default: 10)\n"
+       << "  --engine <E>          Verification engine: bmc (default) or kinduction\n"
+       << "  --kinduction          Shorthand for --engine kinduction (unbounded proofs)\n"
+       << "  --no-coi              Disable Cone-of-Influence pruning\n"
        << "  --property, -p <name> Check only the named assertion\n"
        << "  -D, --define <M[=V]>  Add preprocessor macro (-DFORMAL is always defined)\n"
        << "  -I, --include <dir>   Add include search directory\n"
@@ -193,6 +196,31 @@ CliCommand parseCliArgs(int argc, const char* const* argv) {
                 cmd.overrideDepth = d;
             else
                 cmd.job.bmc.depth = d;
+        } else if (arg == "--engine" || arg == "--kinduction") {
+            if (cmd.kind == CliCommand::Kind::Elaborate)
+                throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+            Engine eng = Engine::KInduction;
+            if (arg == "--engine") {
+                std::string val = requireValue(argc, argv, i, arg);
+                if (val == "bmc")
+                    eng = Engine::Bmc;
+                else if (val == "kinduction" || val == "k-induction" || val == "ind")
+                    eng = Engine::KInduction;
+                else
+                    throw std::runtime_error("unknown engine '" + val +
+                                             "' (expected 'bmc' or 'kinduction')");
+            }
+            if (cmd.kind == CliCommand::Kind::RunJob)
+                cmd.overrideEngine = eng;
+            else
+                cmd.job.bmc.engine = eng;
+        } else if (arg == "--no-coi") {
+            if (cmd.kind == CliCommand::Kind::Elaborate)
+                throw std::runtime_error("'--no-coi' is not valid for 'elaborate'");
+            if (cmd.kind == CliCommand::Kind::RunJob)
+                cmd.overrideEnableCoi = false;
+            else
+                cmd.job.bmc.enableCoi = false;
         } else if (arg == "--property" || arg == "-p") {
             if (cmd.kind == CliCommand::Kind::Elaborate)
                 throw std::runtime_error("'--property' is not valid for 'elaborate'");
@@ -292,6 +320,10 @@ int runCli(int argc, const char* const* argv, std::ostream& out, std::ostream& e
                 auto job = loadJobFile(cmd.jobFile);
                 if (cmd.overrideDepth)
                     job.bmc.depth = *cmd.overrideDepth;
+                if (cmd.overrideEngine)
+                    job.bmc.engine = *cmd.overrideEngine;
+                if (cmd.overrideEnableCoi)
+                    job.bmc.enableCoi = *cmd.overrideEnableCoi;
                 if (cmd.overrideProperty)
                     job.bmc.property = *cmd.overrideProperty;
                 if (cmd.overrideVcd)

@@ -30,7 +30,4 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        # Runs implemented suites; remove the -R filter once lower/bmc/vcd TDD is complete.
-        run: >-
-          ctest --test-dir build --output-on-failure
-          -R "smoke|unit: (frontend|ir|session|tcl|cli)|python"
+        run: ctest --test-dir build --output-on-failure --parallel

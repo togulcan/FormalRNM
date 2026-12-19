@@ -45,6 +45,8 @@ TEST_CASE("parseCliArgs parses check command with all options", "[cli]") {
         "formalrnm", "check", "a.sv", "b.sv",
         "--top", "my_top",
         "--depth", "12",
+        "--engine", "kinduction",
+        "--no-coi",
         "--property", "p_ok",
         "-DFOO=1", "-D", "BAR",
         "-Iinc1", "-I", "inc2",
@@ -62,6 +64,8 @@ TEST_CASE("parseCliArgs parses check command with all options", "[cli]") {
     CHECK(cmd.job.frontend.params.at("V_OFFSET") == "0.03");
     CHECK(cmd.job.frontend.params.at("WIDTH") == "8");
     CHECK(cmd.job.bmc.depth == 12);
+    CHECK(cmd.job.bmc.engine == Engine::KInduction);
+    CHECK(cmd.job.bmc.enableCoi == false);
     CHECK(cmd.job.bmc.property == "p_ok");
     CHECK(cmd.job.bmc.showMonitors == true);
     CHECK(cmd.job.vcdPath == "out.vcd");
@@ -71,12 +75,15 @@ TEST_CASE("parseCliArgs parses check command with all options", "[cli]") {
 TEST_CASE("parseCliArgs parses run command with overrides", "[cli]") {
     auto cmd = parse({
         "formalrnm", "run", "examples/uvlo_monitor.toml",
-        "-k", "20", "-p", "p_reset_when_low", "--vcd", "cex.vcd", "--dump-ir",
+        "-k", "20", "--kinduction", "--no-coi", "-p", "p_reset_when_low", "--vcd", "cex.vcd",
+        "--dump-ir",
     });
 
     CHECK(cmd.kind == CliCommand::Kind::RunJob);
     CHECK(cmd.jobFile == "examples/uvlo_monitor.toml");
     CHECK(cmd.overrideDepth == 20);
+    CHECK(cmd.overrideEngine == Engine::KInduction);
+    CHECK(cmd.overrideEnableCoi == false);
     CHECK(cmd.overrideProperty == "p_reset_when_low");
     CHECK(cmd.overrideVcd == "cex.vcd");
     CHECK(cmd.overrideDumpIr == true);
@@ -124,7 +131,9 @@ TEST_CASE("parseCliArgs rejects invalid invocations", "[cli]") {
     CHECK_THROWS_AS(parse({"formalrnm", "check", "a.sv", "--depth", "abc"}), std::runtime_error);
     CHECK_THROWS_AS(parse({"formalrnm", "check", "a.sv", "--depth"}), std::runtime_error);
     CHECK_THROWS_AS(parse({"formalrnm", "check", "a.sv", "--unknown-flag"}), std::runtime_error);
+    CHECK_THROWS_AS(parse({"formalrnm", "check", "a.sv", "--engine", "bogus"}), std::runtime_error);
     CHECK_THROWS_AS(parse({"formalrnm", "elaborate", "a.sv", "--depth", "5"}), std::runtime_error);
+    CHECK_THROWS_AS(parse({"formalrnm", "elaborate", "a.sv", "--kinduction"}), std::runtime_error);
 }
 
 TEST_CASE("runCli executes help, version, and elaborate commands", "[cli]") {
@@ -189,6 +198,14 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         INFO("stdout:\n" << r.out << "\nstderr:\n" << r.err);
         CHECK(r.code == 0);
         CHECK(r.out.find("[PASS] p_reset_when_low") != std::string::npos);
+    }
+
+    SECTION("kinduction proves unbounded property and exits 0") {
+        auto r = invoke({"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                         "--kinduction", "--depth", "5", "--property", "p_reset_when_low"});
+        INFO("stdout:\n" << r.out << "\nstderr:\n" << r.err);
+        CHECK(r.code == 0);
+        CHECK(r.out.find("[PROVEN] p_reset_when_low") != std::string::npos);
     }
 
     SECTION("failing property exits 1 and prints trace") {

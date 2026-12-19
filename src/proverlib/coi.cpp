@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+#include "coi.hpp"
+
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace formalrnm {
+
+namespace {
+
+void collectExprVars(const ir::ExprPtr& expr, std::vector<bool>& live,
+                     std::queue<ir::SignalId>& worklist,
+                     std::unordered_set<const ir::Expr*>& visited) {
+    if (!expr || !visited.insert(expr.get()).second)
+        return;
+
+    if (expr->op == ir::Op::Var) {
+        if (expr->var < live.size() && !live[expr->var]) {
+            live[expr->var] = true;
+            worklist.push(expr->var);
+        }
+        return;
+    }
+    for (const auto& arg : expr->args)
+        collectExprVars(arg, live, worklist, visited);
+}
+
+ir::ExprPtr remapExpr(const ir::ExprPtr& expr,
+                      const std::vector<std::optional<ir::SignalId>>& origToPruned,
+                      std::unordered_map<const ir::Expr*, ir::ExprPtr>& memo) {
+    if (!expr)
+        return nullptr;
+    if (auto it = memo.find(expr.get()); it != memo.end())
+        return it->second;
+
+    ir::ExprPtr out;
+    if (expr->op == ir::Op::Var) {
+        auto mapped = origToPruned.at(expr->var);
+        out = ir::mkVar(*mapped, expr->sort);
+    } else if (expr->isConst()) {
+        out = expr;
+    } else {
+        auto copy = std::make_shared<ir::Expr>(*expr);
+        copy->args.clear();
+        copy->args.reserve(expr->args.size());
+        for (const auto& arg : expr->args)
+            copy->args.push_back(remapExpr(arg, origToPruned, memo));
+        out = std::move(copy);
+    }
+
+    memo.emplace(expr.get(), out);
+    return out;
+}
+
+} // namespace
+
+CoiResult pruneConeOfInfluence(const ir::TransitionSystem& ts,
+                               const std::vector<std::string>& targetAssertions) {
+    CoiResult result;
+    result.originalSignalCount = ts.signals.size();
+    result.origToPruned.assign(ts.signals.size(), std::nullopt);
+
+    std::unordered_set<std::string> targetSet(targetAssertions.begin(), targetAssertions.end());
+
+    std::vector<bool> live(ts.signals.size(), false);
+    std::queue<ir::SignalId> worklist;
+    std::unordered_set<const ir::Expr*> visitedExprs;
+
+    std::vector<const ir::Property*> keptProps;
+    for (const auto& prop : ts.properties) {
+        bool keep = false;
+        if (prop.kind == ir::Property::Kind::Assume) {
+            keep = true; // preserve all assumes for vacuity soundness
+        } else if (targetSet.empty() || targetSet.contains(prop.name)) {
+            keep = true;
+        }
+        if (keep) {
+            keptProps.push_back(&prop);
+            collectExprVars(prop.enable, live, worklist, visitedExprs);
+            collectExprVars(prop.cond, live, worklist, visitedExprs);
+        }
+    }
+
+    // Backward BFS through Wire::def, State::init, and State::next.
+    while (!worklist.empty()) {
+        ir::SignalId id = worklist.front();
+        worklist.pop();
+        const auto& sig = ts.signals[id];
+        if (sig.kind == ir::SignalKind::Wire) {
+            collectExprVars(sig.def, live, worklist, visitedExprs);
+        } else if (sig.kind == ir::SignalKind::State) {
+            collectExprVars(sig.init, live, worklist, visitedExprs);
+            collectExprVars(sig.next, live, worklist, visitedExprs);
+        }
+    }
+
+    // Build compact pruned TransitionSystem.
+    result.pruned.top = ts.top;
+    result.pruned.warnings = ts.warnings;
+
+    for (ir::SignalId origId = 0; origId < ts.signals.size(); ++origId) {
+        if (!live[origId])
+            continue;
+        ir::Signal copy = ts.signals[origId];
+        copy.def = nullptr;
+        copy.next = nullptr;
+        copy.init = nullptr;
+        ir::SignalId newId = result.pruned.addSignal(std::move(copy));
+        result.origToPruned[origId] = newId;
+        result.prunedToOrig.push_back(origId);
+    }
+    result.prunedSignalCount = result.pruned.signals.size();
+
+    std::unordered_map<const ir::Expr*, ir::ExprPtr> remapMemo;
+    for (ir::SignalId newId = 0; newId < result.pruned.signals.size(); ++newId) {
+        const auto& origSig = ts.signals[result.prunedToOrig[newId]];
+        auto& dstSig = result.pruned.signals[newId];
+        if (origSig.def)
+            dstSig.def = remapExpr(origSig.def, result.origToPruned, remapMemo);
+        if (origSig.next)
+            dstSig.next = remapExpr(origSig.next, result.origToPruned, remapMemo);
+        if (origSig.init)
+            dstSig.init = remapExpr(origSig.init, result.origToPruned, remapMemo);
+    }
+
+    result.pruned.properties.reserve(keptProps.size());
+    for (const auto* p : keptProps) {
+        ir::Property copy = *p;
+        copy.enable = remapExpr(p->enable, result.origToPruned, remapMemo);
+        copy.cond = remapExpr(p->cond, result.origToPruned, remapMemo);
+        result.pruned.properties.push_back(std::move(copy));
+    }
+
+    return result;
+}
+
+} // namespace formalrnm

@@ -155,6 +155,53 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertEqual(raw_wf["vdd"][2], "493/200")
         self.assertEqual(raw_wf["comp_low"][1], "1'b1")
 
+    def test_session_prove_and_waveforms_e2e(self):
+        s = fr.Session()
+        s.apply_job(fr.load_job(str(EXAMPLES_DIR / "uvlo_monitor.toml")))
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        report = s.prove()
+        self.assertEqual(s.state, fr.SessionState.PROVED)
+        self.assertFalse(report.all_passed)
+        self.assertEqual(report["p_reset_when_low"].status, fr.CheckStatus.PASS)
+        self.assertEqual(report["p_hysteresis_holds"].status, fr.CheckStatus.PASS)
+
+        fail_res = report["p_no_glitch_reset"]
+        self.assertEqual(fail_res.status, fr.CheckStatus.FAIL)
+        self.assertIsNotNone(fail_res.cex)
+        self.assertGreaterEqual(fail_res.cex.fail_cycle, 4)
+
+        wf = fr.cex_to_waveforms(s.signal_names(), fail_res.cex)
+        self.assertIn("vdd", wf)
+        self.assertIn("uvlo_rst_n", wf)
+        self.assertEqual(wf["uvlo_rst_n"][-1], 0)
+        self.assertGreaterEqual(wf["vdd"][-1], 2.46)
+
+    def test_session_kinduction_unbounded_proof(self):
+        s = fr.Session()
+        s.read(str(EXAMPLES_DIR / "ldo_regulator.sv")).set_top("ldo_regulator")
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        s.set_engine(fr.Engine.KINDUCTION).set_depth(5).select_property("p_vout_bounded_high")
+        self.assertEqual(s.engine, fr.Engine.KINDUCTION)
+        self.assertTrue(s.enable_coi)
+
+        report = s.prove()
+        self.assertTrue(report.all_proven)
+        res = report["p_vout_bounded_high"]
+        self.assertEqual(res.status, fr.CheckStatus.PROVEN)
+        self.assertTrue(res.proven)
+        self.assertEqual(res.induction_k, 1)
+
+        # Disabling COI and proving a failing property under k-induction still catches CEX
+        s.set_coi(False).select_property("p_always_pgood_when_en")
+        self.assertFalse(s.enable_coi)
+        fail_rep = s.prove()
+        self.assertFalse(fail_rep.all_passed)
+        self.assertFalse(fail_rep.all_proven)
+        self.assertEqual(fail_rep["p_always_pgood_when_en"].status, fr.CheckStatus.FAIL)
+        self.assertIsNotNone(fail_rep["p_always_pgood_when_en"].cex)
+
 
 if __name__ == "__main__":
     unittest.main()
