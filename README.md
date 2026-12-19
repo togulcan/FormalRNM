@@ -85,11 +85,12 @@ for res in report.results:
 ## Testing
 
 ```bash
-ctest --test-dir build -N                               # list suites
-ctest --test-dir build --output-on-failure -R "^unit:"  # run all unit tests
-./build/src/proverlib/unittest/proverlib_tests "[bmc]"  # direct Catch2 filter (TDD)
-PYTHONPATH=build/python python3 -m unittest discover -s src/pybindlib/unittest -v
+ctest --test-dir build --output-on-failure -j$(nproc)            # all tests
+ctest --test-dir build --output-on-failure -R "^(unit:|python:)" # unit tests only
+ctest --test-dir build --output-on-failure -R "regression:"      # regression tests only
 ```
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for library boundaries, direct Catch2 TDD filters, and writing new Tcl regressions.
 
 ## License
 
