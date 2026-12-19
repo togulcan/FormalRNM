@@ -21,3 +21,7 @@ target_link_libraries(e2e_regression_tests PRIVATE formalrnm::frontendlib
 target_compile_definitions(e2e_regression_tests PRIVATE ${FORMALRNM_TEST_DEFS})
 formalrnm_apply_warnings(e2e_regression_tests)
 add_test(NAME "regression: e2e" COMMAND e2e_regression_tests "[e2e]")
+
+if(FORMALRNM_ENABLE_TCL)
+  add_subdirectory(regression)
+endif()
