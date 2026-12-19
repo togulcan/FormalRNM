@@ -7,6 +7,8 @@ cmake-build-*/
 # Local toolchains / virtual environments
 .tools/
 .venv/
+__pycache__/
+*.pyc
 
 # CMake / Ninja / compiler artifacts
 CMakeFiles/

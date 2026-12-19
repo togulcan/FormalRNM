@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+//
+// Bounded Model Checking (BMC) engine backed by Z3 (QF_BV + QF_LRA).
+#pragma once
+
+#include "ir.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace formalrnm {
+
+struct BmcOptions {
+    uint32_t depth = 10;                 ///< Maximum unrolling depth (cycles 0..depth-1).
+    std::optional<std::string> property; ///< If set, check only the named assertion.
+    bool showMonitors = false;           ///< Include internal monitor signals in traces.
+};
+
+enum class CheckStatus : uint8_t {
+    Pass,    ///< UNSAT up to `depth`.
+    Fail,    ///< SAT: counterexample found at `failCycle`.
+    Unknown, ///< Solver returned unknown (e.g. timeout or nonlinear real arithmetic).
+};
+
+inline const char* toString(CheckStatus s) {
+    switch (s) {
+        case CheckStatus::Pass: return "PASS";
+        case CheckStatus::Fail: return "FAIL";
+        case CheckStatus::Unknown: return "UNKNOWN";
+    }
+    return "?";
+}
+
+/// Concrete typed signal value extracted from a Z3 counterexample model.
+/// Keeps exact bit-strings for BitVec and exact rational/decimal + double
+/// approximation for Real so VCD writers and Python bindings never need to
+/// re-parse formatted text.
+struct TraceValue {
+    ir::Sort::Kind kind = ir::Sort::Kind::BitVec;
+    std::string bits;     ///< MSB-first binary digits for BitVec (e.g. "1010").
+    std::string rational; ///< Exact Z3 rational or decimal text for Real (e.g. "121/50", "2.42").
+    double approx = 0.0;  ///< Floating-point approximation for Real (plotting / VCD).
+
+    static TraceValue bv(std::string msbFirstBits) {
+        TraceValue v;
+        v.kind = ir::Sort::Kind::BitVec;
+        v.bits = std::move(msbFirstBits);
+        return v;
+    }
+
+    static TraceValue real(std::string exactText, double approxVal) {
+        TraceValue v;
+        v.kind = ir::Sort::Kind::Real;
+        v.rational = std::move(exactText);
+        v.approx = approxVal;
+        return v;
+    }
+
+    bool isReal() const { return kind == ir::Sort::Kind::Real; }
+    bool isBV() const { return kind == ir::Sort::Kind::BitVec; }
+
+    /// Human-readable representation (e.g. "4'b1010" or "2.42").
+    std::string str() const {
+        if (isReal())
+            return rational;
+        return std::to_string(bits.size()) + "'b" + bits;
+    }
+
+    /// Parses bit-vector value into uint64_t (returns nullopt for Real or width > 64).
+    std::optional<uint64_t> asUint64() const {
+        if (!isBV() || bits.empty() || bits.size() > 64)
+            return std::nullopt;
+        uint64_t out = 0;
+        for (char c : bits) {
+            if (c != '0' && c != '1')
+                return std::nullopt;
+            out = (out << 1) | static_cast<uint64_t>(c - '0');
+        }
+        return out;
+    }
+};
+
+/// Signal values for a single cycle in a counterexample trace.
+struct TraceCycle {
+    uint32_t cycle = 0;
+    /// Indexed by `ir::SignalId`.
+    std::vector<TraceValue> values;
+};
+
+struct Counterexample {
+    uint32_t failCycle = 0;
+    std::vector<TraceCycle> cycles;
+};
+
+struct PropertyResult {
+    std::string name;
+    std::string location;
+    CheckStatus status = CheckStatus::Unknown;
+    std::optional<Counterexample> cex;
+    std::string detail;
+};
+
+struct BmcReport {
+    uint32_t depth = 0;
+    std::vector<PropertyResult> results;
+
+    bool allPassed() const {
+        for (const auto& r : results)
+            if (r.status != CheckStatus::Pass)
+                return false;
+        return true;
+    }
+};
+
+/// Runs bounded model checking on all (or selected) assertions in `ts`.
+BmcReport check(const ir::TransitionSystem& ts, const BmcOptions& options = {});
+
+/// Formats a counterexample as an aligned cycle-by-cycle text table.
+std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& cex,
+                        bool includeMonitors = false);
+
+/// Formats a complete BMC report (status lines + counterexample traces)
+/// consistently across CLI, Tcl, and Python interfaces.
+std::string formatReport(const ir::TransitionSystem& ts, const BmcReport& report,
+                         bool includeMonitors = false);
+
+} // namespace formalrnm

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "formalrnm"
+version = "0.1.0"
+description = "Bounded Model Checker for mixed-signal SystemVerilog Real Number Models (SV-RNM)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+plot = ["matplotlib>=3.7"]
+dev = ["pytest>=8.0"]
+
+[tool.scikit-build]
+cmake.version = ">=3.20"
+cmake.args = [
+  "-DFORMALRNM_BUILD_PYTHON=ON",
+  "-DFORMALRNM_BUILD_TESTS=OFF",
+]
+wheel.packages = ["src/pybindlib/formalrnm"]

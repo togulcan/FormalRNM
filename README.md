@@ -1,91 +1,94 @@
 # FormalRNM
 
-**FormalRNM** is an open-source Bounded Model Checker (BMC) for mixed-signal **SystemVerilog Real Number Modeling (SV-RNM)**, written in modern C++20.
-
-It combines:
-- **[slang](https://github.com/MikePopoloski/slang)** (`slang::slang`) as an IEEE 1800 SystemVerilog frontend (preprocessing, parsing, elaboration with `-DFORMAL`).
-- **[Z3](https://github.com/Z3Prover/z3)** (`z3++`) as the SMT backend—encoding digital RTL as Bit-Vectors (`QF_BV`) and analog `real` signals as Mathematical Reals (`QF_LRA`), connected through exact domain-bridge operators (`$itor`, `$rtoi`, comparators).
+**FormalRNM** is an open-source Bounded Model Checker (BMC) for mixed-signal **SystemVerilog Real Number Modeling (SV-RNM)** in C++20, using **[slang](https://github.com/MikePopoloski/slang)** (`-DFORMAL`) as the frontend and **[Z3](https://github.com/Z3Prover/z3)** (`QF_BV` + `QF_LRA`) as the SMT backend.
 
 ## Architecture
 
-FormalRNM is organized as a clean four-stage pipeline:
+Each library under `src/` owns its `include/` headers and `unittest/` suite:
 
 ```text
-  .sv sources (-DFORMAL)
-          │
-          ▼
-  ┌───────────────────┐
-  │  1. Frontend      │  slang::driver::Driver -> elaborated AST
-  │  (frontend.{h,c}) │
-  └─────────┬─────────┘
-            ▼
-  ┌───────────────────┐
-  │  2. Lowering      │  ASTVisitor -> flat mixed-domain ir::TransitionSystem
-  │  (ir.h, lower.*)  │  (BitVec + Real signals, next-state, init, assume/assert)
-  └─────────┬─────────┘
-            ▼
-  ┌───────────────────┐
-  │  3. BMC Engine    │  Unroll k cycles in Z3 (bv_const + real_const)
-  │  (bmc.{h,c})      │  Check properties -> PASS (UNSAT) / FAIL (SAT + CEX)
-  └─────────┬─────────┘
-            ▼
-  ┌───────────────────┐
-  │  4. Trace & CLI   │  Cycle-by-cycle counterexample table + optional VCD dump
-  │  (vcd.*, main.c)  │
-  └───────────────────┘
+        ┌──► frontendlib (slang) ──┐
+irlib ──┤                          ├──► sessionlib (TOML) ──┬──► pybindlib (nanobind)
+        └──► proverlib (Z3) ───────┘                        └──► tcllib (libtcl) ──► clilib ──► formalrnm
 ```
-
-### Repository Layout
-
-```text
-FormalRNM/
-├── CMakeLists.txt
-├── cmake/
-│   └── FindZ3Lib.cmake          # Locates Z3 via CMake config or Z3_ROOT
-├── include/formalrnm/
-│   ├── frontend.hpp             # slang elaboration wrapper (-DFORMAL)
-│   ├── ir.hpp                   # Mixed-domain transition system IR (BitVec + Real)
-│   ├── lower.hpp                # slang AST -> IR lowering interface
-│   ├── bmc.hpp                  # Z3 bounded model checker interface
-│   └── vcd.hpp                  # Counterexample VCD writer interface
-├── src/
-│   ├── frontend.cpp
-│   ├── ir.cpp
-│   ├── lower.cpp                # (Phase 1 implementation)
-│   ├── bmc.cpp                  # (Phase 1 implementation)
-│   ├── vcd.cpp                  # (Phase 1 implementation)
-│   └── main.cpp                 # CLI entry point
-├── examples/
-│   └── uvlo_monitor.sv          # Mixed-signal UVLO comparator + deglitcher benchmark
-├── tests/
-│   ├── CMakeLists.txt
-│   ├── smoke_test.cpp           # slang + Z3 toolchain smoke test
-│   └── data/smoke.sv
-└── .github/workflows/ci.yml
-```
-
-## Prerequisites
-
-- **C++20 compiler** (GCC 11+, Clang 14+, or MSVC 19.30+)
-- **CMake 3.20+** and **Ninja** (or Make)
-- **Z3 development libraries** (e.g., `sudo apt-get install libz3-dev` on Ubuntu/Debian, `brew install z3` on macOS, or set `-DZ3_ROOT=...`)
-- `slang` and `Catch2` are fetched automatically via CMake `FetchContent` if not already installed.
 
 ## Building
+
+**Requirements:** C++20 compiler, CMake 3.20+, Ninja (or Make), and `libz3-dev` (plus optional `tcl-dev` and `python3-dev`). `slang`, `tomlplusplus`, `nanobind`, and `Catch2` are fetched automatically if not installed.
 
 ```bash
 cmake -S . -B build -G Ninja
 cmake --build build -j
-ctest --test-dir build --output-on-failure
 ```
 
-If Z3 is installed in a non-standard prefix (such as a Python `z3-solver` wheel), pass `-DZ3_ROOT=/path/to/z3`.
+Key CMake options: `-DZ3_ROOT=<dir>`, `-DTCL_ROOT=<dir>`, `-DFORMALRNM_ENABLE_TCL=ON|OFF`, `-DFORMALRNM_BUILD_PYTHON=ON|OFF`, `-DFORMALRNM_BUILD_TESTS=ON|OFF`.
 
-## Quickstart (Target CLI)
+## Usage
+
+### Tcl Scripting & Shell
+
+Run a `.tcl` script (`formalrnm <file.tcl>`, `-f <file.tcl>`, or `run <file.tcl>`) or start the interactive REPL (`formalrnm shell` / `-i`):
 
 ```bash
-formalrnm check examples/uvlo_monitor.sv --depth 10
+formalrnm examples/uvlo_monitor.tcl
+formalrnm shell
+```
+
+Example script (`$script_dir` resolves to the script's directory; configuration between `elaborate` and `prove` preserves cached elaboration):
+
+```tcl
+read $script_dir/uvlo_monitor.sv
+elaborate -top uvlo_monitor
+set_depth 10
+prove -property p_reset_when_low -vcd uvlo_cex.vcd
+```
+
+| Command | Purpose |
+| :--- | :--- |
+| `read [-define M[=V]] [-incdir D] <files...>` | Stage SV sources (aliases: `analyze`, `read_sv`; Tcl I/O `read` is `::tcl::read`) |
+| `elaborate [-top M] [-param N=V]` | Elaborate with `-DFORMAL` and optional `-G` parameter overrides; returns top module name |
+| `set_top` / `set_param` / `add_define` / `add_include` | Update frontend options (invalidates elaboration) |
+| `set_depth <N>` / `select_property <P>` / `clear_property` / `set_show_monitors <bool>` | Configure BMC without re-elaborating |
+| `lower` / `dump_ir` | Lower AST to IR / print & return IR |
+| `prove [-depth N] [-property P] [-vcd F] [-show_monitors]` | Run BMC, print traces, return `PASS` or `FAIL` |
+| `write_vcd <file> [-property P]` | Export counterexample VCD (`1` if written, `0` otherwise) |
+| `get_state` / `get_top` / `reset` / `help` / `quit` | Inspect or reset the session |
+
+### CLI & TOML Jobs
+
+```bash
+formalrnm elaborate examples/uvlo_monitor.sv
 formalrnm check examples/uvlo_monitor.sv --depth 10 --vcd cex.vcd
+formalrnm run examples/uvlo_monitor.toml --depth 20 --property p_reset_when_low
+```
+
+Exit codes: `0` pass/ok, `1` assertion failed/unknown, `2` usage/parse/elaboration error.
+
+### Python (`nanobind`)
+
+```bash
+PYTHONPATH=build/python python3 examples/sweep_uvlo.py
+```
+
+```python
+import formalrnm as fr
+
+s = fr.Session().read("examples/uvlo_monitor.sv").set_top("uvlo_monitor")
+assert s.elaborate(), s.diagnostics
+report = s.set_depth(10).prove()
+for res in report.results:
+    if res.cex:
+        wf = fr.cex_to_waveforms(s.signal_names(), res.cex)
+        fr.plot_cex(wf, signals=["vdd", "comp_low", "uvlo_rst_n"], save_path="cex.png")
+```
+
+## Testing
+
+```bash
+ctest --test-dir build -N                               # list suites
+ctest --test-dir build --output-on-failure -R "^unit:"  # run all unit tests
+./build/src/proverlib/unittest/proverlib_tests "[bmc]"  # direct Catch2 filter (TDD)
+PYTHONPATH=build/python python3 -m unittest discover -s src/pybindlib/unittest -v
 ```
 
 ## License

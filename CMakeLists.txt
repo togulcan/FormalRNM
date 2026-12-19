@@ -22,11 +22,32 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(FORMALRNM_BUILD_TESTS "Build the FormalRNM test suite" ON)
+option(FORMALRNM_BUILD_PYTHON "Build Python bindings (nanobind)" ON)
+option(FORMALRNM_ENABLE_TCL "Enable Tcl scripting interface (libtcl)" ON)
 option(FORMALRNM_WERROR "Treat compiler warnings as errors" OFF)
+
+if(FORMALRNM_BUILD_PYTHON)
+  # Static libraries linked into the Python extension module must be PIC, and
+  # slang's mimalloc malloc-override is incompatible with dlopen'd Python modules.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  set(SLANG_USE_MIMALLOC OFF CACHE BOOL "" FORCE)
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(FetchContent)
+
+function(formalrnm_apply_warnings target)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic
+                                             -Wno-missing-field-initializers)
+    if(FORMALRNM_WERROR)
+      target_compile_options(${target} PRIVATE -Werror)
+    endif()
+  elseif(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive-)
+  endif()
+endfunction()
 
 # ---------------------------------------------------------------------------
 # Dependency: slang (IEEE 1800 SystemVerilog frontend)
@@ -55,48 +76,60 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Dependency: tomlplusplus (reused from slang if already populated)
+# ---------------------------------------------------------------------------
+if(NOT TARGET tomlplusplus::tomlplusplus)
+  find_package(tomlplusplus 3.4 CONFIG QUIET)
+  if(NOT tomlplusplus_FOUND)
+    FetchContent_Declare(
+      tomlplusplus
+      GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
+      GIT_TAG v3.4.0
+      GIT_SHALLOW ON
+      SYSTEM)
+    FetchContent_MakeAvailable(tomlplusplus)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Dependency: Z3 (SMT backend, C++ API)
 # ---------------------------------------------------------------------------
 find_package(Z3Lib REQUIRED) # cmake/FindZ3Lib.cmake -> target formalrnm::z3
 
 # ---------------------------------------------------------------------------
-# Core library
+# Dependency: Tcl (optional scripting & REPL layer)
 # ---------------------------------------------------------------------------
-add_library(
-  formalrnm_core
-  src/frontend.cpp
-  src/ir.cpp
-  src/lower.cpp
-  src/bmc.cpp
-  src/vcd.cpp)
-add_library(formalrnm::core ALIAS formalrnm_core)
-
-target_include_directories(
-  formalrnm_core PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(formalrnm_core PUBLIC slang::slang formalrnm::z3)
-target_compile_features(formalrnm_core PUBLIC cxx_std_20)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(formalrnm_core PRIVATE -Wall -Wextra -Wpedantic)
-  if(FORMALRNM_WERROR)
-    target_compile_options(formalrnm_core PRIVATE -Werror)
-  endif()
-elseif(MSVC)
-  target_compile_options(formalrnm_core PRIVATE /W4 /permissive-)
+if(FORMALRNM_ENABLE_TCL)
+  find_package(TclLib REQUIRED) # cmake/FindTclLib.cmake -> target formalrnm::tcl
 endif()
 
 # ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-add_executable(formalrnm src/main.cpp)
-target_link_libraries(formalrnm PRIVATE formalrnm::core)
-
-install(TARGETS formalrnm RUNTIME DESTINATION bin)
-
-# ---------------------------------------------------------------------------
-# Tests
+# Dependency: Catch2 v3 (for per-library unit tests and integration tests)
 # ---------------------------------------------------------------------------
 if(FORMALRNM_BUILD_TESTS)
   enable_testing()
+  find_package(Catch2 3 CONFIG QUIET)
+  if(NOT Catch2_FOUND)
+    FetchContent_Declare(
+      Catch2
+      GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+      GIT_TAG v3.16.1
+      GIT_SHALLOW ON
+      SYSTEM)
+    FetchContent_MakeAvailable(Catch2)
+    list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
+  endif()
+  include(Catch)
+endif()
+
+# ---------------------------------------------------------------------------
+# Libraries, Python bindings & CLI
+# ---------------------------------------------------------------------------
+add_subdirectory(src)
+
+# ---------------------------------------------------------------------------
+# Integration & regression tests
+# ---------------------------------------------------------------------------
+if(FORMALRNM_BUILD_TESTS)
   add_subdirectory(tests)
 endif()

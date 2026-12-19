@@ -1,0 +1,13 @@
+# Declarative FormalRNM job configuration for the UVLO monitor benchmark.
+# Run with: formalrnm run examples/uvlo_monitor.toml
+
+[design]
+files = ["uvlo_monitor.sv"]
+top = "uvlo_monitor"
+
+[bmc]
+depth = 10
+show_monitors = false
+
+[output]
+dump_ir = false

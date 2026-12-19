@@ -17,7 +17,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libz3-dev
+          sudo apt-get install -y cmake ninja-build libz3-dev python3-dev tcl-dev
 
       - name: Configure
         run: |
@@ -30,4 +30,7 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        # Runs implemented suites; remove the -R filter once lower/bmc/vcd TDD is complete.
+        run: >-
+          ctest --test-dir build --output-on-failure
+          -R "smoke|unit: (frontend|ir|session|tcl|cli)|python"

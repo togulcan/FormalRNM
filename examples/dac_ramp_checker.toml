@@ -1,0 +1,13 @@
+# Declarative FormalRNM job configuration for the 4-bit DAC ramp benchmark.
+# Run with: formalrnm run examples/dac_ramp_checker.toml
+
+[design]
+files = ["dac_ramp_checker.sv"]
+top = "dac_ramp_checker"
+
+[bmc]
+depth = 15
+show_monitors = false
+
+[output]
+dump_ir = false

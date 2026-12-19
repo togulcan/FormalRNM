@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for FormalRNM Python (nanobind) bindings."""
+
+import os
+from pathlib import Path
+import unittest
+
+import formalrnm as fr
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+EXAMPLES_DIR = Path(os.environ.get("FORMALRNM_EXAMPLES_DIR", REPO_ROOT / "examples"))
+
+
+class TestFormalRnmPythonBindings(unittest.TestCase):
+    def test_module_metadata(self):
+        self.assertTrue(isinstance(fr.__version__, str))
+        self.assertTrue(len(fr.__version__) > 0)
+
+    def test_session_staged_read_and_elaborate(self):
+        s = fr.Session()
+        self.assertEqual(s.state, fr.SessionState.EMPTY)
+        self.assertIsNone(s.top_module)
+
+        # Fluent chaining
+        ret = s.read(str(EXAMPLES_DIR / "uvlo_monitor.sv")).set_top("uvlo_monitor")
+        self.assertIs(ret, s)
+
+        ok = s.elaborate()
+        self.assertTrue(ok, msg=s.diagnostics)
+        self.assertEqual(s.state, fr.SessionState.ELABORATED)
+        self.assertEqual(s.top_module, "uvlo_monitor")
+
+        # BMC option changes keep cached elaboration intact
+        s.set_depth(25).select_property("p_reset_when_low").set_show_monitors(True)
+        self.assertEqual(s.state, fr.SessionState.ELABORATED)
+        self.assertEqual(s.depth, 25)
+        self.assertEqual(s.selected_property, "p_reset_when_low")
+        self.assertTrue(s.show_monitors)
+
+        s.clear_property_selection()
+        self.assertIsNone(s.selected_property)
+
+        # Frontend mutation invalidates elaboration
+        s.set_param("V_OFFSET", 0.03)
+        self.assertEqual(s.state, fr.SessionState.EMPTY)
+        self.assertEqual(s.params, {"V_OFFSET": "0.03"})
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        s.add_define("EXTRA=1")
+        self.assertEqual(s.state, fr.SessionState.EMPTY)
+        self.assertIsNone(s.top_module)
+        self.assertEqual(s.defines, ["EXTRA=1"])
+
+        # Re-elaborate cleanly
+        self.assertTrue(s.elaborate())
+        self.assertEqual(s.top_module, "uvlo_monitor")
+
+        s.reset()
+        self.assertEqual(s.state, fr.SessionState.EMPTY)
+        self.assertEqual(s.files, [])
+
+    def test_session_elaborate_failure(self):
+        s = fr.Session()
+        s.read("/nonexistent/does_not_exist.sv")
+        self.assertFalse(s.elaborate())
+        self.assertEqual(s.state, fr.SessionState.EMPTY)
+        self.assertTrue(len(s.diagnostics) > 0)
+
+    def test_load_job_and_parse_toml(self):
+        job = fr.load_job(str(EXAMPLES_DIR / "uvlo_monitor.toml"))
+        self.assertEqual(job.top, "uvlo_monitor")
+        self.assertEqual(job.depth, 10)
+        self.assertEqual(len(job.files), 1)
+
+        s = fr.Session()
+        s.apply_job(job)
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+        self.assertEqual(s.top_module, "uvlo_monitor")
+
+        parsed = fr.parse_job_toml(
+            """
+            [design]
+            files = ["dut.sv"]
+            top = "dut"
+            defines = ["W=8"]
+
+            [bmc]
+            depth = 12
+            property = "p_ok"
+            """,
+            base_dir="/proj",
+        )
+        self.assertEqual(parsed.files, ["/proj/dut.sv"])
+        self.assertEqual(parsed.top, "dut")
+        self.assertEqual(parsed.defines, ["W=8"])
+        self.assertEqual(parsed.depth, 12)
+        self.assertEqual(parsed.property, "p_ok")
+
+        with self.assertRaises(RuntimeError):
+            fr.parse_job_toml("[design]\nfiles = []\n")
+
+    def test_parse_sv_value(self):
+        self.assertEqual(fr.parse_sv_value("1'b0"), 0)
+        self.assertEqual(fr.parse_sv_value("1'b1"), 1)
+        self.assertEqual(fr.parse_sv_value("4'b1010"), 10)
+        self.assertEqual(fr.parse_sv_value("8'hff"), 255)
+        self.assertEqual(fr.parse_sv_value("8'd42"), 42)
+        self.assertAlmostEqual(fr.parse_sv_value("2.42"), 2.42)
+        self.assertAlmostEqual(fr.parse_sv_value("-0.05"), -0.05)
+        self.assertAlmostEqual(fr.parse_sv_value("121/50"), 2.42)
+        self.assertEqual(fr.parse_sv_value("x"), "x")
+
+    def test_cex_to_waveforms(self):
+        cex = fr.Counterexample(
+            fail_cycle=2,
+            cycles=[
+                fr.TraceCycle(
+                    0,
+                    [
+                        fr.TraceValue.real("2.50", 2.50),
+                        fr.TraceValue.bv("0"),
+                        fr.TraceValue.bv("1"),
+                    ],
+                ),
+                fr.TraceCycle(
+                    1,
+                    [
+                        fr.TraceValue.real("2.465", 2.465),
+                        fr.TraceValue.bv("1"),
+                        fr.TraceValue.bv("1"),
+                    ],
+                ),
+                fr.TraceCycle(
+                    2,
+                    [
+                        fr.TraceValue.real("493/200", 2.465),
+                        fr.TraceValue.bv("1"),
+                        fr.TraceValue.bv("0"),
+                    ],
+                ),
+            ],
+        )
+        self.assertEqual(len(cex), 3)
+        wf = fr.cex_to_waveforms(["vdd", "comp_low", "uvlo_rst_n"], cex)
+        self.assertEqual(wf["cycle"], [0, 1, 2])
+        self.assertEqual(wf["comp_low"], [0, 1, 1])
+        self.assertEqual(wf["uvlo_rst_n"], [1, 1, 0])
+        self.assertAlmostEqual(wf["vdd"][0], 2.50)
+        self.assertAlmostEqual(wf["vdd"][1], 2.465)
+        self.assertAlmostEqual(wf["vdd"][2], 2.465)
+
+        raw_wf = fr.cex_to_waveforms(
+            ["vdd", "comp_low", "uvlo_rst_n"], cex, parse_numbers=False
+        )
+        self.assertEqual(raw_wf["vdd"][2], "493/200")
+        self.assertEqual(raw_wf["comp_low"][1], "1'b1")
+
+
+if __name__ == "__main__":
+    unittest.main()

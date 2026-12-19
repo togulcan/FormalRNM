@@ -2,20 +2,26 @@
 // End-to-end regression suite running elaborate -> lower -> check across
 // every benchmark in examples/.
 
-#include "formalrnm/bmc.hpp"
-#include "formalrnm/frontend.hpp"
-#include "formalrnm/lower.hpp"
-#include "formalrnm/vcd.hpp"
-#include "test_helpers.hpp"
+#include "bmc.hpp"
+#include "frontend.hpp"
+#include "lower.hpp"
+#include "vcd.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <sstream>
 
 using namespace formalrnm;
-using namespace formalrnm::test;
 
 namespace {
+
+const PropertyResult* findResult(const BmcReport& report, const std::string& name) {
+    for (const auto& r : report.results) {
+        if (r.name == name)
+            return &r;
+    }
+    return nullptr;
+}
 
 BmcReport runExample(const std::string& filename, BmcOptions opts = {.depth = 10}) {
     auto elab = elaborate({.files = {std::string(FORMALRNM_EXAMPLES_DIR) + "/" + filename}});
@@ -31,15 +37,22 @@ TEST_CASE("regression: uvlo_monitor.sv", "[e2e][regression][uvlo]") {
     auto report = runExample("uvlo_monitor.sv", {.depth = 10});
 
     auto* pPass = findResult(report, "p_reset_when_low");
+    auto* pHyst = findResult(report, "p_hysteresis_holds");
     auto* pFail = findResult(report, "p_no_glitch_reset");
     REQUIRE(pPass != nullptr);
+    REQUIRE(pHyst != nullptr);
     REQUIRE(pFail != nullptr);
 
     CHECK(pPass->status == CheckStatus::Pass);
     CHECK_FALSE(pPass->cex.has_value());
 
+    CHECK(pHyst->status == CheckStatus::Pass);
+    CHECK_FALSE(pHyst->cex.has_value());
+
     CHECK(pFail->status == CheckStatus::Fail);
     REQUIRE(pFail->cex.has_value());
+    // Must slew down from 3.3 V and pass through the 2-cycle deglitcher (not cycle 0).
+    CHECK(pFail->cex->failCycle >= 4);
     CHECK_FALSE(pFail->cex->cycles.empty());
 }
 
