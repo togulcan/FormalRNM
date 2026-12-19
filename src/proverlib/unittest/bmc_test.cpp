@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for the Z3-backed Bounded Model Checker (QF_BV + QF_LRA).
-// Builds ir::TransitionSystem directly so BMC can be TDD'd independently of lowering.
+// Comprehensive unit tests for the Z3-backed Bounded Model Checker (QF_BV + QF_LRA).
+// Builds ir::TransitionSystem directly so the prover/disprover can be heavily
+// tested and TDD'd completely independently of slang lowering.
 
 #include "bmc.hpp"
 #include "ir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <string>
 
 using namespace formalrnm;
 using namespace formalrnm::ir;
@@ -21,6 +25,10 @@ const PropertyResult* findResult(const BmcReport& report, const std::string& nam
 }
 
 } // namespace
+
+// ===========================================================================
+// 1. Bit-Vector (QF_BV) combinational & arithmetic prover/disprover tests
+// ===========================================================================
 
 TEST_CASE("BMC checks combinational BitVec invariants and violations", "[bmc][bv]") {
     TransitionSystem ts;
@@ -60,10 +68,196 @@ TEST_CASE("BMC checks combinational BitVec invariants and violations", "[bmc][bv
     CHECK(rFail->status == CheckStatus::Fail);
     REQUIRE(rFail->cex.has_value());
     CHECK(rFail->cex->failCycle == 0);
-    CHECK(rFail->cex->cycles.size() == 1);
+    REQUIRE(rFail->cex->cycles.size() == 1);
+    REQUIRE(rFail->cex->cycles[0].values.size() > idX);
+    CHECK(rFail->cex->cycles[0].values[idX].asUint64() == 7);
 }
 
-TEST_CASE("BMC unrolls sequential BitVec counter to exact failure cycle", "[bmc][bv]") {
+TEST_CASE("BMC verifies bitwise, unary, reduction, and De Morgan laws", "[bmc][bv]") {
+    TransitionSystem ts;
+    ts.top = "bv_bitwise";
+
+    auto idA = ts.addSignal({.name = "a", .sort = Sort::bv(8), .kind = SignalKind::Input});
+    auto idB = ts.addSignal({.name = "b", .sort = Sort::bv(8), .kind = SignalKind::Input});
+    auto a = ts.ref(idA);
+    auto b = ts.ref(idB);
+
+    // De Morgan: ~(a & b) == (~a | ~b)  [PASS]
+    auto lhs = mkExpr(Op::BitNot, Sort::bv(8), {mkExpr(Op::BitAnd, Sort::bv(8), {a, b})});
+    auto rhs = mkExpr(Op::BitOr, Sort::bv(8),
+                      {mkExpr(Op::BitNot, Sort::bv(8), {a}), mkExpr(Op::BitNot, Sort::bv(8), {b})});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_demorgan",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {lhs, rhs}),
+        .enable = mkTrue(),
+    });
+
+    // Two's complement: -a == (~a + 1)  [PASS]
+    auto negA = mkExpr(Op::Neg, Sort::bv(8), {a});
+    auto invPlus1 = mkExpr(Op::Add, Sort::bv(8), {mkExpr(Op::BitNot, Sort::bv(8), {a}), mkBV(1, 8)});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_twos_complement",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {negA, invPlus1}),
+        .enable = mkTrue(),
+    });
+
+    // Reduction operators: (&a) -> (|a), and (^a) == 0 when a == 8'b1100_0011  [PASS]
+    auto redAnd = mkExpr(Op::RedAnd, Sort::boolean(), {a});
+    auto redOr = mkExpr(Op::RedOr, Sort::boolean(), {a});
+    auto redXor = mkExpr(Op::RedXor, Sort::boolean(), {a});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_red_and_implies_or",
+        .cond = mkImplies(redAnd, redOr),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_red_xor_even_parity",
+        .cond = mkImplies(mkExpr(Op::Eq, Sort::boolean(), {a, mkBV(0b11000011, 8)}),
+                          mkNot(redXor)),
+        .enable = mkTrue(),
+    });
+
+    // False claim: (a ^ b) == (a | b)  [FAIL when a & b != 0]
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_xor_eq_or_false",
+        .cond = mkExpr(Op::Eq, Sort::boolean(),
+                       {mkExpr(Op::BitXor, Sort::bv(8), {a, b}),
+                        mkExpr(Op::BitOr, Sort::bv(8), {a, b})}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    CHECK(findResult(report, "p_demorgan")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_twos_complement")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_red_and_implies_or")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_red_xor_even_parity")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_xor_eq_or_false")->status == CheckStatus::Fail);
+}
+
+TEST_CASE("BMC catches BitVec overflow wrap-around and verifies mul/div/mod", "[bmc][bv]") {
+    TransitionSystem ts;
+    ts.top = "bv_arith";
+
+    auto idA = ts.addSignal({.name = "a", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    auto idB = ts.addSignal({.name = "b", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    auto a = ts.ref(idA);
+    auto b = ts.ref(idB);
+
+    // Modular identity: ((a + b) - b) == a  [PASS]
+    auto sum = mkExpr(Op::Add, Sort::bv(4), {a, b});
+    auto diff = mkExpr(Op::Sub, Sort::bv(4), {sum, b});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_add_sub_cancel",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {diff, a}),
+        .enable = mkTrue(),
+    });
+
+    // Overflow bug: a + 1 > a fails when a == 15 (wraps to 0)  [FAIL]
+    auto plus1 = mkExpr(Op::Add, Sort::bv(4), {a, mkBV(1, 4)});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_no_overflow_bug",
+        .cond = mkExpr(Op::Gt, Sort::boolean(), {plus1, a}),
+        .enable = mkTrue(),
+    });
+
+    // Euclidean division for nonzero divisor: (a / 3) * 3 + (a % 3) == a  [PASS]
+    auto three = mkBV(3, 4);
+    auto q = mkExpr(Op::Div, Sort::bv(4), {a, three});
+    auto r = mkExpr(Op::Mod, Sort::bv(4), {a, three});
+    auto recon = mkExpr(Op::Add, Sort::bv(4), {mkExpr(Op::Mul, Sort::bv(4), {q, three}), r});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_div_mod_identity",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {recon, a}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    CHECK(findResult(report, "p_add_sub_cancel")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_div_mod_identity")->status == CheckStatus::Pass);
+
+    auto* rOv = findResult(report, "p_no_overflow_bug");
+    REQUIRE(rOv != nullptr);
+    CHECK(rOv->status == CheckStatus::Fail);
+    REQUIRE(rOv->cex.has_value());
+    CHECK(rOv->cex->cycles[0].values[idA].asUint64() == 15);
+}
+
+TEST_CASE("BMC verifies shifts (Shl, LShr, AShr) and structural ops (Extract, Concat, ZExt, SExt)",
+          "[bmc][bv]") {
+    TransitionSystem ts;
+    ts.top = "bv_struct";
+
+    auto idU = ts.addSignal({.name = "u", .sort = Sort::bv(8, false), .kind = SignalKind::Input});
+    auto idS = ts.addSignal({.name = "s", .sort = Sort::bv(4, true), .kind = SignalKind::Input});
+    auto u = ts.ref(idU);
+    auto s = ts.ref(idS);
+
+    // Concat + Extract round-trip: {u[3:0], u[7:4]}[7:4] == u[3:0]  [PASS]
+    auto lo = mkExtract(u, 3, 0);
+    auto hi = mkExtract(u, 7, 4);
+    auto swapped = mkExpr(Op::Concat, Sort::bv(8), {lo, hi});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_concat_extract",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {mkExtract(swapped, 7, 4), lo}),
+        .enable = mkTrue(),
+    });
+
+    // Logical shift right vs left: (u << 4) >> 4 == {4'b0, u[3:0]}  [PASS]
+    auto shl4 = mkExpr(Op::Shl, Sort::bv(8), {u, mkBV(4, 8)});
+    auto lshr4 = mkExpr(Op::LShr, Sort::bv(8), {shl4, mkBV(4, 8)});
+    auto zextLo = mkExpr(Op::ZExt, Sort::bv(8), {lo});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_shl_lshr_zext",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {lshr4, zextLo}),
+        .enable = mkTrue(),
+    });
+
+    // Arithmetic right shift preserves sign: sbv4(-4) >>> 1 == sbv4(-2)  [PASS]
+    auto ashrNeg = mkExpr(Op::AShr, Sort::bv(4, true), {mkBV(0b1100, 4, true), mkBV(1, 4, true)});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_ashr_neg",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ashrNeg, mkBV(0b1110, 4, true)}),
+        .enable = mkTrue(),
+    });
+
+    // Sign-extension vs zero-extension agree ONLY for non-negative values:
+    // SExt<8>(s) == ZExt<8>(s)  [FAIL when s < 0]
+    auto sext8 = mkExpr(Op::SExt, Sort::bv(8, true), {s});
+    auto zext8 = mkExpr(Op::ZExt, Sort::bv(8, false), {s});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_sext_preserves_sign",
+        .cond = mkImplies(mkExpr(Op::Lt, Sort::boolean(), {s, mkBV(0, 4, true)}),
+                          mkExpr(Op::Lt, Sort::boolean(), {sext8, mkBV(0, 8, true)})),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_sext_eq_zext_false",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {sext8, zext8}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    CHECK(findResult(report, "p_concat_extract")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_shl_lshr_zext")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_ashr_neg")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_sext_preserves_sign")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_sext_eq_zext_false")->status == CheckStatus::Fail);
+}
+
+TEST_CASE("BMC unrolls sequential BitVec counter and finds shortest failure cycle", "[bmc][bv]") {
     TransitionSystem ts;
     ts.top = "counter";
 
@@ -72,7 +266,7 @@ TEST_CASE("BMC unrolls sequential BitVec counter to exact failure cycle", "[bmc]
     ts.signals[idCnt].init = mkBV(0, 4);
     ts.signals[idCnt].next = mkExpr(Op::Add, Sort::bv(4), {ts.ref(idCnt), mkBV(1, 4)});
 
-    // Assert cnt < 4 (holds for cycles 0,1,2,3; fails at cycle 4).
+    // Assert cnt < 4 (holds for cycles 0,1,2,3; fails at cycles 4,5,6,...).
     ts.properties.push_back({
         .kind = Property::Kind::Assert,
         .name = "p_lt_4",
@@ -87,13 +281,17 @@ TEST_CASE("BMC unrolls sequential BitVec counter to exact failure cycle", "[bmc]
         CHECK(report.allPassed());
     }
 
-    SECTION("depth 6 fails at exact cycle 4") {
-        auto report = check(ts, {.depth = 6});
+    SECTION("depth 10 must report the earliest failure at exact cycle 4") {
+        auto report = check(ts, {.depth = 10});
         REQUIRE(report.results.size() == 1);
         CHECK(report.results[0].status == CheckStatus::Fail);
         REQUIRE(report.results[0].cex.has_value());
         CHECK(report.results[0].cex->failCycle == 4);
-        CHECK(report.results[0].cex->cycles.size() == 5);
+        REQUIRE(report.results[0].cex->cycles.size() == 5);
+        for (uint32_t k = 0; k <= 4; ++k) {
+            CHECK(report.results[0].cex->cycles[k].cycle == k);
+            CHECK(report.results[0].cex->cycles[k].values[idCnt].asUint64() == k);
+        }
     }
 }
 
@@ -101,7 +299,6 @@ TEST_CASE("BMC respects signed vs unsigned BitVec comparisons", "[bmc][bv]") {
     TransitionSystem ts;
     ts.top = "signed_cmp";
 
-    // 4-bit signed value 4'b1111 (-1) is < 0, whereas unsigned 4'b1111 (15) is > 0.
     auto sNegOne = mkBV(0b1111, 4, /*isSigned=*/true);
     auto sZero = mkBV(0, 4, /*isSigned=*/true);
     auto uFifteen = mkBV(0b1111, 4, /*isSigned=*/false);
@@ -122,6 +319,73 @@ TEST_CASE("BMC respects signed vs unsigned BitVec comparisons", "[bmc][bv]") {
 
     auto report = check(ts, {.depth = 1});
     CHECK(report.allPassed());
+}
+
+// ===========================================================================
+// 2. Exact Mathematical Real (QF_LRA) prover/disprover tests
+// ===========================================================================
+
+TEST_CASE("BMC uses exact rational Real arithmetic (no IEEE-754 rounding error)", "[bmc][real]") {
+    TransitionSystem ts;
+    ts.top = "exact_reals";
+
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::real(), .kind = SignalKind::Input});
+    auto x = ts.ref(idX);
+
+    // 0.1 + 0.2 == 0.3  (exact in QF_LRA; fails in binary floating point!)  [PASS]
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_decimal_exact",
+        .cond = mkExpr(Op::Eq, Sort::boolean(),
+                       {mkExpr(Op::Add, Sort::real(), {mkReal("0.1"), mkReal("0.2")}),
+                        mkReal("0.3")}),
+        .enable = mkTrue(),
+    });
+
+    // 1/3 + 1/3 + 1/3 == 1  [PASS]
+    auto third = mkReal("1/3");
+    auto sumThirds =
+        mkExpr(Op::Add, Sort::real(), {mkExpr(Op::Add, Sort::real(), {third, third}), third});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_rationals_exact",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {sumThirds, mkReal("1")}),
+        .enable = mkTrue(),
+    });
+
+    // Dense reals: assume 0 < x < 1; x >= 0.0001 must FAIL (Z3 picks e.g. 1/20000)!
+    ts.properties.push_back({
+        .kind = Property::Kind::Assume,
+        .name = "a_open_unit",
+        .cond = mkAnd(mkExpr(Op::Gt, Sort::boolean(), {x, mkReal("0")}),
+                      mkExpr(Op::Lt, Sort::boolean(), {x, mkReal("1")})),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_strict_gt_zero",
+        .cond = mkExpr(Op::Ne, Sort::boolean(), {x, mkReal("0")}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_dense_real_counterexample",
+        .cond = mkExpr(Op::Ge, Sort::boolean(), {x, mkReal("0.0001")}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    CHECK(findResult(report, "p_decimal_exact")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_rationals_exact")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_strict_gt_zero")->status == CheckStatus::Pass);
+
+    auto* rDense = findResult(report, "p_dense_real_counterexample");
+    REQUIRE(rDense != nullptr);
+    CHECK(rDense->status == CheckStatus::Fail);
+    REQUIRE(rDense->cex.has_value());
+    double witness = rDense->cex->cycles[0].values[idX].approx;
+    CHECK(witness > 0.0);
+    CHECK(witness < 0.0001);
 }
 
 TEST_CASE("BMC solves linear Real arithmetic with slew-rate dynamics", "[bmc][real]") {
@@ -169,14 +433,21 @@ TEST_CASE("BMC solves linear Real arithmetic with slew-rate dynamics", "[bmc][re
     CHECK(rFail->status == CheckStatus::Fail);
     REQUIRE(rFail->cex.has_value());
     CHECK(rFail->cex->failCycle == 3);
+    CHECK(rFail->cex->cycles[3].values[idV].approx >= 1.25);
 }
 
-TEST_CASE("BMC solves mixed BitVec + Real domain bridge ($itor)", "[bmc][mixed]") {
+// ===========================================================================
+// 3. Mixed-domain bridges ($itor, $rtoi, rounding)
+// ===========================================================================
+
+TEST_CASE("BMC solves mixed BitVec + Real domain bridge ($itor unsigned & signed)", "[bmc][mixed]") {
     TransitionSystem ts;
     ts.top = "mixed_dac";
 
-    auto idCode = ts.addSignal({.name = "code", .sort = Sort::bv(4), .kind = SignalKind::Input, .isTopPort = true});
+    auto idCode = ts.addSignal({.name = "code", .sort = Sort::bv(4, false), .kind = SignalKind::Input, .isTopPort = true});
+    auto idSCode = ts.addSignal({.name = "scode", .sort = Sort::bv(4, true), .kind = SignalKind::Input});
     auto idVout = ts.addSignal({.name = "vout", .sort = Sort::real(), .kind = SignalKind::Wire, .isTopPort = true});
+    auto idVSigned = ts.addSignal({.name = "vsigned", .sort = Sort::real(), .kind = SignalKind::Wire});
 
     // vout = $itor(code) * 0.1 + 0.05
     auto codeReal = mkExpr(Op::IntToReal, Sort::real(), {ts.ref(idCode)});
@@ -184,7 +455,10 @@ TEST_CASE("BMC solves mixed BitVec + Real domain bridge ($itor)", "[bmc][mixed]"
         Op::Add, Sort::real(),
         {mkExpr(Op::Mul, Sort::real(), {codeReal, mkReal("0.1")}), mkReal("0.05")});
 
-    // Assert: (vout > 1.0) -> (code >= 10)  [PASS]
+    // vsigned = $itor(scode)  (in [-8.0, +7.0])
+    ts.signals[idVSigned].def = mkExpr(Op::IntToReal, Sort::real(), {ts.ref(idSCode)});
+
+    // (vout > 1.0) -> (code >= 10)  [PASS]
     ts.properties.push_back({
         .kind = Property::Kind::Assert,
         .name = "p_threshold_exact",
@@ -193,7 +467,7 @@ TEST_CASE("BMC solves mixed BitVec + Real domain bridge ($itor)", "[bmc][mixed]"
         .enable = mkTrue(),
     });
 
-    // Assert: (vout > 1.0) -> (code >= 11)  [FAIL when code == 10, vout == 1.05]
+    // (vout > 1.0) -> (code >= 11)  [FAIL when code == 10, vout == 1.05]
     ts.properties.push_back({
         .kind = Property::Kind::Assert,
         .name = "p_threshold_off_by_one",
@@ -202,12 +476,238 @@ TEST_CASE("BMC solves mixed BitVec + Real domain bridge ($itor)", "[bmc][mixed]"
         .enable = mkTrue(),
     });
 
-    auto report = check(ts, {.depth = 1});
-    REQUIRE(findResult(report, "p_threshold_exact") != nullptr);
-    REQUIRE(findResult(report, "p_threshold_off_by_one") != nullptr);
+    // Signed $itor bounds: -8.0 <= vsigned <= 7.0  [PASS]
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_signed_itor_bounds",
+        .cond = mkAnd(mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idVSigned), mkReal("-8.0")}),
+                      mkExpr(Op::Le, Sort::boolean(), {ts.ref(idVSigned), mkReal("7.0")})),
+        .enable = mkTrue(),
+    });
 
+    // Signed $itor negative witness: vsigned >= -7.0  [FAIL when scode == -8]
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_signed_itor_neg_witness",
+        .cond = mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idVSigned), mkReal("-7.0")}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
     CHECK(findResult(report, "p_threshold_exact")->status == CheckStatus::Pass);
-    CHECK(findResult(report, "p_threshold_off_by_one")->status == CheckStatus::Fail);
+    CHECK(findResult(report, "p_signed_itor_bounds")->status == CheckStatus::Pass);
+
+    auto* rOff = findResult(report, "p_threshold_off_by_one");
+    REQUIRE(rOff != nullptr);
+    CHECK(rOff->status == CheckStatus::Fail);
+    REQUIRE(rOff->cex.has_value());
+    CHECK(rOff->cex->cycles[0].values[idCode].asUint64() == 10);
+    CHECK(std::abs(rOff->cex->cycles[0].values[idVout].approx - 1.05) < 1e-9);
+
+    CHECK(findResult(report, "p_signed_itor_neg_witness")->status == CheckStatus::Fail);
+}
+
+TEST_CASE("BMC encodes $rtoi (truncate toward zero) and RealToIntRound (half away from zero)",
+          "[bmc][mixed]") {
+    TransitionSystem ts;
+    ts.top = "real_to_int";
+
+    // Positive truncation: $rtoi(2.9) == 2  [PASS], $rtoi(2.9) == 3  [FAIL]
+    auto tPos = mkExpr(Op::RealToIntTrunc, Sort::bv(8, true), {mkReal("2.9")});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_trunc_pos",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {tPos, mkBV(2, 8, true)}),
+        .enable = mkTrue(),
+    });
+
+    // Negative truncation TOWARD ZERO (NOT floor!): $rtoi(-2.9) == -2  [PASS], != -3  [FAIL]
+    auto tNeg = mkExpr(Op::RealToIntTrunc, Sort::bv(8, true), {mkReal("-2.9")});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_trunc_neg_toward_zero",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {tNeg, mkBV(static_cast<uint64_t>(-2), 8, true)}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_trunc_neg_is_not_floor",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {tNeg, mkBV(static_cast<uint64_t>(-3), 8, true)}),
+        .enable = mkTrue(),
+    });
+
+    // Rounding half away from zero: round(2.5) == 3, round(-2.5) == -3, round(-2.4) == -2  [PASS]
+    auto rPosHalf = mkExpr(Op::RealToIntRound, Sort::bv(8, true), {mkReal("2.5")});
+    auto rNegHalf = mkExpr(Op::RealToIntRound, Sort::bv(8, true), {mkReal("-2.5")});
+    auto rNegLow = mkExpr(Op::RealToIntRound, Sort::bv(8, true), {mkReal("-2.4")});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_round_half_away_from_zero",
+        .cond = mkAnd(
+            mkExpr(Op::Eq, Sort::boolean(), {rPosHalf, mkBV(3, 8, true)}),
+            mkAnd(mkExpr(Op::Eq, Sort::boolean(),
+                         {rNegHalf, mkBV(static_cast<uint64_t>(-3), 8, true)}),
+                  mkExpr(Op::Eq, Sort::boolean(),
+                         {rNegLow, mkBV(static_cast<uint64_t>(-2), 8, true)}))),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    CHECK(findResult(report, "p_trunc_pos")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_trunc_neg_toward_zero")->status == CheckStatus::Pass);
+    CHECK(findResult(report, "p_trunc_neg_is_not_floor")->status == CheckStatus::Fail);
+    CHECK(findResult(report, "p_round_half_away_from_zero")->status == CheckStatus::Pass);
+}
+
+// ===========================================================================
+// 4. Transition system semantics, DAG memoization & solver isolation
+// ===========================================================================
+
+TEST_CASE("BMC treats null State::init as unconstrained and null State::next as hold", "[bmc]") {
+    TransitionSystem ts;
+    ts.top = "init_and_hold";
+
+    // Unconstrained initial state holding its value across cycles.
+    auto idFree = ts.addSignal({.name = "free_reg", .sort = Sort::bv(4), .kind = SignalKind::State});
+    // init == nullptr (free at cycle 0), next == nullptr (implicit hold)
+
+    // Initialized state holding value 4'd9 across cycles.
+    auto idFixed = ts.addSignal({.name = "fixed_reg", .sort = Sort::bv(4), .kind = SignalKind::State});
+    ts.signals[idFixed].init = mkBV(9, 4);
+    // next == nullptr (implicit hold)
+
+    // fixed_reg == 9 always HOLDS.
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_fixed_holds",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idFixed), mkBV(9, 4)}),
+        .enable = mkTrue(),
+    });
+
+    // free_reg == 0 MUST FAIL at cycle 0 (prover must not secretly zero-initialize!).
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_free_not_zero_init",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idFree), mkBV(0, 4)}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 4});
+    CHECK(findResult(report, "p_fixed_holds")->status == CheckStatus::Pass);
+    auto* rFree = findResult(report, "p_free_not_zero_init");
+    REQUIRE(rFree != nullptr);
+    CHECK(rFree->status == CheckStatus::Fail);
+    REQUIRE(rFree->cex.has_value());
+    CHECK(rFree->cex->failCycle == 0);
+}
+
+TEST_CASE("BMC resolves wires regardless of declaration order in TransitionSystem", "[bmc]") {
+    TransitionSystem ts;
+    ts.top = "reverse_wires";
+
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::real(), .kind = SignalKind::Input});
+    // Declare w3 BEFORE w2 BEFORE w1 (reverse topological order).
+    auto idW3 = ts.addSignal({.name = "w3", .sort = Sort::real(), .kind = SignalKind::Wire});
+    auto idW2 = ts.addSignal({.name = "w2", .sort = Sort::real(), .kind = SignalKind::Wire});
+    auto idW1 = ts.addSignal({.name = "w1", .sort = Sort::real(), .kind = SignalKind::Wire});
+
+    ts.signals[idW1].def = mkExpr(Op::Add, Sort::real(), {ts.ref(idX), mkReal("1.0")});
+    ts.signals[idW2].def = mkExpr(Op::Mul, Sort::real(), {ts.ref(idW1), mkReal("2.0")});
+    ts.signals[idW3].def = mkExpr(Op::Sub, Sort::real(), {ts.ref(idW2), mkReal("2.0")});
+
+    // w3 == 2 * (x + 1) - 2 == 2 * x  [PASS]
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wire_chain",
+        .cond = mkExpr(Op::Eq, Sort::boolean(),
+                       {ts.ref(idW3), mkExpr(Op::Mul, Sort::real(), {ts.ref(idX), mkReal("2.0")})}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 2});
+    CHECK(report.allPassed());
+}
+
+TEST_CASE("BMC memoizes shared expression DAGs without exponential blowup", "[bmc][perf]") {
+    TransitionSystem ts;
+    ts.top = "diamond_dag";
+
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::real(), .kind = SignalKind::Input});
+    auto idC = ts.addSignal({.name = "c", .sort = Sort::boolean(), .kind = SignalKind::Input});
+
+    // 24-level diamond DAG: naive tree expansion has 2^24 (~16.7M) nodes;
+    // with per-cycle memoization, only 24 Z3 nodes are built.
+    ExprPtr cur = ts.ref(idX);
+    for (int i = 0; i < 24; ++i) {
+        auto step = mkExpr(Op::Add, Sort::real(), {cur, mkReal("1.0")});
+        // Wrap in Ite(c, step, step) with two distinct wrapper nodes sharing `cur`.
+        auto brT = mkExpr(Op::Add, Sort::real(), {cur, mkReal("1.0")});
+        auto brF = mkExpr(Op::Sub, Sort::real(), {step, mkReal("0.0")});
+        cur = mkIte(ts.ref(idC), brT, brF);
+    }
+
+    auto idOut = ts.addSignal({.name = "out", .sort = Sort::real(), .kind = SignalKind::Wire, .def = cur});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_dag_sum_24",
+        .cond = mkExpr(Op::Eq, Sort::boolean(),
+                       {ts.ref(idOut), mkExpr(Op::Add, Sort::real(), {ts.ref(idX), mkReal("24.0")})}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    REQUIRE(report.results.size() == 1);
+    CHECK(report.results[0].status == CheckStatus::Pass);
+}
+
+TEST_CASE("BMC isolates multiple properties and handles vacuous assumptions cleanly", "[bmc]") {
+    SECTION("failing property does not pollute subsequent passing property") {
+        TransitionSystem ts;
+        ts.top = "isolation";
+        auto idX = ts.addSignal({.name = "x", .sort = Sort::bv(4), .kind = SignalKind::Input});
+
+        // Order: FAIL -> PASS -> FAIL -> PASS
+        ts.properties.push_back({.kind = Property::Kind::Assert, .name = "p1_fail", .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), mkBV(0, 4)}), .enable = mkTrue()});
+        ts.properties.push_back({.kind = Property::Kind::Assert, .name = "p2_pass", .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), ts.ref(idX)}), .enable = mkTrue()});
+        ts.properties.push_back({.kind = Property::Kind::Assert, .name = "p3_fail", .cond = mkFalse(), .enable = mkTrue()});
+        ts.properties.push_back({.kind = Property::Kind::Assert, .name = "p4_pass", .cond = mkTrue(), .enable = mkTrue()});
+
+        auto report = check(ts, {.depth = 3});
+        CHECK(findResult(report, "p1_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(report, "p2_pass")->status == CheckStatus::Pass);
+        CHECK(findResult(report, "p3_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(report, "p4_pass")->status == CheckStatus::Pass);
+    }
+
+    SECTION("contradictory assumptions make assertions vacuously UNSAT (Pass)") {
+        TransitionSystem ts;
+        ts.top = "vacuous";
+        auto idV = ts.addSignal({.name = "v", .sort = Sort::real(), .kind = SignalKind::Input});
+        ts.properties.push_back({
+            .kind = Property::Kind::Assume,
+            .name = "a_impossible",
+            .cond = mkAnd(mkExpr(Op::Gt, Sort::boolean(), {ts.ref(idV), mkReal("2.0")}),
+                          mkExpr(Op::Lt, Sort::boolean(), {ts.ref(idV), mkReal("1.0")})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_vacuous",
+            .cond = mkFalse(),
+            .enable = mkTrue(),
+        });
+
+        auto report = check(ts, {.depth = 2});
+        CHECK(report.allPassed());
+    }
+
+    SECTION("zero assertions reports empty passing report") {
+        TransitionSystem ts;
+        ts.top = "no_asserts";
+        auto report = check(ts, {.depth = 3});
+        CHECK(report.results.empty());
+        CHECK(report.allPassed());
+    }
 }
 
 TEST_CASE("BMC honors property filter and enable conditions", "[bmc]") {
@@ -238,6 +738,10 @@ TEST_CASE("BMC honors property filter and enable conditions", "[bmc]") {
     CHECK(filtered.results[0].status == CheckStatus::Pass);
     CHECK(filtered.allPassed());
 }
+
+// ===========================================================================
+// 5. TraceValue, formatReport, and formatTrace
+// ===========================================================================
 
 TEST_CASE("TraceValue represents typed BitVec and Real values", "[bmc][trace]") {
     auto b = TraceValue::bv("1010");
