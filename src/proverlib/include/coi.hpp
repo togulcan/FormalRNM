@@ -3,8 +3,8 @@
 // Cone-of-Influence (COI) pruning for ir::TransitionSystem.
 //
 // Computes the minimal backward slice of signals reachable from a target set
-// of assertions (plus assumes, preserving vacuity soundness) and remaps SignalIds
-// into a compact TransitionSystem while recording how to lift counterexamples
+// of assertions/covers (plus assumes, preserving vacuity soundness) and remaps
+// SignalIds into a compact TransitionSystem while recording how to lift traces
 // back to the original signal space.
 #pragma once
 
@@ -36,11 +36,17 @@ class CoiPruner {
 public:
     explicit CoiPruner(const ir::TransitionSystem& ts);
 
-    /// Prunes the transition system to the COI of `targetAssertions`
-    /// (or all assertions when empty), retaining all `Assume` properties.
-    CoiResult prune(const std::vector<std::string>& targetAssertions = {}) const;
+    /// Prunes the transition system to the COI of `targetProperties`
+    /// (assert or cover names; all checkables when empty), retaining all `Assume`s.
+    CoiResult prune(const std::vector<std::string>& targetProperties = {}) const;
+
+    /// Prunes the transition system to the COI of all `Assume` properties only
+    /// (used for standalone assumption consistency checking).
+    CoiResult pruneForAssumes() const;
 
 private:
+    CoiResult buildResult(const std::vector<const ir::Property*>& keptProps) const;
+
     static void collectExprVars(const ir::ExprPtr& expr, std::vector<bool>& live,
                                 std::queue<ir::SignalId>& worklist,
                                 std::unordered_set<const ir::Expr*>& visited);
@@ -52,8 +58,8 @@ private:
     const ir::TransitionSystem& ts_;
 };
 
-/// Prunes `ts` to the Cone of Influence of the specified assertion names
-/// (or all assertions in `ts` if `targetAssertions` is empty).
+/// Prunes `ts` to the Cone of Influence of the specified assertion/cover names
+/// (or all checkable properties in `ts` if `targetAssertions` is empty).
 CoiResult pruneConeOfInfluence(const ir::TransitionSystem& ts,
                                const std::vector<std::string>& targetAssertions = {});
 

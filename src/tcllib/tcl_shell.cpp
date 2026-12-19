@@ -15,14 +15,14 @@ namespace formalrnm {
 
 struct TclShell::Impl {
     struct BoundCommand {
-        detail::TclCommand* cmd = nullptr;
-        detail::TclCommandContext* ctx = nullptr;
+        tcl::TclCommand* cmd = nullptr;
+        tcl::TclCommandContext* ctx = nullptr;
     };
 
     Tcl_Interp* interp = nullptr;
     bool exitRequested = false;
-    detail::TclCommandContext ctx;
-    detail::TclCommandList commands;
+    tcl::TclCommandContext ctx;
+    tcl::TclCommandList commands;
     std::deque<BoundCommand> bindings; // pointer-stable ClientData storage
 
     explicit Impl(Session& s, std::ostream& o, std::ostream& e) : ctx{s, o, e, exitRequested} {
@@ -39,9 +39,9 @@ struct TclShell::Impl {
         (void)Tcl_Eval(interp, "namespace eval ::tcl {}; if {[llength [info commands ::read]]} "
                                "{rename ::read ::tcl::read}");
 
-        detail::registerDesignCommands(commands);
-        detail::registerProverCommands(commands);
-        detail::registerUtilityCommands(commands);
+        tcl::registerDesignCommands(commands);
+        tcl::registerProverCommands(commands);
+        tcl::registerUtilityCommands(commands);
 
         for (auto& cmd : commands) {
             for (std::string_view name : cmd->names()) {
@@ -63,7 +63,7 @@ struct TclShell::Impl {
         try {
             return bound->cmd->execute(ip, objc, objv, *bound->ctx);
         } catch (const std::exception& ex) {
-            return detail::setError(ip, ex.what());
+            return tcl::setError(ip, ex.what());
         }
     }
 };
@@ -74,7 +74,7 @@ TclShell::TclShell(std::ostream& out, std::ostream& err) :
 TclShell::~TclShell() = default;
 
 bool TclShell::eval(std::string_view script) {
-    int rc = Tcl_EvalEx(impl_->interp, script.data(), static_cast<detail::TclSize>(script.size()),
+    int rc = Tcl_EvalEx(impl_->interp, script.data(), static_cast<tcl::TclSize>(script.size()),
                         0);
     lastResult_ = Tcl_GetStringResult(impl_->interp);
     return rc == TCL_OK;

@@ -27,4 +27,13 @@ std::vector<const Property*> TransitionSystem::filter(Property::Kind k) const {
     return out;
 }
 
+std::vector<const Property*> TransitionSystem::checkables() const {
+    std::vector<const Property*> out;
+    for (const auto& p : properties) {
+        if (p.kind == Property::Kind::Assert || p.kind == Property::Kind::Cover)
+            out.push_back(&p);
+    }
+    return out;
+}
+
 } // namespace formalrnm::ir

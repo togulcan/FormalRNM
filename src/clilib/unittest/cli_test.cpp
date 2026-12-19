@@ -229,4 +229,70 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         CHECK(rc == 0);
         CHECK(out.str().find("[PROVEN] p_reset_when_low") != std::string::npos);
     }
+
+    SECTION("CLI --no-vacuity and --strict-vacuity flags and elaborate rejection") {
+        std::vector<const char*> args{"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                                      "--no-vacuity", "--strict-vacuity"};
+        auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
+        CHECK_FALSE(cmd.job.bmc.checkVacuity);
+        CHECK(cmd.job.bmc.strictVacuity);
+
+        std::vector<const char*> bad1{"formalrnm", "elaborate",
+                                      FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--no-vacuity"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(bad1.size()), bad1.data()),
+                        std::runtime_error);
+        std::vector<const char*> bad2{"formalrnm", "elaborate",
+                                      FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                                      "--strict-vacuity"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(bad2.size()), bad2.data()),
+                        std::runtime_error);
+
+        std::vector<const char*> runToml{"formalrnm", "run",
+                                         FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.toml",
+                                         "--no-vacuity", "--strict-vacuity"};
+        auto runCmd = CliParser().parse(static_cast<int>(runToml.size()), runToml.data());
+        CHECK(runCmd.overrideCheckVacuity == false);
+        CHECK(runCmd.overrideStrictVacuity == true);
+
+        std::vector<const char*> badRunTcl{"formalrnm", "run", "script.tcl", "--strict-vacuity"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(badRunTcl.size()), badRunTcl.data()),
+                        std::runtime_error);
+    }
+
+    SECTION("CLI e2e cover witnesses, vacuity warning, and strict vacuity exit codes") {
+        auto rCov = invoke({"formalrnm", "check", FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv",
+                            "--depth", "6", "--property", "c_uvlo_trips"});
+        CHECK(rCov.code == 0);
+        CHECK(rCov.out.find("[COVERED] c_uvlo_trips") != std::string::npos);
+
+        auto rUnreach = invoke({"formalrnm", "check",
+                                FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--depth", "6",
+                                "--property", "c_cnt_reaches_3"});
+        CHECK(rUnreach.code == 1);
+        CHECK(rUnreach.out.find("[UNREACHABLE] c_cnt_reaches_3") != std::string::npos);
+
+        auto rWarn = invoke({"formalrnm", "check",
+                             FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--depth", "6",
+                             "--property", "p_vacuous_negative_vdd"});
+        CHECK(rWarn.code == 0);
+        CHECK(rWarn.out.find("[VACUOUS]") != std::string::npos);
+
+        auto rStrict = invoke({"formalrnm", "check",
+                               FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--depth", "6",
+                               "--property", "p_vacuous_negative_vdd", "--strict-vacuity"});
+        CHECK(rStrict.code == 1);
+
+        auto rOff = invoke({"formalrnm", "check",
+                            FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--depth", "6",
+                            "--property", "p_vacuous_negative_vdd", "--no-vacuity",
+                            "--strict-vacuity"});
+        CHECK(rOff.code == 0);
+
+        auto rAssume = invoke({"formalrnm", "check",
+                               FORMALRNM_DESIGNS_DIR "/contradictory_assumes.sv", "--depth", "5",
+                               "--strict-vacuity"});
+        CHECK(rAssume.code == 1);
+        CHECK(rAssume.out.find("[WARN] assumptions become unsatisfiable at cycle 0") !=
+              std::string::npos);
+    }
 }

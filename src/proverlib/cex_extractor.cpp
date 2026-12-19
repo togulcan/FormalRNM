@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 
-namespace formalrnm::detail {
+namespace formalrnm::prover {
 
 CounterexampleExtractor::CounterexampleExtractor(Z3TsEncoder& encoder) : encoder_(encoder) {}
 
@@ -108,4 +108,4 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     return lifted;
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::prover

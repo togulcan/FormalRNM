@@ -117,7 +117,7 @@ std::string IrPrinter::dump() const {
         os << '\n';
     }
     for (const auto& p : ts_.properties) {
-        os << "  " << (p.kind == Property::Kind::Assert ? "assert " : "assume ") << p.name << ": ";
+        os << "  " << toString(p.kind) << ' ' << p.name << ": ";
         if (p.enable && !(p.enable->constBool() && *p.enable->constBool()))
             os << "if " << formatExpr(p.enable) << " then ";
         os << formatExpr(p.cond) << "   // " << p.location << '\n';

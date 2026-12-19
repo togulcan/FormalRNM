@@ -18,6 +18,12 @@ void bindIrTypes(nb::module_& m) {
         .value("WIRE", ir::SignalKind::Wire)
         .def("__str__", [](ir::SignalKind k) { return std::string(ir::toString(k)); });
 
+    nb::enum_<ir::Property::Kind>(m, "PropertyKind")
+        .value("ASSERT", ir::Property::Kind::Assert)
+        .value("ASSUME", ir::Property::Kind::Assume)
+        .value("COVER", ir::Property::Kind::Cover)
+        .def("__str__", [](ir::Property::Kind k) { return std::string(ir::toString(k)); });
+
     nb::class_<ir::Sort>(m, "Sort")
         .def_ro("width", &ir::Sort::width)
         .def_ro("is_signed", &ir::Sort::isSigned)

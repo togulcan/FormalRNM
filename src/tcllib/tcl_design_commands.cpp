@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace formalrnm::detail {
+namespace formalrnm::tcl {
 
 namespace {
 
@@ -187,6 +187,6 @@ void registerDesignCommands(TclCommandList& cmds) {
     cmds.push_back(std::make_unique<AddIncludeCommand>());
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::tcl
 
 #endif // FORMALRNM_HAS_TCL

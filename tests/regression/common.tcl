@@ -30,6 +30,22 @@ proc expect_fail {prop {depth 10} {engine bmc}} {
     puts "  OK (FAIL): $prop (depth=$depth, engine=$engine)"
 }
 
+proc expect_covered {prop {depth 10} {engine bmc}} {
+    set res [prove -engine $engine -depth $depth -property $prop]
+    if {$res ne "COVERED"} {
+        error "REGRESSION FAILED: expected cover '$prop' to be COVERED at depth $depth, got '$res'"
+    }
+    puts "  OK (COVERED): $prop (depth=$depth, engine=$engine)"
+}
+
+proc expect_unreachable {prop {depth 10} {engine bmc}} {
+    set res [prove -engine $engine -depth $depth -property $prop]
+    if {$res ne "UNREACHABLE"} {
+        error "REGRESSION FAILED: expected cover '$prop' to be UNREACHABLE at depth $depth, got '$res'"
+    }
+    puts "  OK (UNREACHABLE): $prop (depth=$depth, engine=$engine)"
+}
+
 proc expect_elab_ok {expected_top args} {
     set top [elaborate {*}$args]
     if {$top ne $expected_top} {

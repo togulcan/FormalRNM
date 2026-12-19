@@ -49,30 +49,19 @@ ir::ExprPtr CoiPruner::remapExpr(const ir::ExprPtr& expr,
     return out;
 }
 
-CoiResult CoiPruner::prune(const std::vector<std::string>& targetAssertions) const {
+CoiResult CoiPruner::buildResult(const std::vector<const ir::Property*>& keptProps) const {
     CoiResult result;
     result.originalSignalCount = ts_.signals.size();
     result.origToPruned.assign(ts_.signals.size(), std::nullopt);
-
-    std::unordered_set<std::string> targetSet(targetAssertions.begin(), targetAssertions.end());
 
     std::vector<bool> live(ts_.signals.size(), false);
     std::queue<ir::SignalId> worklist;
     std::unordered_set<const ir::Expr*> visitedExprs;
 
-    std::vector<const ir::Property*> keptProps;
-    for (const auto& prop : ts_.properties) {
-        bool keep = false;
-        if (prop.kind == ir::Property::Kind::Assume) {
-            keep = true; // preserve all assumes for vacuity soundness
-        } else if (targetSet.empty() || targetSet.contains(prop.name)) {
-            keep = true;
-        }
-        if (keep) {
-            keptProps.push_back(&prop);
-            collectExprVars(prop.enable, live, worklist, visitedExprs);
-            collectExprVars(prop.cond, live, worklist, visitedExprs);
-        }
+    for (const auto* prop : keptProps) {
+        collectExprVars(prop->enable, live, worklist, visitedExprs);
+        collectExprVars(prop->antecedent, live, worklist, visitedExprs);
+        collectExprVars(prop->cond, live, worklist, visitedExprs);
     }
 
     // Backward BFS through Wire::def, State::init, and State::next.
@@ -121,11 +110,32 @@ CoiResult CoiPruner::prune(const std::vector<std::string>& targetAssertions) con
     for (const auto* p : keptProps) {
         ir::Property copy = *p;
         copy.enable = remapExpr(p->enable, result.origToPruned, remapMemo);
+        copy.antecedent = remapExpr(p->antecedent, result.origToPruned, remapMemo);
         copy.cond = remapExpr(p->cond, result.origToPruned, remapMemo);
         result.pruned.properties.push_back(std::move(copy));
     }
 
     return result;
+}
+
+CoiResult CoiPruner::prune(const std::vector<std::string>& targetProperties) const {
+    std::unordered_set<std::string> targetSet(targetProperties.begin(), targetProperties.end());
+    std::vector<const ir::Property*> keptProps;
+    for (const auto& prop : ts_.properties) {
+        bool keep = false;
+        if (prop.kind == ir::Property::Kind::Assume) {
+            keep = true; // preserve all assumes for vacuity soundness
+        } else if (targetSet.empty() || targetSet.contains(prop.name)) {
+            keep = true;
+        }
+        if (keep)
+            keptProps.push_back(&prop);
+    }
+    return buildResult(keptProps);
+}
+
+CoiResult CoiPruner::pruneForAssumes() const {
+    return buildResult(ts_.assumes());
 }
 
 CoiResult pruneConeOfInfluence(const ir::TransitionSystem& ts,

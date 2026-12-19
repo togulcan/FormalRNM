@@ -310,3 +310,153 @@ TEST_CASE("convert throws ConvertError on unsupported constructs", "[convert]") 
     auto design = elaborateInline(sv);
     CHECK_THROWS_AS(convert(*design), ConvertError);
 }
+
+TEST_CASE("convert handles immediate cover, concurrent cover property, and antecedents",
+          "[convert]") {
+    const std::string sv = R"(
+        module cover_m (
+            input logic clk,
+            input logic rst_n,
+            input logic a,
+            input logic b,
+            input real  vin
+        );
+          always_comb begin
+            c_imm: cover (vin > 1.5);
+          end
+
+          c_conc: cover property (@(posedge clk) disable iff (!rst_n) (vin < 0.5));
+          c_imp:  cover property (@(posedge clk) disable iff (!rst_n) a |-> b);
+          p_imp:  assert property (@(posedge clk) disable iff (!rst_n) a |-> b);
+          c_next: cover property (@(posedge clk) disable iff (!rst_n) a |=> b);
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    CHECK(ts.covers().size() == 4);
+    CHECK(ts.asserts().size() == 1);
+
+    auto* cImm = findProperty(ts, "c_imm");
+    auto* cConc = findProperty(ts, "c_conc");
+    auto* cImp = findProperty(ts, "c_imp");
+    auto* pImp = findProperty(ts, "p_imp");
+    auto* cNext = findProperty(ts, "c_next");
+    REQUIRE(cImm != nullptr);
+    REQUIRE(cConc != nullptr);
+    REQUIRE(cImp != nullptr);
+    REQUIRE(pImp != nullptr);
+    REQUIRE(cNext != nullptr);
+
+    CHECK(cImm->kind == Property::Kind::Cover);
+    CHECK_FALSE(cImm->concurrent);
+    CHECK(cConc->kind == Property::Kind::Cover);
+    CHECK(cConc->concurrent);
+    CHECK(cImp->antecedent != nullptr);
+    CHECK(pImp->antecedent != nullptr);
+    CHECK(cNext->kind == Property::Kind::Cover);
+}
+
+TEST_CASE("convert handles guarded immediate cover and $past in cover property", "[convert]") {
+    const std::string sv = R"(
+        module guarded_cover_m (
+            input logic clk,
+            input logic rst_n,
+            input logic en,
+            input real  vdd
+        );
+          always_comb begin
+            if (en) begin
+              c_guarded: cover (vdd < 1.2);
+            end
+          end
+
+          c_slew_hit: cover property (@(posedge clk) disable iff (!rst_n)
+              (vdd - $past(vdd) >= 0.2));
+
+          p_dis_imp: assert property (@(posedge clk) disable iff (!rst_n)
+              en |-> (vdd >= 0.0));
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    auto* cGuard = findProperty(ts, "c_guarded");
+    auto* cSlew = findProperty(ts, "c_slew_hit");
+    auto* pDisImp = findProperty(ts, "p_dis_imp");
+    REQUIRE(cGuard != nullptr);
+    REQUIRE(cSlew != nullptr);
+    REQUIRE(pDisImp != nullptr);
+
+    CHECK(cGuard->kind == Property::Kind::Cover);
+    CHECK(cGuard->enable != nullptr);
+    CHECK_FALSE(cGuard->enable->constBool().value_or(false));
+
+    CHECK(cSlew->kind == Property::Kind::Cover);
+    CHECK(cSlew->enable != nullptr);
+    CHECK_FALSE(cSlew->enable->constBool().value_or(false)); // guarded by has_past && rst_n
+
+    CHECK(pDisImp->antecedent != nullptr);
+    CHECK(pDisImp->enable != nullptr);
+
+    // Direct AstConverter produces equivalent transition system metadata.
+    auto design = elaborateInline(sv);
+    auto viaClass = AstConverter(*design).convert();
+    CHECK(viaClass.covers().size() == ts.covers().size());
+    CHECK(viaClass.asserts().size() == ts.asserts().size());
+}
+
+TEST_CASE("convert handles compound assignments, always @*, initial, and enums", "[convert]") {
+    const std::string sv = R"(
+        module misc_sv_m (
+            input  logic       clk,
+            input  logic       step,
+            output logic [3:0] cnt,
+            output logic       is_done,
+            output real        acc
+        );
+          typedef enum logic [1:0] { IDLE = 2'd0, RUN = 2'd1, DONE = 2'd2 } state_t;
+          state_t st;
+
+          initial begin
+            st  = IDLE;
+            cnt = 4'd0;
+            acc = 0.5;
+          end
+
+          always @* begin
+            is_done = (st == DONE);
+          end
+
+          always_ff @(posedge clk) begin
+            if (step) begin
+              logic [3:0] next_cnt = cnt;
+              real        next_acc = acc;
+              next_cnt += 4'd1;
+              next_acc -= 0.1;
+              cnt <= next_cnt;
+              acc <= next_acc;
+              if (cnt == 4'd3)
+                st <= DONE;
+              else
+                st <= RUN;
+            end
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    auto idCnt = ts.find("cnt");
+    auto idAcc = ts.find("acc");
+    auto idDone = ts.find("is_done");
+    REQUIRE(idCnt.has_value());
+    REQUIRE(idAcc.has_value());
+    REQUIRE(idDone.has_value());
+
+    CHECK(ts.signals[*idCnt].kind == SignalKind::State);
+    CHECK(ts.signals[*idCnt].init != nullptr);
+    CHECK(ts.signals[*idCnt].next != nullptr);
+    CHECK(ts.signals[*idAcc].kind == SignalKind::State);
+    CHECK(ts.signals[*idAcc].sort.isReal());
+    CHECK(ts.signals[*idAcc].init != nullptr);
+    CHECK(ts.signals[*idAcc].next != nullptr);
+    CHECK(ts.signals[*idDone].kind == SignalKind::Wire);
+}

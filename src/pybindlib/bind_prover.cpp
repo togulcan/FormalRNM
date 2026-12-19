@@ -23,6 +23,8 @@ void bindProverTypes(nb::module_& m) {
         .value("PASS", CheckStatus::Pass)
         .value("PROVEN", CheckStatus::Proven)
         .value("FAIL", CheckStatus::Fail)
+        .value("COVERED", CheckStatus::Covered)
+        .value("UNREACHABLE", CheckStatus::Unreachable)
         .value("UNKNOWN", CheckStatus::Unknown)
         .def("__str__", [](CheckStatus s) { return std::string(toString(s)); });
 
@@ -61,22 +63,46 @@ void bindProverTypes(nb::module_& m) {
         });
 
     nb::class_<PropertyResult>(m, "PropertyResult")
+        .def_ro("kind", &PropertyResult::kind)
         .def_ro("name", &PropertyResult::name)
         .def_ro("location", &PropertyResult::location)
         .def_ro("status", &PropertyResult::status)
         .def_ro("cex", &PropertyResult::cex)
         .def_ro("induction_k", &PropertyResult::inductionK)
+        .def_ro("vacuous", &PropertyResult::vacuous)
         .def_ro("detail", &PropertyResult::detail)
+        .def_prop_ro("is_cover", &PropertyResult::isCover)
+        .def_prop_ro("covered", &PropertyResult::covered)
         .def_prop_ro("passed", &PropertyResult::passed)
         .def_prop_ro("proven", &PropertyResult::proven)
         .def("__repr__", [](const PropertyResult& r) {
             return "PropertyResult(" + r.name + ": " + toString(r.status) + ")";
         });
 
+    nb::class_<PropertyVacuity>(m, "PropertyVacuity")
+        .def_ro("name", &PropertyVacuity::name)
+        .def_ro("location", &PropertyVacuity::location)
+        .def_ro("triggered", &PropertyVacuity::triggered)
+        .def_ro("first_trigger_cycle", &PropertyVacuity::firstTriggerCycle)
+        .def_ro("witness", &PropertyVacuity::witness);
+
+    nb::class_<VacuityReport>(m, "VacuityReport")
+        .def_ro("depth", &VacuityReport::depth)
+        .def_ro("assumptions_consistent", &VacuityReport::assumptionsConsistent)
+        .def_ro("assume_conflict_cycle", &VacuityReport::assumeConflictCycle)
+        .def_ro("properties", &VacuityReport::properties)
+        .def_prop_ro("has_vacuous_properties", &VacuityReport::hasVacuousProperties)
+        .def_prop_ro("ok", &VacuityReport::ok);
+
     nb::class_<BmcReport>(m, "BmcReport")
         .def_ro("depth", &BmcReport::depth)
         .def_ro("engine", &BmcReport::engine)
         .def_ro("results", &BmcReport::results)
+        .def_ro("assumptions_consistent", &BmcReport::assumptionsConsistent)
+        .def_ro("assume_conflict_cycle", &BmcReport::assumeConflictCycle)
+        .def_ro("strict_vacuity", &BmcReport::strictVacuity)
+        .def_ro("warnings", &BmcReport::warnings)
+        .def_prop_ro("has_vacuous_properties", &BmcReport::hasVacuousProperties)
         .def_prop_ro("all_passed", &BmcReport::allPassed)
         .def_prop_ro("all_proven", &BmcReport::allProven)
         .def("__len__", [](const BmcReport& r) { return r.results.size(); })

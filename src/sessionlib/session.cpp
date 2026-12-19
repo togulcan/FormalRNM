@@ -125,6 +125,18 @@ Session& Session::setEnableCoi(bool enable) {
     return *this;
 }
 
+Session& Session::setCheckVacuity(bool enable) {
+    bmc_.checkVacuity = enable;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setStrictVacuity(bool enable) {
+    bmc_.strictVacuity = enable;
+    invalidateProof();
+    return *this;
+}
+
 Session& Session::selectProperty(std::string propertyName) {
     bmc_.property = std::move(propertyName);
     invalidateProof();
@@ -148,6 +160,18 @@ const BmcReport& Session::prove() {
     report_ = ModelChecker::create(bmc_.engine)->check(*ts_, bmc_);
     state_ = State::Proved;
     return *report_;
+}
+
+std::optional<uint32_t> Session::checkAssumptions() {
+    if (state_ < State::Converted)
+        convert();
+    return VacuityChecker(*ts_).checkAssumptions(bmc_.depth, bmc_.enableCoi);
+}
+
+VacuityReport Session::checkVacuity() {
+    if (state_ < State::Converted)
+        convert();
+    return VacuityChecker(*ts_).check(bmc_);
 }
 
 bool Session::writeVcd(const std::string& path,

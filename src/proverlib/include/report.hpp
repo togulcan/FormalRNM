@@ -28,17 +28,21 @@ inline const char* toString(Engine e) {
 
 struct BmcOptions {
     uint32_t depth = 10;                 ///< Maximum unrolling depth (BMC) or max k (k-Induction).
-    std::optional<std::string> property; ///< If set, check only the named assertion.
+    std::optional<std::string> property; ///< If set, check only the named assert/cover property.
     bool showMonitors = false;           ///< Include internal monitor signals in traces.
     Engine engine = Engine::Bmc;         ///< Verification engine to run.
     bool enableCoi = true;               ///< Prune signals outside Cone of Influence before solving.
+    bool checkVacuity = true;            ///< Check assumption consistency and assertion trigger reachability.
+    bool strictVacuity = false;          ///< Treat inconsistent assumptions / vacuous assertions as failures.
 };
 
 enum class CheckStatus : uint8_t {
-    Pass,    ///< Bounded: UNSAT up to `depth` (no counterexample within bound).
-    Proven,  ///< Unbounded: mathematically proven for ALL cycles (0..infinity) via k-induction.
-    Fail,    ///< SAT: counterexample found at `failCycle`.
-    Unknown, ///< Solver returned unknown (e.g. timeout or nonlinear real arithmetic).
+    Pass,        ///< Bounded assert: UNSAT up to `depth` (no counterexample within bound).
+    Proven,      ///< Unbounded assert: proven for ALL cycles (0..infinity) via k-induction.
+    Fail,        ///< Assert SAT: counterexample found at `failCycle`.
+    Covered,     ///< Cover SAT: witness trace found at `failCycle`.
+    Unreachable, ///< Cover UNSAT: never reached within `depth`.
+    Unknown,     ///< Solver returned unknown (e.g. timeout or nonlinear real arithmetic).
 };
 
 inline const char* toString(CheckStatus s) {
@@ -46,6 +50,8 @@ inline const char* toString(CheckStatus s) {
         case CheckStatus::Pass: return "PASS";
         case CheckStatus::Proven: return "PROVEN";
         case CheckStatus::Fail: return "FAIL";
+        case CheckStatus::Covered: return "COVERED";
+        case CheckStatus::Unreachable: return "UNREACHABLE";
         case CheckStatus::Unknown: return "UNKNOWN";
     }
     return "?";
@@ -100,7 +106,7 @@ struct TraceValue {
     }
 };
 
-/// Signal values for a single cycle in a counterexample trace.
+/// Signal values for a single cycle in a counterexample or witness trace.
 struct TraceCycle {
     uint32_t cycle = 0;
     /// Indexed by `ir::SignalId`.
@@ -113,14 +119,21 @@ struct Counterexample {
 };
 
 struct PropertyResult {
+    ir::Property::Kind kind = ir::Property::Kind::Assert;
     std::string name;
     std::string location;
     CheckStatus status = CheckStatus::Unknown;
-    std::optional<Counterexample> cex;
+    std::optional<Counterexample> cex; ///< Counterexample (Fail) or witness (Covered).
     std::optional<uint32_t> inductionK; ///< Induction depth k when status == Proven.
+    bool vacuous = false;               ///< True when an assertion's trigger was never reachable.
     std::string detail;
 
-    bool passed() const { return status == CheckStatus::Pass || status == CheckStatus::Proven; }
+    bool isCover() const { return kind == ir::Property::Kind::Cover; }
+    bool covered() const { return status == CheckStatus::Covered; }
+    bool passed() const {
+        return status == CheckStatus::Pass || status == CheckStatus::Proven ||
+               status == CheckStatus::Covered;
+    }
     bool proven() const { return status == CheckStatus::Proven; }
 };
 
@@ -128,22 +141,72 @@ struct BmcReport {
     uint32_t depth = 0;
     Engine engine = Engine::Bmc;
     std::vector<PropertyResult> results;
+    bool assumptionsConsistent = true;
+    std::optional<uint32_t> assumeConflictCycle;
+    bool strictVacuity = false;
+    std::vector<std::string> warnings;
+
+    bool hasVacuousProperties() const {
+        for (const auto& r : results) {
+            if (!r.isCover() && r.vacuous)
+                return true;
+        }
+        return false;
+    }
 
     bool allPassed() const {
-        for (const auto& r : results)
+        if (strictVacuity && (!assumptionsConsistent || hasVacuousProperties()))
+            return false;
+        for (const auto& r : results) {
             if (!r.passed())
                 return false;
+        }
         return true;
     }
 
     bool allProven() const {
         if (results.empty())
             return true;
-        for (const auto& r : results)
-            if (!r.proven())
-                return false;
-        return true;
+        if (strictVacuity && (!assumptionsConsistent || hasVacuousProperties()))
+            return false;
+        bool hasAssert = false;
+        for (const auto& r : results) {
+            if (r.isCover()) {
+                if (!r.covered())
+                    return false;
+            } else {
+                hasAssert = true;
+                if (!r.proven())
+                    return false;
+            }
+        }
+        return hasAssert;
     }
+};
+
+struct PropertyVacuity {
+    std::string name;
+    std::string location;
+    bool triggered = false;
+    std::optional<uint32_t> firstTriggerCycle;
+    std::optional<Counterexample> witness;
+};
+
+struct VacuityReport {
+    uint32_t depth = 0;
+    bool assumptionsConsistent = true;
+    std::optional<uint32_t> assumeConflictCycle;
+    std::vector<PropertyVacuity> properties;
+
+    bool hasVacuousProperties() const {
+        for (const auto& p : properties) {
+            if (!p.triggered)
+                return true;
+        }
+        return false;
+    }
+
+    bool ok() const { return assumptionsConsistent && !hasVacuousProperties(); }
 };
 
 } // namespace formalrnm

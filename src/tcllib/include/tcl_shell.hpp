@@ -13,12 +13,18 @@
 //   add_define <M[=V]>
 //   add_include <dir>
 //   set_depth <N>
+//   set_engine <bmc|kinduction>
+//   set_coi <bool>
+//   set_vacuity <bool>
+//   set_strict_vacuity <bool>
 //   select_property <name>
 //   clear_property
 //   set_show_monitors <bool>
 //   convert
 //   dump_ir
-//   prove [-depth N] [-property P] [-vcd FILE] [-show_monitors]
+//   check_assumes [-depth N]
+//   check_vacuity [-depth N] [-property P]
+//   prove [-depth N] [-property P] [-engine E] [-no_coi] [-no_vacuity] [-strict_vacuity] [-vcd FILE] [-show_monitors]
 //   write_vcd <path> [-property P]
 //   get_state
 //   get_top

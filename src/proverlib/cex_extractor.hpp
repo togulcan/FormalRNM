@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace formalrnm::detail {
+namespace formalrnm::prover {
 
 class CounterexampleExtractor {
 public:
@@ -28,4 +28,4 @@ private:
     Z3TsEncoder& encoder_;
 };
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::prover

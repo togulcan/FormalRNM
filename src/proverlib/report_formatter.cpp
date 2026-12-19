@@ -73,20 +73,47 @@ std::string ReportFormatter::formatTrace(const Counterexample& cex) const {
 
 std::string ReportFormatter::formatReport(const BmcReport& report) const {
     std::ostringstream out;
+    for (const auto& w : report.warnings)
+        out << "[WARN] " << w << '\n';
+
     for (const auto& res : report.results) {
         out << '[' << toString(res.status) << "] " << res.name;
         if (!res.location.empty())
             out << " (" << res.location << ')';
         if (res.status == CheckStatus::Proven && res.inductionK)
             out << " (k=" << *res.inductionK << ')';
-        if (res.status == CheckStatus::Fail && res.cex)
+        if ((res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex)
             out << " at cycle " << res.cex->failCycle;
+        if (res.vacuous)
+            out << " [VACUOUS]";
         if (!res.detail.empty())
             out << " — " << res.detail;
         out << '\n';
 
-        if (res.status == CheckStatus::Fail && res.cex)
+        if ((res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex)
             out << formatTrace(*res.cex) << '\n';
+    }
+    return out.str();
+}
+
+std::string ReportFormatter::formatVacuityReport(const VacuityReport& report) const {
+    std::ostringstream out;
+    if (report.assumptionsConsistent) {
+        out << "[OK] Assumptions consistent up to depth " << report.depth << '\n';
+    } else {
+        out << "[UNSAT] Assumptions conflict at cycle "
+            << report.assumeConflictCycle.value_or(0) << '\n';
+    }
+
+    for (const auto& p : report.properties) {
+        out << (p.triggered ? "[NON-VACUOUS] " : "[VACUOUS] ") << p.name;
+        if (!p.location.empty())
+            out << " (" << p.location << ')';
+        if (p.triggered && p.firstTriggerCycle)
+            out << " — first triggered at cycle " << *p.firstTriggerCycle;
+        else
+            out << " — precondition never triggered within depth " << report.depth;
+        out << '\n';
     }
     return out.str();
 }
@@ -99,6 +126,11 @@ std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& ce
 std::string formatReport(const ir::TransitionSystem& ts, const BmcReport& report,
                          bool includeMonitors) {
     return ReportFormatter(ts, includeMonitors).formatReport(report);
+}
+
+std::string formatVacuityReport(const ir::TransitionSystem& ts, const VacuityReport& report,
+                                bool includeMonitors) {
+    return ReportFormatter(ts, includeMonitors).formatVacuityReport(report);
 }
 
 } // namespace formalrnm

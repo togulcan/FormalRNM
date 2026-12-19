@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace formalrnm::detail {
+namespace formalrnm::prover {
 
 class Z3TsEncoder {
 public:
@@ -35,6 +35,14 @@ public:
 
     /// Encodes a property violation at cycle `t`: `enable(t) && !cond(t)`.
     z3::expr encodePropertyViolation(uint32_t t, const ir::Property& prop);
+
+    /// Encodes a non-vacuous cover hit at cycle `t`:
+    /// `enable(t) && [antecedent(t) &&] cond(t)`.
+    z3::expr encodeCoverHit(uint32_t t, const ir::Property& prop);
+
+    /// Encodes a property trigger (non-vacuous activation) at cycle `t`:
+    /// `enable(t) && [antecedent(t)]`.
+    z3::expr encodePropertyTrigger(uint32_t t, const ir::Property& prop);
 
     z3::expr encodeExpr(uint32_t t, const ir::ExprPtr& e);
     z3::expr toBool(const z3::expr& e);
@@ -62,4 +70,4 @@ private:
     uint64_t auxCounter_ = 0;
 };
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::prover

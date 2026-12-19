@@ -32,6 +32,13 @@ void rejectUnknownKeys(const toml::table& tbl, const std::string& sectionName,
     }
 }
 
+bool parseStrictBool(const toml::node& node, const std::string& keyName) {
+    const auto* b = node.as_boolean();
+    if (!b)
+        throw std::runtime_error("'" + keyName + "' must be a boolean");
+    return b->get();
+}
+
 std::vector<std::string> parseStringArray(const toml::node& node, const std::string& keyName) {
     const auto* arr = node.as_array();
     if (!arr)
@@ -95,7 +102,9 @@ void parseDesignSection(const toml::table& designTbl, const std::filesystem::pat
 }
 
 void parseBmcSection(const toml::table& bmcTbl, BmcOptions& out) {
-    rejectUnknownKeys(bmcTbl, "bmc", {"depth", "property", "show_monitors", "engine", "coi"});
+    rejectUnknownKeys(bmcTbl, "bmc",
+                      {"depth", "property", "show_monitors", "engine", "coi", "vacuity",
+                       "strict_vacuity"});
 
     if (const auto* depthNode = bmcTbl.get("depth")) {
         auto v = depthNode->value<int64_t>();
@@ -111,12 +120,8 @@ void parseBmcSection(const toml::table& bmcTbl, BmcOptions& out) {
         out.property = *s;
     }
 
-    if (const auto* monNode = bmcTbl.get("show_monitors")) {
-        auto b = monNode->value<bool>();
-        if (!b)
-            throw std::runtime_error("'bmc.show_monitors' must be a boolean");
-        out.showMonitors = *b;
-    }
+    if (const auto* monNode = bmcTbl.get("show_monitors"))
+        out.showMonitors = parseStrictBool(*monNode, "bmc.show_monitors");
 
     if (const auto* engNode = bmcTbl.get("engine")) {
         auto s = engNode->value<std::string>();
@@ -131,12 +136,14 @@ void parseBmcSection(const toml::table& bmcTbl, BmcOptions& out) {
                                      "' (expected 'bmc' or 'kinduction')");
     }
 
-    if (const auto* coiNode = bmcTbl.get("coi")) {
-        auto b = coiNode->value<bool>();
-        if (!b)
-            throw std::runtime_error("'bmc.coi' must be a boolean");
-        out.enableCoi = *b;
-    }
+    if (const auto* coiNode = bmcTbl.get("coi"))
+        out.enableCoi = parseStrictBool(*coiNode, "bmc.coi");
+
+    if (const auto* vacNode = bmcTbl.get("vacuity"))
+        out.checkVacuity = parseStrictBool(*vacNode, "bmc.vacuity");
+
+    if (const auto* svacNode = bmcTbl.get("strict_vacuity"))
+        out.strictVacuity = parseStrictBool(*svacNode, "bmc.strict_vacuity");
 }
 
 void parseOutputSection(const toml::table& outTbl, const std::filesystem::path& baseDir,
@@ -150,12 +157,8 @@ void parseOutputSection(const toml::table& outTbl, const std::filesystem::path& 
         job.vcdPath = resolvePath(*s, baseDir);
     }
 
-    if (const auto* dumpNode = outTbl.get("dump_ir")) {
-        auto b = dumpNode->value<bool>();
-        if (!b)
-            throw std::runtime_error("'output.dump_ir' must be a boolean");
-        job.dumpIr = *b;
-    }
+    if (const auto* dumpNode = outTbl.get("dump_ir"))
+        job.dumpIr = parseStrictBool(*dumpNode, "output.dump_ir");
 }
 
 } // namespace

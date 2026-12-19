@@ -26,6 +26,8 @@ struct TransitionSystem {
 
     std::vector<const Property*> asserts() const { return filter(Property::Kind::Assert); }
     std::vector<const Property*> assumes() const { return filter(Property::Kind::Assume); }
+    std::vector<const Property*> covers() const { return filter(Property::Kind::Cover); }
+    std::vector<const Property*> checkables() const;
 
 private:
     std::unordered_map<std::string, SignalId> byName;

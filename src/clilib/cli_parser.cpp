@@ -50,7 +50,9 @@ void CliParser::printUsage(std::ostream& os) {
        << "  --engine <E>          Verification engine: bmc (default) or kinduction\n"
        << "  --kinduction          Shorthand for --engine kinduction (unbounded proofs)\n"
        << "  --no-coi              Disable Cone-of-Influence pruning\n"
-       << "  --property, -p <name> Check only the named assertion\n"
+       << "  --no-vacuity          Disable assumption sanity & vacuity checks\n"
+       << "  --strict-vacuity      Fail if assumptions conflict or assertions are vacuous\n"
+       << "  --property, -p <name> Check only the named assert/cover property\n"
        << "  -D, --define <M[=V]>  Add preprocessor macro (-DFORMAL is always defined)\n"
        << "  -I, --include <dir>   Add include search directory\n"
        << "  -G, --param <N=V>     Override top-level SV parameter\n"
@@ -185,6 +187,20 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
             cmd.overrideEnableCoi = false;
         else
             cmd.job.bmc.enableCoi = false;
+    } else if (arg == "--no-vacuity") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--no-vacuity' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideCheckVacuity = false;
+        else
+            cmd.job.bmc.checkVacuity = false;
+    } else if (arg == "--strict-vacuity") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--strict-vacuity' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideStrictVacuity = true;
+        else
+            cmd.job.bmc.strictVacuity = true;
     } else if (arg == "--property" || arg == "-p") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--property' is not valid for 'elaborate'");
@@ -235,8 +251,9 @@ void CliParser::validateCommand(CliCommand& cmd) {
             throw std::runtime_error("'run' requires a <job.toml|script.tcl> file");
         // Allow `formalrnm run script.tcl` seamlessly.
         if (std::string_view(cmd.jobFile).ends_with(".tcl")) {
-            if (cmd.overrideDepth || cmd.overrideProperty || cmd.overrideVcd ||
-                cmd.overrideDumpIr || cmd.overrideShowMonitors) {
+            if (cmd.overrideDepth || cmd.overrideEngine || cmd.overrideEnableCoi ||
+                cmd.overrideCheckVacuity || cmd.overrideStrictVacuity || cmd.overrideProperty ||
+                cmd.overrideVcd || cmd.overrideDumpIr || cmd.overrideShowMonitors) {
                 throw std::runtime_error(
                     "TOML override flags cannot be combined with a .tcl script");
             }

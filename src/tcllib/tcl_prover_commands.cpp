@@ -7,7 +7,7 @@
 #include <optional>
 #include <string>
 
-namespace formalrnm::detail {
+namespace formalrnm::tcl {
 
 namespace {
 
@@ -52,6 +52,40 @@ public:
         if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
             return TCL_ERROR;
         ctx.session.setEnableCoi(flag != 0);
+        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
+        return TCL_OK;
+    }
+};
+
+class SetVacuityCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"set_vacuity"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        if (objc != 2)
+            return setError(ip, "usage: set_vacuity <bool>");
+        int flag = 0;
+        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
+            return TCL_ERROR;
+        ctx.session.setCheckVacuity(flag != 0);
+        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
+        return TCL_OK;
+    }
+};
+
+class SetStrictVacuityCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"set_strict_vacuity"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        if (objc != 2)
+            return setError(ip, "usage: set_strict_vacuity <bool>");
+        int flag = 0;
+        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
+            return TCL_ERROR;
+        ctx.session.setStrictVacuity(flag != 0);
         Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
         return TCL_OK;
     }
@@ -130,6 +164,63 @@ public:
     }
 };
 
+class CheckAssumesCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"check_assumes"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        for (int i = 1; i < objc; ++i) {
+            auto arg = objView(objv[i]);
+            if (arg == "-depth") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -depth");
+                ctx.session.setDepth(parsePositiveUint(objView(objv[i]), "depth"));
+            } else {
+                return setError(ip, "usage: check_assumes [-depth N]");
+            }
+        }
+
+        auto conflict = ctx.session.checkAssumptions();
+        if (conflict) {
+            ctx.out << "[UNSAT] Assumptions conflict at cycle " << *conflict << '\n';
+            return setStringResult(ip, "UNSAT");
+        }
+        ctx.out << "[OK] Assumptions consistent up to depth " << ctx.session.bmcOptions().depth
+                << '\n';
+        return setStringResult(ip, "OK");
+    }
+};
+
+class CheckVacuityCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"check_vacuity"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        for (int i = 1; i < objc; ++i) {
+            auto arg = objView(objv[i]);
+            if (arg == "-depth") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -depth");
+                ctx.session.setDepth(parsePositiveUint(objView(objv[i]), "depth"));
+            } else if (arg == "-property") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -property");
+                ctx.session.selectProperty(std::string(objView(objv[i])));
+            } else {
+                return setError(ip, "usage: check_vacuity [-depth N] [-property P]");
+            }
+        }
+
+        auto report = ctx.session.checkVacuity();
+        if (const auto* ts = ctx.session.transitionSystem())
+            ctx.out << formatVacuityReport(*ts, report, ctx.session.bmcOptions().showMonitors);
+
+        return setStringResult(ip, report.ok() ? "OK" : "VACUOUS");
+    }
+};
+
 class ProveCommand final : public TclCommand {
 public:
     std::vector<std::string_view> names() const override { return {"prove"}; }
@@ -153,6 +244,10 @@ public:
                 ctx.session.setEngine(parseEngineName(objView(objv[i])));
             } else if (arg == "-no_coi") {
                 ctx.session.setEnableCoi(false);
+            } else if (arg == "-no_vacuity") {
+                ctx.session.setCheckVacuity(false);
+            } else if (arg == "-strict_vacuity") {
+                ctx.session.setStrictVacuity(true);
             } else if (arg == "-vcd") {
                 if (++i >= objc)
                     return setError(ip, "missing value for -vcd");
@@ -162,7 +257,8 @@ public:
             } else {
                 return setError(ip, "unknown option '" + std::string(arg) +
                                         "' for prove (expected -depth, -property, -engine, "
-                                        "-no_coi, -vcd, -show_monitors)");
+                                        "-no_coi, -no_vacuity, -strict_vacuity, -vcd, "
+                                        "-show_monitors)");
             }
         }
 
@@ -172,8 +268,18 @@ public:
 
         if (vcdPath) {
             if (ctx.session.writeVcd(*vcdPath))
-                ctx.out << "Wrote counterexample VCD to " << *vcdPath << '\n';
+                ctx.out << "Wrote trace VCD to " << *vcdPath << '\n';
         }
+
+        bool onlyCovers = !report.results.empty();
+        for (const auto& r : report.results) {
+            if (!r.isCover()) {
+                onlyCovers = false;
+                break;
+            }
+        }
+        if (onlyCovers)
+            return setStringResult(ip, report.allPassed() ? "COVERED" : "UNREACHABLE");
 
         if (!report.allPassed())
             return setStringResult(ip, "FAIL");
@@ -216,15 +322,19 @@ void registerProverCommands(TclCommandList& cmds) {
     cmds.push_back(std::make_unique<SetDepthCommand>());
     cmds.push_back(std::make_unique<SetEngineCommand>());
     cmds.push_back(std::make_unique<SetCoiCommand>());
+    cmds.push_back(std::make_unique<SetVacuityCommand>());
+    cmds.push_back(std::make_unique<SetStrictVacuityCommand>());
     cmds.push_back(std::make_unique<SelectPropertyCommand>());
     cmds.push_back(std::make_unique<ClearPropertyCommand>());
     cmds.push_back(std::make_unique<SetShowMonitorsCommand>());
     cmds.push_back(std::make_unique<ConvertCommand>());
     cmds.push_back(std::make_unique<DumpIrCommand>());
+    cmds.push_back(std::make_unique<CheckAssumesCommand>());
+    cmds.push_back(std::make_unique<CheckVacuityCommand>());
     cmds.push_back(std::make_unique<ProveCommand>());
     cmds.push_back(std::make_unique<WriteVcdCommand>());
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::tcl
 
 #endif // FORMALRNM_HAS_TCL

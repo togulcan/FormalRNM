@@ -31,6 +31,8 @@ struct CliCommand {
     std::optional<uint32_t> overrideDepth;
     std::optional<Engine> overrideEngine;
     std::optional<bool> overrideEnableCoi;
+    std::optional<bool> overrideCheckVacuity;
+    std::optional<bool> overrideStrictVacuity;
     std::optional<std::string> overrideProperty;
     std::optional<std::string> overrideVcd;
     std::optional<bool> overrideDumpIr;

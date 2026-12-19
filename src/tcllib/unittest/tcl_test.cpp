@@ -211,3 +211,53 @@ TEST_CASE("TclShell end-to-end read -> elaborate -> prove flow", "[tcl][e2e]") {
     REQUIRE(shell.eval(script));
     CHECK(shell.lastResult() == "PASS PROVEN FAIL");
 }
+
+TEST_CASE("TclShell supports set_vacuity, set_strict_vacuity, check_assumes, check_vacuity",
+          "[tcl][e2e]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    const std::string script = std::string(R"(
+        read {)") + FORMALRNM_EXAMPLES_DIR + R"(/uvlo_monitor.sv}
+        elaborate -top uvlo_monitor
+        set_vacuity true
+        set_strict_vacuity false
+        set a [check_assumes -depth 8]
+        set v [check_vacuity -depth 8 -property p_reset_when_low]
+        list $a $v
+    )";
+
+    INFO("stderr:\n" << err.str() << "\nlastResult: " << shell.lastResult());
+    REQUIRE(shell.eval(script));
+    CHECK(shell.lastResult() == "OK OK");
+
+    CHECK_FALSE(shell.eval("set_vacuity not_a_bool"));
+    CHECK_FALSE(shell.eval("set_strict_vacuity not_a_bool"));
+    CHECK_FALSE(shell.eval("check_assumes -bogus"));
+    CHECK_FALSE(shell.eval("check_vacuity -bogus"));
+}
+
+TEST_CASE("TclShell cover witnesses and strict vacuity end-to-end", "[tcl][e2e]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    const std::string script = std::string(R"(
+        read {)") + FORMALRNM_DESIGNS_DIR + R"(/uvlo_cover_vacuity.sv}
+        elaborate -top uvlo_cover_vacuity
+        set c1 [prove -depth 6 -property c_uvlo_trips]
+        set c2 [prove -depth 6 -property c_cnt_reaches_3]
+        set p1 [prove -depth 6 -no_vacuity -property p_vacuous_negative_vdd]
+        set_vacuity true
+        set p2 [prove -depth 6 -strict_vacuity -property p_vacuous_negative_vdd]
+        reset
+        read {)" + FORMALRNM_DESIGNS_DIR + R"(/contradictory_assumes.sv}
+        elaborate -top contradictory_assumes
+        set a1 [check_assumes -depth 5]
+        set v1 [check_vacuity -depth 5]
+        list $c1 $c2 $p1 $p2 $a1 $v1
+    )";
+
+    INFO("stderr:\n" << err.str() << "\nlastResult: " << shell.lastResult());
+    REQUIRE(shell.eval(script));
+    CHECK(shell.lastResult() == "COVERED UNREACHABLE PASS FAIL UNSAT VACUOUS");
+}

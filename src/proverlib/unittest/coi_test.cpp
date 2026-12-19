@@ -164,3 +164,48 @@ TEST_CASE("COI preserves contradictory assumes for vacuity soundness", "[coi]") 
     CHECK(reportOn.allPassed());
     CHECK(reportOff.allPassed());
 }
+
+TEST_CASE("CoiPruner::pruneForAssumes keeps only assume cone and prune keeps antecedents", "[coi]") {
+    TransitionSystem ts;
+    ts.top = "coi_assume_ant";
+
+    auto idAssume = ts.addSignal({.name = "a_sig", .sort = Sort::real(), .kind = SignalKind::Input});
+    auto idAnt = ts.addSignal({.name = "ant_sig", .sort = Sort::boolean(), .kind = SignalKind::Input});
+    auto idAssert = ts.addSignal({.name = "p_sig", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    auto idCover = ts.addSignal({.name = "c_sig", .sort = Sort::bv(4), .kind = SignalKind::Input});
+
+    ts.properties.push_back({
+        .kind = Property::Kind::Assume,
+        .name = "a_bound",
+        .cond = mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idAssume), mkReal("0.0")}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_only",
+        .cond = mkExpr(Op::Lt, Sort::boolean(), {ts.ref(idAssert), mkBV(8, 4)}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Cover,
+        .name = "c_ant",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idCover), mkBV(1, 4)}),
+        .enable = mkTrue(),
+        .antecedent = ts.ref(idAnt),
+    });
+
+    auto aCoi = CoiPruner(ts).pruneForAssumes();
+    CHECK(aCoi.pruned.find("a_sig").has_value());
+    CHECK_FALSE(aCoi.pruned.find("ant_sig").has_value());
+    CHECK_FALSE(aCoi.pruned.find("p_sig").has_value());
+    CHECK_FALSE(aCoi.pruned.find("c_sig").has_value());
+    CHECK(aCoi.pruned.properties.size() == 1);
+
+    auto cCoi = CoiPruner(ts).prune({"c_ant"});
+    CHECK(cCoi.pruned.find("a_sig").has_value());
+    CHECK(cCoi.pruned.find("ant_sig").has_value());
+    CHECK(cCoi.pruned.find("c_sig").has_value());
+    CHECK_FALSE(cCoi.pruned.find("p_sig").has_value());
+    REQUIRE(cCoi.pruned.covers().size() == 1);
+    REQUIRE(cCoi.pruned.covers()[0]->antecedent != nullptr);
+}

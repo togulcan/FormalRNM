@@ -59,6 +59,10 @@ int CliRunner::runJob(const CliCommand& cmd) {
         job.bmc.engine = *cmd.overrideEngine;
     if (cmd.overrideEnableCoi)
         job.bmc.enableCoi = *cmd.overrideEnableCoi;
+    if (cmd.overrideCheckVacuity)
+        job.bmc.checkVacuity = *cmd.overrideCheckVacuity;
+    if (cmd.overrideStrictVacuity)
+        job.bmc.strictVacuity = *cmd.overrideStrictVacuity;
     if (cmd.overrideProperty)
         job.bmc.property = *cmd.overrideProperty;
     if (cmd.overrideVcd)

@@ -137,11 +137,21 @@ TEST_CASE("TransitionSystem signal registry and property filtering", "[ir]") {
         .enable = mkTrue(),
         .location = "mini.sv:12",
     });
+    ts.properties.push_back({
+        .kind = Property::Kind::Cover,
+        .name = "c_hit",
+        .cond = mkExpr(Op::Gt, Sort::boolean(), {ts.ref(idVout), mkReal("1.0")}),
+        .enable = mkTrue(),
+        .location = "mini.sv:14",
+    });
 
     CHECK(ts.assumes().size() == 1);
     CHECK(ts.assumes()[0]->name == "a_bound");
     CHECK(ts.asserts().size() == 1);
     CHECK(ts.asserts()[0]->name == "p_ok");
+    CHECK(ts.covers().size() == 1);
+    CHECK(ts.covers()[0]->name == "c_hit");
+    CHECK(ts.checkables().size() == 2);
 
     // Pretty-printer smoke checks
     auto exprStr = toString(ts, ts.signals[idVout].def);
@@ -154,6 +164,7 @@ TEST_CASE("TransitionSystem signal registry and property filtering", "[ir]") {
     CHECK(dumped.find("state bv4 cnt") != std::string::npos);
     CHECK(dumped.find("assume a_bound:") != std::string::npos);
     CHECK(dumped.find("assert p_ok:") != std::string::npos);
+    CHECK(dumped.find("cover c_hit:") != std::string::npos);
 
     // Direct IrPrinter usage matches free-function wrappers.
     IrPrinter printer(ts);

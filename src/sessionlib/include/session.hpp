@@ -60,6 +60,8 @@ public:
     Session& setDepth(uint32_t depth);
     Session& setEngine(Engine engine);
     Session& setEnableCoi(bool enable);
+    Session& setCheckVacuity(bool enable);
+    Session& setStrictVacuity(bool enable);
     Session& selectProperty(std::string propertyName);
     Session& clearPropertySelection();
     Session& setShowMonitors(bool show);
@@ -67,6 +69,13 @@ public:
     // --- Stage 4: Prove & Trace export --------------------------------------
     /// Runs the configured verification engine on the converted transition system.
     const BmcReport& prove();
+
+    /// Checks whether all `Assume` constraints remain jointly satisfiable up to `depth`.
+    /// Returns the earliest conflicting cycle, or `std::nullopt` if consistent.
+    std::optional<uint32_t> checkAssumptions();
+
+    /// Runs standalone assumption consistency + assertion trigger reachability checking.
+    VacuityReport checkVacuity();
 
     /// Exports VCD for `propertyName` (or the first failing property if omitted).
     /// Returns true if a counterexample existed and was written; false otherwise.

@@ -147,10 +147,17 @@ std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concu
     if (!label.empty())
         return label;
     const char* prefix = nullptr;
-    if (concurrent)
-        prefix = (kind == ir::Property::Kind::Assert) ? "prop_assert_" : "prop_assume_";
-    else
-        prefix = (kind == ir::Property::Kind::Assert) ? "assert_" : "assume_";
+    switch (kind) {
+        case ir::Property::Kind::Assert:
+            prefix = concurrent ? "prop_assert_" : "assert_";
+            break;
+        case ir::Property::Kind::Assume:
+            prefix = concurrent ? "prop_assume_" : "assume_";
+            break;
+        case ir::Property::Kind::Cover:
+            prefix = concurrent ? "prop_cover_" : "cover_";
+            break;
+    }
     return std::string(prefix) + std::to_string(propCounter_++);
 }
 

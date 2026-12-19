@@ -144,6 +144,11 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
         case ast::ExpressionKind::RangeSelect:
             return convertRangeSelect(expr.as<ast::RangeSelectExpression>(), env);
 
+        case ast::ExpressionKind::LValueReference:
+            if (!ctx_.activeLValue())
+                throw ConvertError("unexpected LValueReference outside compound assignment");
+            return ctx_.activeLValue();
+
         case ast::ExpressionKind::Call: {
             const auto& call = expr.as<ast::CallExpression>();
             if (!call.isSystemCall())

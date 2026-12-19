@@ -202,6 +202,70 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertEqual(fail_rep["p_always_pgood_when_en"].status, fr.CheckStatus.FAIL)
         self.assertIsNotNone(fail_rep["p_always_pgood_when_en"].cex)
 
+    def test_session_vacuity_and_cover_api(self):
+        s = fr.Session()
+        s.read(str(EXAMPLES_DIR / "uvlo_monitor.sv")).set_top("uvlo_monitor").set_depth(8)
+        self.assertTrue(s.check_vacuity_enabled)
+        self.assertFalse(s.strict_vacuity)
+        s.set_vacuity(True).set_strict_vacuity(False)
+
+        self.assertIsNone(s.check_assumptions())
+        vac = s.check_vacuity()
+        self.assertTrue(vac.assumptions_consistent)
+        self.assertIsNone(vac.assume_conflict_cycle)
+        self.assertTrue(vac.ok)
+
+        self.assertTrue(hasattr(fr.CheckStatus, "COVERED"))
+        self.assertTrue(hasattr(fr.CheckStatus, "UNREACHABLE"))
+        self.assertTrue(hasattr(fr.PropertyKind, "COVER"))
+
+    def test_session_cover_and_vacuity_e2e(self):
+        designs_dir = REPO_ROOT / "tests" / "regression" / "designs"
+
+        s = fr.Session()
+        s.read(str(designs_dir / "uvlo_cover_vacuity.sv")).set_top("uvlo_cover_vacuity").set_depth(6)
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        # Cover witness
+        s.select_property("c_uvlo_trips")
+        cov_rep = s.prove()
+        cov = cov_rep["c_uvlo_trips"]
+        self.assertEqual(cov.status, fr.CheckStatus.COVERED)
+        self.assertEqual(cov.kind, fr.PropertyKind.COVER)
+        self.assertTrue(cov.is_cover)
+        self.assertTrue(cov.covered)
+        self.assertTrue(cov.passed)
+        self.assertIsNotNone(cov.cex)
+        wf = fr.cex_to_waveforms(s.signal_names(), cov.cex)
+        self.assertEqual(wf["uvlo_trip"][-1], 1)
+
+        # Unreachable cover
+        s.select_property("c_cnt_reaches_3")
+        unr_rep = s.prove()
+        self.assertFalse(unr_rep.all_passed)
+        self.assertEqual(unr_rep["c_cnt_reaches_3"].status, fr.CheckStatus.UNREACHABLE)
+
+        # Vacuous assertion (warning vs strict failure)
+        s.select_property("p_vacuous_negative_vdd").set_strict_vacuity(False)
+        vac_rep = s.prove()
+        self.assertTrue(vac_rep.all_passed)
+        self.assertTrue(vac_rep.has_vacuous_properties)
+        self.assertTrue(vac_rep["p_vacuous_negative_vdd"].vacuous)
+
+        s.set_strict_vacuity(True)
+        strict_rep = s.prove()
+        self.assertFalse(strict_rep.all_passed)
+
+        # Contradictory assumptions
+        s.reset()
+        s.read(str(designs_dir / "contradictory_assumes.sv")).set_top("contradictory_assumes").set_depth(5)
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+        self.assertEqual(s.check_assumptions(), 0)
+        bad_vac = s.check_vacuity()
+        self.assertFalse(bad_vac.assumptions_consistent)
+        self.assertEqual(bad_vac.assume_conflict_cycle, 0)
+        self.assertFalse(bad_vac.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

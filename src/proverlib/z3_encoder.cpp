@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace formalrnm::detail {
+namespace formalrnm::prover {
 
 Z3TsEncoder::Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix) :
     ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)) {}
@@ -83,6 +83,21 @@ z3::expr Z3TsEncoder::encodePropertyViolation(uint32_t t, const ir::Property& pr
     z3::expr en = prop.enable ? toBool(encodeExpr(t, prop.enable)) : ctx_.bool_val(true);
     z3::expr cond = toBool(encodeExpr(t, prop.cond));
     return en && !cond;
+}
+
+z3::expr Z3TsEncoder::encodeCoverHit(uint32_t t, const ir::Property& prop) {
+    z3::expr en = prop.enable ? toBool(encodeExpr(t, prop.enable)) : ctx_.bool_val(true);
+    z3::expr cond = toBool(encodeExpr(t, prop.cond));
+    if (prop.antecedent)
+        return en && toBool(encodeExpr(t, prop.antecedent)) && cond;
+    return en && cond;
+}
+
+z3::expr Z3TsEncoder::encodePropertyTrigger(uint32_t t, const ir::Property& prop) {
+    z3::expr en = prop.enable ? toBool(encodeExpr(t, prop.enable)) : ctx_.bool_val(true);
+    if (prop.antecedent)
+        return en && toBool(encodeExpr(t, prop.antecedent));
+    return en;
 }
 
 z3::expr Z3TsEncoder::toBool(const z3::expr& e) {
@@ -343,4 +358,4 @@ z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::ExprPtr& e) {
     throw std::runtime_error("unsupported IR operator in SMT encoder");
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::prover

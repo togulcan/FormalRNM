@@ -6,6 +6,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <slang/ast/symbols/InstanceSymbols.h>
 
+#include <filesystem>
+
 using namespace formalrnm;
 
 TEST_CASE("Session staged read -> elaborate lifecycle and cache invalidation", "[session]") {
@@ -208,4 +210,83 @@ depth = 4
     REQUIRE(elabRes.ok());
     auto converted = AstConverter(*elabRes.design).convert();
     CHECK(converted.top == "uvlo_monitor");
+
+    // TOML vacuity flags and Session vacuity helpers.
+    auto vacJob = JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+[bmc]
+depth = 8
+vacuity = false
+strict_vacuity = true
+)",
+                                             FORMALRNM_EXAMPLES_DIR);
+    CHECK_FALSE(vacJob.bmc.checkVacuity);
+    CHECK(vacJob.bmc.strictVacuity);
+
+    Session vs;
+    vs.read(FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv").setTop("uvlo_monitor").setDepth(8);
+    vs.setCheckVacuity(true).setStrictVacuity(false);
+    CHECK_FALSE(vs.checkAssumptions().has_value());
+    auto vacRep = vs.checkVacuity();
+    CHECK(vacRep.assumptionsConsistent);
+
+    // Invalid non-boolean vacuity TOML values must throw.
+    CHECK_THROWS(JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+[bmc]
+vacuity = "yes"
+)",
+                                            FORMALRNM_EXAMPLES_DIR));
+    CHECK_THROWS(JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+[bmc]
+strict_vacuity = 1
+)",
+                                            FORMALRNM_EXAMPLES_DIR));
+}
+
+TEST_CASE("Session cover witness VCD export and contradictory assume checks", "[session][e2e]") {
+    Session s;
+    s.read(FORMALRNM_DESIGNS_DIR "/contradictory_assumes.sv")
+        .setTop("contradictory_assumes")
+        .setDepth(5);
+    REQUIRE(s.elaborate());
+    CHECK(s.checkAssumptions() == 0);
+    auto badVac = s.checkVacuity();
+    CHECK_FALSE(badVac.assumptionsConsistent);
+    CHECK(badVac.assumeConflictCycle == 0);
+    CHECK_FALSE(badVac.ok());
+
+    s.reset();
+    s.read(FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv")
+        .setTop("uvlo_cover_vacuity")
+        .setDepth(6);
+    REQUIRE(s.elaborate());
+    auto vac = s.checkVacuity();
+    CHECK(vac.assumptionsConsistent);
+    bool sawVacuous = false;
+    bool sawLive = false;
+    for (const auto& p : vac.properties) {
+        if (p.name == "p_vacuous_negative_vdd")
+            sawVacuous = !p.triggered;
+        if (p.name == "p_nonvacuous_trip")
+            sawLive = p.triggered;
+    }
+    CHECK(sawVacuous);
+    CHECK(sawLive);
+
+    s.selectProperty("c_uvlo_trips");
+    const auto& rep = s.prove();
+    CHECK(rep.allPassed());
+    CHECK(rep.results[0].status == CheckStatus::Covered);
+
+    auto vcdPath = std::filesystem::temp_directory_path() / "formalrnm_session_cover_test.vcd";
+    std::error_code ec;
+    std::filesystem::remove(vcdPath, ec);
+    CHECK(s.writeVcd(vcdPath.string(), "c_uvlo_trips"));
+    CHECK(std::filesystem::exists(vcdPath));
+    std::filesystem::remove(vcdPath, ec);
 }

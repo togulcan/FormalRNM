@@ -8,9 +8,27 @@
 #include <slang/ast/expressions/AssertionExpr.h>
 #include <slang/ast/statements/MiscStatements.h>
 
+#include <optional>
+
 namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
+
+namespace {
+
+std::optional<ir::Property::Kind> mapAssertionKind(ast::AssertionKind kind) {
+    switch (kind) {
+        case ast::AssertionKind::Assert: return ir::Property::Kind::Assert;
+        case ast::AssertionKind::Assume: return ir::Property::Kind::Assume;
+        case ast::AssertionKind::CoverProperty:
+        case ast::AssertionKind::CoverSequence: return ir::Property::Kind::Cover;
+        case ast::AssertionKind::Restrict:
+        case ast::AssertionKind::Expect: return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+} // namespace
 
 AssertionConverter::AssertionConverter(ConvertContext& ctx, ExprConverter& exprConverter) :
     AstConverterBase(ctx), exprConverter_(exprConverter) {}
@@ -25,14 +43,12 @@ ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCon
 void AssertionConverter::convertImmediate(const ast::ImmediateAssertionStatement& ia,
                                           const ConvertContext::Env& env,
                                           const ir::ExprPtr& pathCond, const std::string& label) {
-    if (ia.assertionKind != ast::AssertionKind::Assert &&
-        ia.assertionKind != ast::AssertionKind::Assume) {
-        return; // ignore cover/expect in Phase 1
-    }
+    auto propKind = mapAssertionKind(ia.assertionKind);
+    if (!propKind)
+        return; // ignore restrict/expect
 
     ir::Property prop;
-    prop.kind = (ia.assertionKind == ast::AssertionKind::Assert) ? ir::Property::Kind::Assert
-                                                                 : ir::Property::Kind::Assume;
+    prop.kind = *propKind;
     prop.name = ctx_.nextPropertyName(prop.kind, /*concurrent=*/false, label);
     prop.cond = TypeConverter::toBool(exprConverter_.convert(ia.cond, env));
     prop.enable = pathCond;
@@ -43,10 +59,9 @@ void AssertionConverter::convertImmediate(const ast::ImmediateAssertionStatement
 
 void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStatement& ca,
                                            const std::string& label) {
-    if (ca.assertionKind != ast::AssertionKind::Assert &&
-        ca.assertionKind != ast::AssertionKind::Assume) {
-        return;
-    }
+    auto propKind = mapAssertionKind(ca.assertionKind);
+    if (!propKind)
+        return; // ignore restrict/expect
 
     const ast::AssertionExpr* spec = &ca.propertySpec;
     ir::ExprPtr disableCond = ir::mkFalse();
@@ -69,8 +84,7 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
     }
 
     ir::Property prop;
-    prop.kind = (ca.assertionKind == ast::AssertionKind::Assert) ? ir::Property::Kind::Assert
-                                                                 : ir::Property::Kind::Assume;
+    prop.kind = *propKind;
     prop.name = ctx_.nextPropertyName(prop.kind, /*concurrent=*/true, label);
     prop.location = ctx_.locString(ca.sourceRange.start());
     prop.concurrent = true;
@@ -99,6 +113,24 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
         prop.cond = cons;
         ctx_.addProperty(std::move(prop));
         return;
+    }
+
+    // Top-level overlapped implication (`ant |-> cons` or `ant -> cons`):
+    // record `antecedent` for non-vacuous cover hits and assertion vacuity checks.
+    if (spec->kind == ast::AssertionExprKind::Binary) {
+        const auto& bin = spec->as<ast::BinaryAssertionExpr>();
+        if (bin.op == ast::BinaryAssertionOperator::OverlappedImplication ||
+            bin.op == ast::BinaryAssertionOperator::Implies) {
+            bool usedPast = false;
+            ir::ExprPtr l = convertAssertionBool(bin.left, usedPast);
+            ir::ExprPtr r = convertAssertionBool(bin.right, usedPast);
+            prop.antecedent = l;
+            prop.cond = ir::mkImplies(l, r);
+            prop.enable =
+                usedPast ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond)) : notDisabled;
+            ctx_.addProperty(std::move(prop));
+            return;
+        }
     }
 
     bool usedPast = false;

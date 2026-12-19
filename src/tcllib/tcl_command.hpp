@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace formalrnm::detail {
+namespace formalrnm::tcl {
 
 class TclCommand {
 public:
@@ -23,6 +23,6 @@ public:
                         TclCommandContext& ctx) = 0;
 };
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::tcl
 
 #endif // FORMALRNM_HAS_TCL

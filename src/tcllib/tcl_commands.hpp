@@ -9,7 +9,7 @@
 #include <memory>
 #include <vector>
 
-namespace formalrnm::detail {
+namespace formalrnm::tcl {
 
 using TclCommandList = std::vector<std::unique_ptr<TclCommand>>;
 
@@ -17,6 +17,6 @@ void registerDesignCommands(TclCommandList& cmds);
 void registerProverCommands(TclCommandList& cmds);
 void registerUtilityCommands(TclCommandList& cmds);
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::tcl
 
 #endif // FORMALRNM_HAS_TCL

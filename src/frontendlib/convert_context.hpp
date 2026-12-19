@@ -49,6 +49,24 @@ public:
         bool prev_;
     };
 
+    /// RAII scope guard binding the active LHS value for slang's `LValueReferenceExpression`
+    /// inside compound assignments (`+=`, `-=`, etc.).
+    class LValueScope {
+    public:
+        LValueScope(ConvertContext& ctx, ir::ExprPtr val) :
+            ctx_(ctx), prev_(ctx.activeLValue()) {
+            ctx_.setActiveLValue(std::move(val));
+        }
+        ~LValueScope() { ctx_.setActiveLValue(std::move(prev_)); }
+
+        LValueScope(const LValueScope&) = delete;
+        LValueScope& operator=(const LValueScope&) = delete;
+
+    private:
+        ConvertContext& ctx_;
+        ir::ExprPtr prev_;
+    };
+
     explicit ConvertContext(Design& design);
 
     ir::TransitionSystem& ts() { return ts_; }
@@ -80,6 +98,9 @@ public:
     bool activeUsedPast() const { return activeUsedPast_; }
     void setActiveUsedPast(bool used) { activeUsedPast_ = used; }
 
+    const ir::ExprPtr& activeLValue() const { return activeLValue_; }
+    void setActiveLValue(ir::ExprPtr val) { activeLValue_ = std::move(val); }
+
 private:
     Design& design_;
     const slang::SourceManager& sm_;
@@ -88,6 +109,7 @@ private:
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
     bool activeUsedPast_ = false;
+    ir::ExprPtr activeLValue_;
 };
 
 } // namespace formalrnm::frontend

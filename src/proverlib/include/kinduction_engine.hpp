@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Unbounded k-Induction verification engine.
+// Unbounded k-Induction verification engine (with cover witness checking).
 #pragma once
 
 #include "model_checker.hpp"
@@ -16,6 +16,10 @@ private:
     static PropertyResult proveSingleProperty(const ir::TransitionSystem& origTs,
                                               const ir::Property& origProp,
                                               const BmcOptions& options);
+
+    static PropertyResult checkSingleCover(const ir::TransitionSystem& origTs,
+                                           const ir::Property& origProp,
+                                           const BmcOptions& options);
 };
 
 } // namespace formalrnm

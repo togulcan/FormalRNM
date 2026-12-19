@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-namespace formalrnm::detail {
+namespace formalrnm::tcl {
 
 #if TCL_MAJOR_VERSION < 9
 using TclSize = int;
@@ -75,6 +75,6 @@ inline const char* stateToString(Session::State st) {
     return "unknown";
 }
 
-} // namespace formalrnm::detail
+} // namespace formalrnm::tcl
 
 #endif // FORMALRNM_HAS_TCL

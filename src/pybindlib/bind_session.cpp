@@ -56,6 +56,12 @@ void bindSessionTypes(nb::module_& m) {
             "enable_coi", [](const JobConfig& j) { return j.bmc.enableCoi; },
             [](JobConfig& j, bool c) { j.bmc.enableCoi = c; })
         .def_prop_rw(
+            "check_vacuity", [](const JobConfig& j) { return j.bmc.checkVacuity; },
+            [](JobConfig& j, bool v) { j.bmc.checkVacuity = v; })
+        .def_prop_rw(
+            "strict_vacuity", [](const JobConfig& j) { return j.bmc.strictVacuity; },
+            [](JobConfig& j, bool s) { j.bmc.strictVacuity = s; })
+        .def_prop_rw(
             "property", [](const JobConfig& j) { return j.bmc.property; },
             [](JobConfig& j, std::optional<std::string> p) { j.bmc.property = std::move(p); })
         .def_prop_rw(
@@ -105,6 +111,10 @@ void bindSessionTypes(nb::module_& m) {
              nb::rv_policy::reference_internal)
         .def("set_coi", &Session::setEnableCoi, nb::arg("enable"),
              nb::rv_policy::reference_internal)
+        .def("set_vacuity", &Session::setCheckVacuity, nb::arg("enable"),
+             nb::rv_policy::reference_internal)
+        .def("set_strict_vacuity", &Session::setStrictVacuity, nb::arg("enable"),
+             nb::rv_policy::reference_internal)
         .def("select_property", &Session::selectProperty, nb::arg("property_name"),
              nb::rv_policy::reference_internal)
         .def("clear_property_selection", &Session::clearPropertySelection,
@@ -113,6 +123,10 @@ void bindSessionTypes(nb::module_& m) {
              nb::rv_policy::reference_internal)
         .def("prove", &Session::prove, nb::rv_policy::reference_internal,
              "Run Z3 formal verification on the converted design.")
+        .def("check_assumptions", &Session::checkAssumptions,
+             "Check whether assumptions remain jointly satisfiable up to depth.")
+        .def("check_vacuity", &Session::checkVacuity,
+             "Check assumption consistency and assertion trigger reachability.")
         .def("write_vcd", &Session::writeVcd, nb::arg("path"), nb::arg("property") = std::nullopt,
              "Write counterexample trace to a VCD file.")
         .def("format_trace",
@@ -170,6 +184,10 @@ void bindSessionTypes(nb::module_& m) {
         .def_prop_ro("depth", [](const Session& s) { return s.bmcOptions().depth; })
         .def_prop_ro("engine", [](const Session& s) { return s.bmcOptions().engine; })
         .def_prop_ro("enable_coi", [](const Session& s) { return s.bmcOptions().enableCoi; })
+        .def_prop_ro("check_vacuity_enabled",
+                     [](const Session& s) { return s.bmcOptions().checkVacuity; })
+        .def_prop_ro("strict_vacuity",
+                     [](const Session& s) { return s.bmcOptions().strictVacuity; })
         .def_prop_ro("selected_property", [](const Session& s) { return s.bmcOptions().property; })
         .def_prop_ro("show_monitors", [](const Session& s) { return s.bmcOptions().showMonitors; })
         .def_prop_ro("last_report",

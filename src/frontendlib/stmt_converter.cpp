@@ -184,11 +184,14 @@ void StmtConverter::convertExprStmt(const ast::ExpressionStatement& es,
     if (es.expr.kind != ast::ExpressionKind::Assignment)
         throw ConvertError("unsupported non-assignment expression statement");
     const auto& assign = es.expr.as<ast::AssignmentExpression>();
-    ir::ExprPtr rhs = exprConverter_.convert(assign.right(), blockingEnv);
+    ir::ExprPtr rhs;
     if (assign.isCompound()) {
+        // slang embeds the compound operator and an LValueReferenceExpression inside right().
         ir::ExprPtr lhsVal = exprConverter_.convert(assign.left(), blockingEnv);
-        rhs = exprConverter_.convertBinaryOp(*assign.op, lhsVal, rhs,
-                                             *TypeConverter::typeToSort(*assign.left().type));
+        ConvertContext::LValueScope lvScope(ctx_, std::move(lhsVal));
+        rhs = exprConverter_.convert(assign.right(), blockingEnv);
+    } else {
+        rhs = exprConverter_.convert(assign.right(), blockingEnv);
     }
     ConvertContext::Env& target = (assign.isNonBlocking() && isSequential) ? nbaEnv : blockingEnv;
     writeTarget(assign.left(), rhs, blockingEnv, target);
