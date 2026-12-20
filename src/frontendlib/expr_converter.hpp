@@ -5,15 +5,22 @@
 #include "ast_converter_base.hpp"
 #include "ir.hpp"
 
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace slang::ast {
 enum class BinaryOperator;
+class AssignmentPatternExpressionBase;
 class CallExpression;
 class ConcatenationExpression;
 class ConditionalExpression;
 class ElementSelectExpression;
 class Expression;
+class MemberAccessExpression;
 class RangeSelectExpression;
 class ReplicationExpression;
 class UnaryExpression;
@@ -22,15 +29,40 @@ class ValueExpressionBase;
 
 namespace formalrnm::frontend {
 
+class StmtConverter;
+
 class ExprConverter final : public AstConverterBase {
 public:
+    using LeafValueList = ConvertContext::LeafValueList;
+
+    /// Resolved target of a symbol / unpacked-member / unpacked-element / packed-slice chain.
+    struct ResolvedPath {
+        const slang::ast::Symbol* root = nullptr;
+        std::string unpackedPath; ///< "" for scalars; ".V", "[0]", "[0].V", etc.
+        bool hasSlice = false;
+        uint32_t hi = 0;
+        uint32_t lo = 0;
+    };
+
     explicit ExprConverter(ConvertContext& ctx);
 
     std::string_view converterName() const override { return "ExprConverter"; }
 
+    void setStmtConverter(StmtConverter* stmtConverter) { stmtConverter_ = stmtConverter; }
+
     ir::ExprPtr convert(const slang::ast::Expression& expr, const ConvertContext::Env& env);
+    LeafValueList convertAggregate(const slang::ast::Expression& expr,
+                                   const ConvertContext::Env& env);
     ir::ExprPtr convertBinaryOp(slang::ast::BinaryOperator op, const ir::ExprPtr& rawL,
                                 const ir::ExprPtr& rawR, const ir::Sort& resultSort);
+
+    std::optional<int64_t> evalConstInt(const slang::ast::Expression& expr,
+                                        const ConvertContext::Env& env);
+    std::pair<uint32_t, uint32_t> evalRangeBounds(const slang::ast::RangeSelectExpression& sel,
+                                                  const ConvertContext::Env& env);
+    std::optional<ResolvedPath> tryResolvePath(const slang::ast::Expression& expr,
+                                               const ConvertContext::Env& env);
+    ResolvedPath resolvePath(const slang::ast::Expression& expr, const ConvertContext::Env& env);
 
 private:
     ir::ExprPtr convertNamedValue(const slang::ast::ValueExpressionBase& nv,
@@ -48,8 +80,16 @@ private:
                                      const ConvertContext::Env& env);
     ir::ExprPtr convertRangeSelect(const slang::ast::RangeSelectExpression& sel,
                                    const ConvertContext::Env& env);
+    ir::ExprPtr convertMemberAccess(const slang::ast::MemberAccessExpression& mem,
+                                    const ConvertContext::Env& env);
+    ir::ExprPtr convertPackedAssignmentPattern(const slang::ast::AssignmentPatternExpressionBase& pat,
+                                               const ConvertContext::Env& env);
     ir::ExprPtr convertSystemCall(const slang::ast::CallExpression& call,
                                   const ConvertContext::Env& env);
+    LeafValueList convertUserFunctionCall(const slang::ast::CallExpression& call,
+                                          const ConvertContext::Env& env);
+
+    StmtConverter* stmtConverter_ = nullptr;
 };
 
 } // namespace formalrnm::frontend

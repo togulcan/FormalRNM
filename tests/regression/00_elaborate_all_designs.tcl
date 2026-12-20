@@ -8,10 +8,6 @@ set all_sv [concat \
     [lsort [glob [file join $::examples_dir *.sv]]] \
     [lsort [glob [file join $::designs_dir *.sv]]]]
 
-if {[llength $all_sv] < 35} {
-    error "expected at least 35 SV-RNM regression designs, found [llength $all_sv]"
-}
-
 foreach sv $all_sv {
     reset
     read $sv

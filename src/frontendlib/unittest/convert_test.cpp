@@ -460,3 +460,382 @@ TEST_CASE("convert handles compound assignments, always @*, initial, and enums",
     CHECK(ts.signals[*idAcc].next != nullptr);
     CHECK(ts.signals[*idDone].kind == SignalKind::Wire);
 }
+
+TEST_CASE("convert handles SVA $rose, $fell, $stable, and $changed", "[convert][sva]") {
+    const std::string sv = R"(
+        module edge_sva_m (
+            input logic clk,
+            input logic en,
+            input logic [3:0] code,
+            input real  vin
+        );
+          a_rose:    assert property (@(posedge clk) $rose(en) |-> (vin >= 0.0));
+          a_fell:    assert property (@(posedge clk) $fell(en) |-> (code == 4'd0));
+          a_stable:  assert property (@(posedge clk) $stable(vin) |-> $stable(en));
+          c_changed: cover  property (@(posedge clk) $changed(code));
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    CHECK(ts.properties.size() == 4);
+    size_t pastMons = 0;
+    size_t hasPastMons = 0;
+    for (const auto& s : ts.signals) {
+        if (s.isMonitor && s.name.find("__mon_past_") == 0)
+            ++pastMons;
+        if (s.isMonitor && s.name.find("__mon_has_past_") == 0)
+            ++hasPastMons;
+    }
+    CHECK(pastMons >= 5);
+    CHECK(hasPastMons >= 4);
+}
+
+TEST_CASE("convert handles SVA multi-cycle sequence delays ##N and ##[m:n]", "[convert][sva]") {
+    const std::string sv = R"(
+        module seq_delay_m (
+            input logic clk,
+            input logic req,
+            input logic ack,
+            input logic done
+        );
+          a_fixed:  assert property (@(posedge clk) req |-> ##2 ack);
+          a_chain:  assert property (@(posedge clk) req |-> ack ##1 done);
+          a_window: assert property (@(posedge clk) req |-> ##[1:3] ack);
+          a_nonov:  assert property (@(posedge clk) req |=> ##1 ack);
+          a_ant:    assert property (@(posedge clk) (req ##2 ack) |-> done);
+          c_seq:    cover  property (@(posedge clk) req ##[1:2] ack ##1 done);
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    CHECK(ts.properties.size() == 6);
+    CHECK(ts.asserts().size() == 5);
+    CHECK(ts.covers().size() == 1);
+
+    size_t seqMons = 0;
+    size_t winMons = 0;
+    for (const auto& s : ts.signals) {
+        if (s.isMonitor && s.name.find("__mon_seq_") == 0)
+            ++seqMons;
+        if (s.isMonitor && s.name.find("__mon_win_") == 0)
+            ++winMons;
+    }
+    CHECK(seqMons >= 4);
+    CHECK(winMons == 3);
+}
+
+TEST_CASE("convert rejects unbounded SVA sequence delay", "[convert][sva][error]") {
+    const std::string sv = R"(
+        module bad_seq_m (
+            input logic clk,
+            input logic req,
+            input logic ack
+        );
+          a_unbounded: assert property (@(posedge clk) req |-> ##[1:$] ack);
+        endmodule
+    )";
+
+    CHECK_THROWS_AS(convertInline(sv), ConvertError);
+}
+
+TEST_CASE("convert unrolls static for loops, inc/dec, and repeat loops", "[convert][loops]") {
+    const std::string sv = R"(
+        module loops_m (
+            input  logic [3:0] in_bits,
+            input  real        ch [0:3],
+            output logic [3:0] rev_bits,
+            output real        sum_out,
+            output logic [3:0] rep_cnt
+        );
+          always_comb begin
+            sum_out = 0.0;
+            for (int i = 0; i < 4; i++) begin
+              sum_out += ch[i];
+            end
+            for (int j = 3; j >= 0; j--) begin
+              rev_bits[j] = in_bits[3 - j];
+            end
+            rep_cnt = 4'd0;
+            repeat (3) begin
+              rep_cnt++;
+            end
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("ch[0]").has_value());
+    REQUIRE(ts.find("ch[3]").has_value());
+    REQUIRE(ts.find("sum_out").has_value());
+    REQUIRE(ts.find("rev_bits").has_value());
+    REQUIRE(ts.find("rep_cnt").has_value());
+    // Loop variables must not leak into transition system signals.
+    CHECK_FALSE(ts.find("i").has_value());
+    CHECK_FALSE(ts.find("j").has_value());
+}
+
+TEST_CASE("convert rejects non-constant and oversized for loops", "[convert][loops][error]") {
+    const std::string nonConstSv = R"(
+        module bad_loop_dyn (
+            input  logic [3:0] n,
+            output logic [3:0] acc
+        );
+          always_comb begin
+            acc = 4'd0;
+            for (int i = 0; i < n; i++)
+              acc += 4'd1;
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(nonConstSv), ConvertError);
+
+    const std::string hugeSv = R"(
+        module bad_loop_huge (
+            output int acc
+        );
+          always_comb begin
+            acc = 0;
+            for (int i = 0; i < 300; i++)
+              acc += 1;
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(hugeSv), ConvertError);
+}
+
+TEST_CASE("convert inlines user-defined functions with early return and structs",
+          "[convert][func]") {
+    const std::string sv = R"(
+        module func_m (
+            input  real x,
+            input  real lo,
+            input  real hi,
+            output real clamped,
+            output real abs_x,
+            output real scaled_v,
+            output real scaled_i
+        );
+          typedef struct {
+            real V;
+            real I;
+          } ee_net_t;
+
+          function automatic real abs_real(input real a);
+            if (a < 0.0)
+              return -a;
+            return a;
+          endfunction
+
+          function automatic real clamp_real(input real v, input real mn, input real mx);
+            if (v < mn)
+              clamp_real = mn;
+            else if (v > mx)
+              clamp_real = mx;
+            else
+              clamp_real = v;
+          endfunction
+
+          function automatic ee_net_t scale_net(input ee_net_t n, input real k);
+            ee_net_t r;
+            r.V = n.V * k;
+            r.I = n.I * k;
+            return r;
+          endfunction
+
+          ee_net_t out_net;
+          assign clamped = clamp_real(x, lo, hi);
+          assign abs_x   = abs_real(x);
+          assign out_net = scale_net('{V: x, I: 0.5}, 2.0);
+          assign scaled_v = out_net.V;
+          assign scaled_i = out_net.I;
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("clamped").has_value());
+    REQUIRE(ts.find("abs_x").has_value());
+    REQUIRE(ts.find("out_net.V").has_value());
+    REQUIRE(ts.find("out_net.I").has_value());
+    REQUIRE(ts.find("scaled_v").has_value());
+    REQUIRE(ts.find("scaled_i").has_value());
+    CHECK(ts.signals[*ts.find("out_net.V")].sort.isReal());
+    CHECK(ts.signals[*ts.find("out_net.I")].sort.isReal());
+}
+
+TEST_CASE("convert rejects recursive user-defined function exceeding depth limit",
+          "[convert][func][error]") {
+    const std::string sv = R"(
+        module bad_rec_m (
+            input  int x,
+            output int y
+        );
+          function automatic int inf_rec(input int n);
+            return inf_rec(n + 1);
+          endfunction
+          assign y = inf_rec(x);
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(sv), ConvertError);
+}
+
+TEST_CASE("convert flattens packed/unpacked structs, unpacked arrays, and ports",
+          "[convert][aggregate]") {
+    const std::string sv = R"(
+        typedef struct {
+          real V;
+          real I;
+        } ee_net_t;
+
+        typedef struct packed {
+          logic       ok;
+          logic [2:0] code;
+        } status_t;
+
+        module buf_sub (
+            input  ee_net_t in_n,
+            output ee_net_t out_n
+        );
+          assign out_n = '{V: in_n.V, I: in_n.I * 0.5};
+        endmodule
+
+        module agg_top (
+            input  ee_net_t  src,
+            input  real      arr_desc [3:0],
+            output ee_net_t  dst,
+            output ee_net_t  bus [0:1],
+            output status_t  st,
+            output real      first_elem
+        );
+          buf_sub u_buf (.in_n(src), .out_n(dst));
+          assign bus[0] = src;
+          assign bus[1] = dst;
+          assign first_elem = arr_desc[3];
+          always_comb begin
+            st = '{ok: 1'b1, code: 3'd5};
+            if (dst.V < 1.0)
+              st.ok = 1'b0;
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("src.V").has_value());
+    REQUIRE(ts.find("src.I").has_value());
+    REQUIRE(ts.find("dst.V").has_value());
+    REQUIRE(ts.find("dst.I").has_value());
+    REQUIRE(ts.find("u_buf.in_n.V").has_value());
+    REQUIRE(ts.find("u_buf.out_n.I").has_value());
+    REQUIRE(ts.find("bus[0].V").has_value());
+    REQUIRE(ts.find("bus[1].I").has_value());
+    REQUIRE(ts.find("arr_desc[3]").has_value());
+    REQUIRE(ts.find("arr_desc[0]").has_value());
+    REQUIRE(ts.find("st").has_value());
+    CHECK(ts.signals[*ts.find("st")].sort == Sort::bv(4, false));
+    CHECK(ts.signals[*ts.find("src.V")].isTopPort);
+    CHECK(ts.signals[*ts.find("dst.I")].kind == SignalKind::Wire);
+}
+
+TEST_CASE("convert avoids duplicate has_past monitors and handles standalone assert sequences",
+          "[convert][sva]") {
+    const std::string sv = R"(
+        module standalone_seq_m (
+            input logic clk,
+            input logic a,
+            input logic b
+        );
+          a_standalone: assert property (@(posedge clk) a ##1 b);
+          a_delay_only: assert property (@(posedge clk) ##2 b);
+          c_rose_seq:   cover  property (@(posedge clk) $rose(a) ##1 b);
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.properties.size() == 3);
+    // Standalone `a ##1 b` must NOT collapse to `seq_mon && b` (which would fail at cycle 0);
+    // `a_delay_only` must gate its enable on a 2-cycle delay monitor.
+    CHECK(ts.properties[1].enable != nullptr);
+    CHECK(ts.properties[1].enable->op != Op::ConstBV);
+
+    // `$rose(a) ##1 b` should synthesize exactly 1 `has_past` monitor (not duplicated).
+    size_t hasPastCount = 0;
+    for (const auto& s : ts.signals) {
+        if (s.isMonitor && s.name.find("__mon_has_past_") == 0)
+            ++hasPastCount;
+    }
+    CHECK(hasPastCount == 1);
+}
+
+TEST_CASE("convert supports aggregate localparam arrays/structs and rejects packed OOB select",
+          "[convert][aggregate]") {
+    const std::string sv = R"(
+        module param_agg_m (
+            input  real x [0:3],
+            output real weighted,
+            output real nom_v
+        );
+          typedef struct {
+            real V;
+            real I;
+          } ee_net_t;
+
+          localparam real W [0:3] = '{0.1, 0.2, 0.3, 0.4};
+          localparam ee_net_t NOM = '{V: 1.8, I: 0.05};
+
+          ee_net_t out_n;
+          assign out_n = NOM;
+          assign nom_v = out_n.V;
+
+          always_comb begin
+            weighted = 0.0;
+            for (int i = 0; i < 4; i++)
+              weighted += x[i] * W[i];
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("weighted").has_value());
+    REQUIRE(ts.find("nom_v").has_value());
+    CHECK(ts.signals[*ts.find("weighted")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("nom_v")].kind == SignalKind::Wire);
+
+    const std::string oobSv = R"(
+        module packed_oob_m (
+            input  logic [3:0] v,
+            output logic       b
+        );
+          always_comb begin
+            b = 1'b0;
+            for (int i = 0; i < 5; i++)
+              b = v[i];
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(oobSv), ConvertError);
+}
+
+TEST_CASE("convert handles symbolic early return inside for loop in user function",
+          "[convert][func][loops]") {
+    const std::string sv = R"(
+        module fn_loop_ret_m (
+            input  real ch [0:3],
+            output int  first_hi
+        );
+          function automatic int find_first(input real a [0:3]);
+            for (int i = 0; i < 4; i++) begin
+              if (a[i] > 2.0)
+                return i;
+            end
+            return -1;
+          endfunction
+
+          assign first_hi = find_first(ch);
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    auto id = ts.find("first_hi");
+    REQUIRE(id.has_value());
+    CHECK(ts.signals[*id].kind == SignalKind::Wire);
+    CHECK(ts.signals[*id].def != nullptr);
+}

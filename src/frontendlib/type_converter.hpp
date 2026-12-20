@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace slang {
 class ConstantValue;
@@ -20,12 +21,29 @@ namespace formalrnm::frontend {
 
 class TypeConverter {
 public:
+    struct LeafSpec {
+        std::string suffix; ///< "" for scalars; ".V", "[0]", "[0].V", etc. for aggregates.
+        ir::Sort sort;
+    };
+
     /// Converts a double into an exact, Z3-parseable decimal string (no scientific notation).
     static std::string doubleToExactRealText(double v);
 
     static ir::ExprPtr svIntToIr(const slang::SVInt& sv);
     static ir::ExprPtr constantToIr(const slang::ConstantValue& cv);
     static std::optional<ir::Sort> typeToSort(const slang::ast::Type& ty);
+
+    /// Flattens scalars, packed structs/arrays, unpacked structs, and fixed-size unpacked arrays
+    /// into leaf signal specs in canonical field / declaration-range order.
+    static std::vector<LeafSpec> flattenLeaves(const slang::ast::Type& ty);
+
+    /// Flattens a compile-time constant value (scalar, unpacked struct, or fixed-size unpacked
+    /// array) into `(suffix, ir::ExprPtr)` leaves matching `flattenLeaves(ty)`.
+    static std::vector<std::pair<std::string, ir::ExprPtr>> flattenConstant(
+        const slang::ast::Type& ty, const slang::ConstantValue& cv);
+
+    /// Attempts to constant-fold a pure bit-vector / boolean IR expression into a 64-bit integer.
+    static std::optional<int64_t> tryEvalConstInt(const ir::ExprPtr& e);
 
     static ir::ExprPtr toBool(const ir::ExprPtr& e);
     static ir::ExprPtr coerceSort(const ir::ExprPtr& e, const ir::Sort& target);

@@ -4,11 +4,14 @@
 
 #include "ir.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace slang {
 class SourceLocation;
@@ -29,7 +32,23 @@ namespace formalrnm::frontend {
 
 class ConvertContext {
 public:
-    using Env = std::unordered_map<const slang::ast::Symbol*, ir::ExprPtr>;
+    struct EnvKey {
+        const slang::ast::Symbol* root = nullptr;
+        std::string path; ///< "" for scalars; ".V", "[0]", "[0].V", etc. for aggregates.
+
+        bool operator==(const EnvKey&) const = default;
+    };
+
+    struct EnvKeyHash {
+        size_t operator()(const EnvKey& k) const noexcept {
+            size_t h1 = std::hash<const slang::ast::Symbol*>{}(k.root);
+            size_t h2 = std::hash<std::string>{}(k.path);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    using Env = std::unordered_map<EnvKey, ir::ExprPtr, EnvKeyHash>;
+    using LeafValueList = std::vector<std::pair<std::string, ir::ExprPtr>>;
 
     /// RAII scope guard for tracking `$past` usage within a single SVA simple expression.
     class PastScope {
@@ -77,10 +96,15 @@ public:
     std::string locString(slang::SourceLocation loc) const;
     std::optional<int64_t> evalConstInt(const slang::ast::Expression& expr) const;
     std::pair<uint32_t, uint32_t> evalRangeBounds(const slang::ast::RangeSelectExpression& sel) const;
+    std::pair<uint32_t, uint32_t> evalRangeBoundsFromInts(
+        const slang::ast::RangeSelectExpression& sel, int64_t lVal, int64_t rVal) const;
 
+    ir::SignalId registerSignal(EnvKey key, ir::Signal sig);
     ir::SignalId registerSignal(const slang::ast::Symbol* sym, ir::Signal sig);
+    std::optional<ir::SignalId> findSignal(const EnvKey& key) const;
     std::optional<ir::SignalId> findSignal(const slang::ast::Symbol* sym) const;
-    ir::ExprPtr readSymbol(const slang::ast::Symbol& sym, const Env& blockingEnv) const;
+    ir::ExprPtr readSymbol(const slang::ast::Symbol& sym, const Env& blockingEnv,
+                           const std::string& path = "") const;
 
     void bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs);
     void bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo, const ir::ExprPtr& rhs);
@@ -105,7 +129,7 @@ private:
     Design& design_;
     const slang::SourceManager& sm_;
     ir::TransitionSystem ts_;
-    std::unordered_map<const slang::ast::Symbol*, ir::SignalId> symToSig_;
+    std::unordered_map<EnvKey, ir::SignalId, EnvKeyHash> symToSig_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
     bool activeUsedPast_ = false;

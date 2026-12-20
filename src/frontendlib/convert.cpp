@@ -19,6 +19,7 @@ ir::TransitionSystem AstConverter::convert() {
     frontend::ExprConverter exprConverter(ctx);
     frontend::AssertionConverter assertionConverter(ctx, exprConverter);
     frontend::StmtConverter stmtConverter(ctx, exprConverter, assertionConverter);
+    exprConverter.setStmtConverter(&stmtConverter);
     frontend::SymbolConverter symbolConverter(ctx, exprConverter, stmtConverter);
 
     const auto& top = ctx.topInstance();

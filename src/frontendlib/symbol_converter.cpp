@@ -65,19 +65,23 @@ void SymbolConverter::collectScope(const ast::Scope& scope, const std::string& p
             case ast::SymbolKind::Variable:
             case ast::SymbolKind::Net: {
                 const auto& valSym = member.as<ast::ValueSymbol>();
-                auto sort = TypeConverter::typeToSort(valSym.getType());
-                if (!sort)
+                auto leaves = TypeConverter::flattenLeaves(valSym.getType());
+                if (leaves.empty())
                     continue;
 
-                std::string fullName = prefix + std::string(valSym.name);
                 bool isTopPort = topPorts.contains(&member);
-                ctx_.registerSignal(&member, {
-                                                 .name = fullName,
-                                                 .sort = *sort,
-                                                 .kind = ir::SignalKind::Input,
-                                                 .location = ctx_.locString(member.location),
-                                                 .isTopPort = isTopPort,
-                                             });
+                std::string loc = ctx_.locString(member.location);
+                for (const auto& leaf : leaves) {
+                    std::string fullName = prefix + std::string(valSym.name) + leaf.suffix;
+                    ctx_.registerSignal(ConvertContext::EnvKey{&member, leaf.suffix},
+                                        {
+                                            .name = std::move(fullName),
+                                            .sort = leaf.sort,
+                                            .kind = ir::SignalKind::Input,
+                                            .location = loc,
+                                            .isTopPort = isTopPort,
+                                        });
+                }
                 break;
             }
 
@@ -168,70 +172,87 @@ void SymbolConverter::convertChildPortConnections(const ast::InstanceSymbol& chi
         if (!conn || conn->port.kind != ast::SymbolKind::Port)
             continue;
         const auto& port = conn->port.as<ast::PortSymbol>();
-        if (!port.internalSymbol)
+        if (!port.internalSymbol || !ast::ValueSymbol::isKind(port.internalSymbol->kind))
             continue;
-        auto childSigId = ctx_.findSignal(port.internalSymbol);
-        if (!childSigId)
+        auto leaves =
+            TypeConverter::flattenLeaves(port.internalSymbol->as<ast::ValueSymbol>().getType());
+        if (leaves.empty())
             continue;
         const ast::Expression* connExpr = conn->getExpression();
-        if (!connExpr)
+        if (!connExpr || connExpr->kind == ast::ExpressionKind::EmptyArgument)
             continue;
 
         if (port.direction == ast::ArgumentDirection::In) {
-            ir::ExprPtr val = exprConverter_.convert(*connExpr, emptyEnv);
-            ctx_.bindWireDriver(*childSigId, val);
+            auto vals = exprConverter_.convertAggregate(*connExpr, emptyEnv);
+            if (vals.size() != leaves.size())
+                throw ConvertError("input port connection shape mismatch: " +
+                                   std::string(port.name));
+            for (size_t i = 0; i < leaves.size(); ++i) {
+                auto childSigId =
+                    ctx_.findSignal(ConvertContext::EnvKey{port.internalSymbol, leaves[i].suffix});
+                if (childSigId)
+                    ctx_.bindWireDriver(*childSigId, vals[i].second);
+            }
         } else if (port.direction == ast::ArgumentDirection::Out) {
+            ExprConverter::LeafValueList childVals;
+            childVals.reserve(leaves.size());
+            bool allFound = true;
+            for (const auto& leaf : leaves) {
+                auto childSigId =
+                    ctx_.findSignal(ConvertContext::EnvKey{port.internalSymbol, leaf.suffix});
+                if (!childSigId) {
+                    allFound = false;
+                    break;
+                }
+                childVals.emplace_back(leaf.suffix, ts().ref(*childSigId));
+            }
+            if (!allFound)
+                continue;
             // slang encodes output port bindings as AssignmentExpression(lhs = EmptyArg).
             if (const auto* assign = connExpr->as_if<ast::AssignmentExpression>()) {
-                assignContinuousLhs(assign->left(), ts().ref(*childSigId));
+                assignContinuousAggregateLhs(assign->left(), childVals);
             } else {
-                assignContinuousLhs(*connExpr, ts().ref(*childSigId));
+                assignContinuousAggregateLhs(*connExpr, childVals);
             }
         }
     }
 }
 
 void SymbolConverter::assignContinuousLhs(const ast::Expression& lhs, const ir::ExprPtr& rhs) {
-    switch (lhs.kind) {
-        case ast::ExpressionKind::NamedValue:
-        case ast::ExpressionKind::HierarchicalValue: {
-            const auto& nv = lhs.as<ast::ValueExpressionBase>();
-            auto id = ctx_.findSignal(&nv.symbol);
-            if (!id)
-                throw ConvertError("unknown LHS signal: " + std::string(nv.symbol.name));
-            ctx_.bindWireDriver(*id, rhs);
-            return;
-        }
-        case ast::ExpressionKind::ElementSelect: {
-            const auto& sel = lhs.as<ast::ElementSelectExpression>();
-            const auto* nv = sel.value().as_if<ast::ValueExpressionBase>();
-            if (!nv)
-                throw ConvertError("unsupported complex element-select LHS");
-            auto id = ctx_.findSignal(&nv->symbol);
-            if (!id)
-                throw ConvertError("unknown LHS signal in element select");
-            auto idx = ctx_.evalConstInt(sel.selector());
-            if (!idx)
-                throw ConvertError("non-constant element-select index on LHS");
-            auto bit = static_cast<uint32_t>(
-                sel.value().type->getFixedRange().translateIndex(static_cast<int32_t>(*idx)));
-            ctx_.bindWireSliceDriver(*id, bit, bit, rhs);
-            return;
-        }
-        case ast::ExpressionKind::RangeSelect: {
-            const auto& sel = lhs.as<ast::RangeSelectExpression>();
-            const auto* nv = sel.value().as_if<ast::ValueExpressionBase>();
-            if (!nv)
-                throw ConvertError("unsupported complex range-select LHS");
-            auto id = ctx_.findSignal(&nv->symbol);
-            if (!id)
-                throw ConvertError("unknown LHS signal in range select");
-            auto [hi, lo] = ctx_.evalRangeBounds(sel);
-            ctx_.bindWireSliceDriver(*id, hi, lo, rhs);
-            return;
-        }
-        default:
-            throw ConvertError("unsupported continuous assignment LHS kind");
+    ConvertContext::Env emptyEnv;
+    auto rp = exprConverter_.resolvePath(lhs, emptyEnv);
+    auto id = ctx_.findSignal(ConvertContext::EnvKey{rp.root, rp.unpackedPath});
+    if (!id)
+        throw ConvertError("unknown LHS signal: " + std::string(rp.root->name) + rp.unpackedPath);
+    if (!rp.hasSlice)
+        ctx_.bindWireDriver(*id, rhs);
+    else
+        ctx_.bindWireSliceDriver(*id, rp.hi, rp.lo, rhs);
+}
+
+void SymbolConverter::assignContinuousAggregateLhs(const ast::Expression& lhs,
+                                                   const ConvertContext::LeafValueList& values) {
+    auto leaves = TypeConverter::flattenLeaves(*lhs.type);
+    if (leaves.size() == 1 && leaves[0].suffix.empty()) {
+        if (values.size() != 1)
+            throw ConvertError("continuous aggregate/scalar assignment shape mismatch");
+        assignContinuousLhs(lhs, values[0].second);
+        return;
+    }
+
+    ConvertContext::Env emptyEnv;
+    auto rp = exprConverter_.resolvePath(lhs, emptyEnv);
+    if (rp.hasSlice)
+        throw ConvertError("unexpected packed slice on aggregate continuous assignment LHS");
+    if (leaves.size() != values.size())
+        throw ConvertError("continuous aggregate assignment leaf count mismatch");
+
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        ConvertContext::EnvKey key{rp.root, rp.unpackedPath + leaves[i].suffix};
+        auto id = ctx_.findSignal(key);
+        if (!id)
+            throw ConvertError("unknown LHS signal: " + std::string(rp.root->name) + key.path);
+        ctx_.bindWireDriver(*id, values[i].second);
     }
 }
 
@@ -240,6 +261,12 @@ void SymbolConverter::convertContinuousAssign(const ast::Expression& expr) {
     if (!assign)
         throw ConvertError("expected assignment expression in continuous assign");
     ConvertContext::Env emptyEnv;
+    auto lhsLeaves = TypeConverter::flattenLeaves(*assign->left().type);
+    if (lhsLeaves.size() > 1 || (!lhsLeaves.empty() && !lhsLeaves[0].suffix.empty())) {
+        auto vals = exprConverter_.convertAggregate(assign->right(), emptyEnv);
+        assignContinuousAggregateLhs(assign->left(), vals);
+        return;
+    }
     ir::ExprPtr rhs = exprConverter_.convert(assign->right(), emptyEnv);
     assignContinuousLhs(assign->left(), rhs);
 }
@@ -358,8 +385,8 @@ void SymbolConverter::convertCombinationalBlock(const ast::Statement& body) {
     ConvertContext::Env blockingEnv;
     ConvertContext::Env dummyNba;
     stmtConverter_.convert(body, blockingEnv, dummyNba, ir::mkTrue(), /*isSequential=*/false);
-    for (const auto& [sym, val] : blockingEnv) {
-        if (auto id = ctx_.findSignal(sym))
+    for (const auto& [key, val] : blockingEnv) {
+        if (auto id = ctx_.findSignal(key))
             ctx_.bindWireDriver(*id, val);
     }
 }
@@ -389,8 +416,8 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
         ConvertContext::Env rstBlock;
         ConvertContext::Env rstNba;
         stmtConverter_.convert(*rstBranch, rstBlock, rstNba, ir::mkTrue(), /*isSequential=*/true);
-        for (const auto& [sym, val] : rstNba) {
-            if (auto id = ctx_.findSignal(sym))
+        for (const auto& [key, val] : rstNba) {
+            if (auto id = ctx_.findSignal(key))
                 ctx_.bindStateInit(*id, val);
         }
     }
@@ -399,8 +426,8 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
     stmtConverter_.convert(*inner, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
-    for (const auto& [sym, val] : nbaEnv) {
-        if (auto id = ctx_.findSignal(sym))
+    for (const auto& [key, val] : nbaEnv) {
+        if (auto id = ctx_.findSignal(key))
             ctx_.bindStateNext(*id, val);
     }
 }
@@ -409,8 +436,8 @@ void SymbolConverter::convertInitialBlock(const ast::Statement& body) {
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
     stmtConverter_.convert(body, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/false);
-    for (const auto& [sym, val] : blockingEnv) {
-        if (auto id = ctx_.findSignal(sym))
+    for (const auto& [key, val] : blockingEnv) {
+        if (auto id = ctx_.findSignal(key))
             ctx_.bindStateInit(*id, val);
     }
 }

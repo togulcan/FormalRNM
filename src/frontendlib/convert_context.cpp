@@ -48,31 +48,26 @@ std::optional<int64_t> ConvertContext::evalConstInt(const ast::Expression& expr)
     return cv.integer().as<int64_t>();
 }
 
-std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBounds(
-    const ast::RangeSelectExpression& sel) const {
+std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBoundsFromInts(
+    const ast::RangeSelectExpression& sel, int64_t lVal, int64_t rVal) const {
     auto range = sel.value().type->getFixedRange();
-    auto lOpt = evalConstInt(sel.left());
-    auto rOpt = evalConstInt(sel.right());
-    if (!lOpt || !rOpt)
-        throw ConvertError("non-constant range-select bounds are not supported");
-
     int32_t lIdx = 0;
     int32_t rIdx = 0;
     switch (sel.getSelectionKind()) {
         case ast::RangeSelectionKind::Simple:
-            lIdx = range.translateIndex(static_cast<int32_t>(*lOpt));
-            rIdx = range.translateIndex(static_cast<int32_t>(*rOpt));
+            lIdx = range.translateIndex(static_cast<int32_t>(lVal));
+            rIdx = range.translateIndex(static_cast<int32_t>(rVal));
             break;
         case ast::RangeSelectionKind::IndexedUp: {
-            int32_t base = range.translateIndex(static_cast<int32_t>(*lOpt));
-            int32_t width = static_cast<int32_t>(*rOpt);
+            int32_t base = range.translateIndex(static_cast<int32_t>(lVal));
+            int32_t width = static_cast<int32_t>(rVal);
             rIdx = base;
             lIdx = base + width - 1;
             break;
         }
         case ast::RangeSelectionKind::IndexedDown: {
-            int32_t base = range.translateIndex(static_cast<int32_t>(*lOpt));
-            int32_t width = static_cast<int32_t>(*rOpt);
+            int32_t base = range.translateIndex(static_cast<int32_t>(lVal));
+            int32_t width = static_cast<int32_t>(rVal);
             lIdx = base;
             rIdx = base - width + 1;
             break;
@@ -83,24 +78,43 @@ std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBounds(
     return {hi, lo};
 }
 
-ir::SignalId ConvertContext::registerSignal(const ast::Symbol* sym, ir::Signal sig) {
+std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBounds(
+    const ast::RangeSelectExpression& sel) const {
+    auto lOpt = evalConstInt(sel.left());
+    auto rOpt = evalConstInt(sel.right());
+    if (!lOpt || !rOpt)
+        throw ConvertError("non-constant range-select bounds are not supported");
+    return evalRangeBoundsFromInts(sel, *lOpt, *rOpt);
+}
+
+ir::SignalId ConvertContext::registerSignal(EnvKey key, ir::Signal sig) {
     auto id = ts_.addSignal(std::move(sig));
-    symToSig_[sym] = id;
+    symToSig_[std::move(key)] = id;
     return id;
 }
 
-std::optional<ir::SignalId> ConvertContext::findSignal(const ast::Symbol* sym) const {
-    if (auto it = symToSig_.find(sym); it != symToSig_.end())
+ir::SignalId ConvertContext::registerSignal(const ast::Symbol* sym, ir::Signal sig) {
+    return registerSignal(EnvKey{sym, ""}, std::move(sig));
+}
+
+std::optional<ir::SignalId> ConvertContext::findSignal(const EnvKey& key) const {
+    if (auto it = symToSig_.find(key); it != symToSig_.end())
         return it->second;
     return std::nullopt;
 }
 
-ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blockingEnv) const {
-    if (auto it = blockingEnv.find(&sym); it != blockingEnv.end())
+std::optional<ir::SignalId> ConvertContext::findSignal(const ast::Symbol* sym) const {
+    return findSignal(EnvKey{sym, ""});
+}
+
+ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blockingEnv,
+                                       const std::string& path) const {
+    EnvKey key{&sym, path};
+    if (auto it = blockingEnv.find(key); it != blockingEnv.end())
         return it->second;
-    if (auto it = symToSig_.find(&sym); it != symToSig_.end())
+    if (auto it = symToSig_.find(key); it != symToSig_.end())
         return ts_.ref(it->second);
-    throw ConvertError("reference to unknown symbol: " + std::string(sym.name));
+    throw ConvertError("reference to unknown symbol: " + std::string(sym.name) + path);
 }
 
 void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs) {

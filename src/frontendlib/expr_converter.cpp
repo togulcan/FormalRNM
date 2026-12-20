@@ -2,10 +2,12 @@
 #include "expr_converter.hpp"
 
 #include "convert.hpp"
+#include "stmt_converter.hpp"
 #include "type_converter.hpp"
 
 #include <slang/ast/EvalContext.h>
 #include <slang/ast/Expression.h>
+#include <slang/ast/expressions/AssignmentExpressions.h>
 #include <slang/ast/expressions/CallExpression.h>
 #include <slang/ast/expressions/ConversionExpression.h>
 #include <slang/ast/expressions/LiteralExpressions.h>
@@ -14,6 +16,8 @@
 #include <slang/ast/expressions/SelectExpressions.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
 #include <slang/ast/symbols/ParameterSymbols.h>
+#include <slang/ast/symbols/SubroutineSymbols.h>
+#include <slang/ast/symbols/VariableSymbols.h>
 #include <slang/ast/types/AllTypes.h>
 #include <slang/ast/types/Type.h>
 #include <slang/numeric/ConstantValue.h>
@@ -144,6 +148,15 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
         case ast::ExpressionKind::RangeSelect:
             return convertRangeSelect(expr.as<ast::RangeSelectExpression>(), env);
 
+        case ast::ExpressionKind::MemberAccess:
+            return convertMemberAccess(expr.as<ast::MemberAccessExpression>(), env);
+
+        case ast::ExpressionKind::SimpleAssignmentPattern:
+        case ast::ExpressionKind::StructuredAssignmentPattern:
+        case ast::ExpressionKind::ReplicatedAssignmentPattern:
+            return convertPackedAssignmentPattern(
+                static_cast<const ast::AssignmentPatternExpressionBase&>(expr), env);
+
         case ast::ExpressionKind::LValueReference:
             if (!ctx_.activeLValue())
                 throw ConvertError("unexpected LValueReference outside compound assignment");
@@ -151,13 +164,271 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
 
         case ast::ExpressionKind::Call: {
             const auto& call = expr.as<ast::CallExpression>();
-            if (!call.isSystemCall())
-                throw ConvertError("user-defined function calls are not supported yet");
-            return convertSystemCall(call, env);
+            if (call.isSystemCall())
+                return convertSystemCall(call, env);
+            auto leaves = convertUserFunctionCall(call, env);
+            if (leaves.size() != 1 || !leaves[0].first.empty())
+                throw ConvertError("non-scalar function call used in scalar context: " +
+                                   std::string(call.getSubroutineName()));
+            return leaves[0].second;
         }
 
         default:
             throw ConvertError("unsupported expression kind in FormalRNM subset");
+    }
+}
+
+std::optional<int64_t> ExprConverter::evalConstInt(const ast::Expression& expr,
+                                                   const ConvertContext::Env& env) {
+    if (auto c = ctx_.evalConstInt(expr))
+        return c;
+    return TypeConverter::tryEvalConstInt(convert(expr, env));
+}
+
+std::pair<uint32_t, uint32_t> ExprConverter::evalRangeBounds(const ast::RangeSelectExpression& sel,
+                                                             const ConvertContext::Env& env) {
+    auto lOpt = evalConstInt(sel.left(), env);
+    auto rOpt = evalConstInt(sel.right(), env);
+    if (!lOpt || !rOpt)
+        throw ConvertError("non-constant range-select bounds are not supported");
+    return ctx_.evalRangeBoundsFromInts(sel, *lOpt, *rOpt);
+}
+
+std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
+    const ast::Expression& expr, const ConvertContext::Env& env) {
+    switch (expr.kind) {
+        case ast::ExpressionKind::NamedValue:
+        case ast::ExpressionKind::HierarchicalValue: {
+            const auto& nv = expr.as<ast::ValueExpressionBase>();
+            if (nv.symbol.kind == ast::SymbolKind::Parameter ||
+                nv.symbol.kind == ast::SymbolKind::EnumValue ||
+                nv.symbol.kind == ast::SymbolKind::Genvar) {
+                return std::nullopt;
+            }
+            return ResolvedPath{.root = &nv.symbol};
+        }
+        case ast::ExpressionKind::MemberAccess: {
+            const auto& mem = expr.as<ast::MemberAccessExpression>();
+            auto base = tryResolvePath(mem.value(), env);
+            if (!base)
+                return std::nullopt;
+            const auto& baseCanon = mem.value().type->getCanonicalType();
+            if (baseCanon.kind == ast::SymbolKind::UnpackedStructType) {
+                base->unpackedPath += "." + std::string(mem.member.name);
+                return base;
+            }
+            if (baseCanon.kind == ast::SymbolKind::PackedStructType) {
+                const auto& field = mem.member.as<ast::FieldSymbol>();
+                uint32_t fieldLo = static_cast<uint32_t>(field.bitOffset);
+                uint32_t fieldW = static_cast<uint32_t>(field.getType().getBitWidth());
+                uint32_t baseLo = base->hasSlice ? base->lo : 0;
+                base->hasSlice = true;
+                base->lo = baseLo + fieldLo;
+                base->hi = base->lo + fieldW - 1;
+                return base;
+            }
+            return std::nullopt;
+        }
+        case ast::ExpressionKind::ElementSelect: {
+            const auto& sel = expr.as<ast::ElementSelectExpression>();
+            auto base = tryResolvePath(sel.value(), env);
+            if (!base)
+                return std::nullopt;
+            auto idx = evalConstInt(sel.selector(), env);
+            if (!idx)
+                throw ConvertError("non-constant element-select index is not supported");
+            const auto& baseCanon = sel.value().type->getCanonicalType();
+            if (baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
+                const auto& arrTy = baseCanon.as<ast::FixedSizeUnpackedArrayType>();
+                if (!arrTy.range.containsPoint(static_cast<int32_t>(*idx)))
+                    throw ConvertError("unpacked array index out of bounds");
+                base->unpackedPath += "[" + std::to_string(*idx) + "]";
+                return base;
+            }
+            const auto range = sel.value().type->getFixedRange();
+            if (!range.containsPoint(static_cast<int32_t>(*idx)))
+                throw ConvertError("packed element-select index out of bounds");
+            uint32_t elemW = static_cast<uint32_t>(sel.type->getBitWidth());
+            uint32_t translated = static_cast<uint32_t>(
+                range.translateIndex(static_cast<int32_t>(*idx)));
+            uint32_t baseLo = base->hasSlice ? base->lo : 0;
+            base->hasSlice = true;
+            base->lo = baseLo + translated * elemW;
+            base->hi = base->lo + elemW - 1;
+            return base;
+        }
+        case ast::ExpressionKind::RangeSelect: {
+            const auto& sel = expr.as<ast::RangeSelectExpression>();
+            auto base = tryResolvePath(sel.value(), env);
+            if (!base)
+                return std::nullopt;
+            auto [hiIdx, loIdx] = evalRangeBounds(sel, env);
+            uint32_t elemW = 1;
+            const auto& baseCanon = sel.value().type->getCanonicalType();
+            if (baseCanon.kind == ast::SymbolKind::PackedArrayType)
+                elemW = static_cast<uint32_t>(
+                    baseCanon.as<ast::PackedArrayType>().elementType.getBitWidth());
+            uint32_t baseLo = base->hasSlice ? base->lo : 0;
+            base->hasSlice = true;
+            base->lo = baseLo + loIdx * elemW;
+            base->hi = baseLo + (hiIdx + 1) * elemW - 1;
+            return base;
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+ExprConverter::ResolvedPath ExprConverter::resolvePath(const ast::Expression& expr,
+                                                       const ConvertContext::Env& env) {
+    if (auto rp = tryResolvePath(expr, env))
+        return *rp;
+    throw ConvertError("unsupported target path expression");
+}
+
+ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expression& expr,
+                                                             const ConvertContext::Env& env) {
+    auto leaves = TypeConverter::flattenLeaves(*expr.type);
+    if (leaves.empty())
+        throw ConvertError("unsupported aggregate expression type");
+
+    // Scalar (includes packed structs and packed arrays).
+    if (leaves.size() == 1 && leaves[0].suffix.empty())
+        return {{"", TypeConverter::coerceSort(convert(expr, env), leaves[0].sort)}};
+
+    const auto& canon = expr.type->getCanonicalType();
+
+    switch (expr.kind) {
+        case ast::ExpressionKind::Conversion:
+            return convertAggregate(expr.as<ast::ConversionExpression>().operand(), env);
+
+        case ast::ExpressionKind::ConditionalOp: {
+            const auto& c = expr.as<ast::ConditionalExpression>();
+            ir::ExprPtr cond = ir::mkTrue();
+            for (const auto& item : c.conditions)
+                cond = ir::mkAnd(cond, TypeConverter::toBool(convert(*item.expr, env)));
+            auto tVals = convertAggregate(c.left(), env);
+            auto fVals = convertAggregate(c.right(), env);
+            if (tVals.size() != fVals.size() || tVals.size() != leaves.size())
+                throw ConvertError("mismatched aggregate branch shapes in conditional expression");
+            LeafValueList out;
+            out.reserve(leaves.size());
+            for (size_t i = 0; i < leaves.size(); ++i) {
+                ir::ExprPtr t = TypeConverter::coerceSort(tVals[i].second, leaves[i].sort);
+                ir::ExprPtr f = TypeConverter::coerceSort(fVals[i].second, leaves[i].sort);
+                out.emplace_back(leaves[i].suffix, ir::mkIte(cond, t, f));
+            }
+            return out;
+        }
+
+        case ast::ExpressionKind::SimpleAssignmentPattern:
+        case ast::ExpressionKind::StructuredAssignmentPattern:
+        case ast::ExpressionKind::ReplicatedAssignmentPattern: {
+            const auto& pat = static_cast<const ast::AssignmentPatternExpressionBase&>(expr);
+            auto elems = pat.elements();
+            LeafValueList out;
+            if (canon.kind == ast::SymbolKind::UnpackedStructType) {
+                const auto& st = canon.as<ast::UnpackedStructType>();
+                if (elems.size() != st.fields.size())
+                    throw ConvertError("assignment pattern field count mismatch");
+                for (size_t i = 0; i < st.fields.size(); ++i) {
+                    const auto* field = st.fields[i];
+                    auto subVals = convertAggregate(*elems[i], env);
+                    std::string prefix = "." + std::string(field->name);
+                    for (auto& [suf, val] : subVals)
+                        out.emplace_back(prefix + suf, std::move(val));
+                }
+                return out;
+            }
+            if (canon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
+                const auto& arr = canon.as<ast::FixedSizeUnpackedArrayType>();
+                const auto range = arr.range;
+                if (elems.size() != range.width())
+                    throw ConvertError("assignment pattern array element count mismatch");
+                const int32_t step = range.isDescending() ? -1 : 1;
+                int32_t idx = range.left;
+                for (size_t i = 0; i < elems.size(); ++i, idx += step) {
+                    auto subVals = convertAggregate(*elems[i], env);
+                    std::string prefix = "[" + std::to_string(idx) + "]";
+                    for (auto& [suf, val] : subVals)
+                        out.emplace_back(prefix + suf, std::move(val));
+                }
+                return out;
+            }
+            throw ConvertError("unsupported aggregate assignment pattern type");
+        }
+
+        case ast::ExpressionKind::Call: {
+            const auto& call = expr.as<ast::CallExpression>();
+            if (call.isSystemCall())
+                throw ConvertError("system call cannot produce aggregate value");
+            return convertUserFunctionCall(call, env);
+        }
+
+        case ast::ExpressionKind::NamedValue:
+        case ast::ExpressionKind::HierarchicalValue:
+        case ast::ExpressionKind::MemberAccess:
+        case ast::ExpressionKind::ElementSelect: {
+            if (expr.kind == ast::ExpressionKind::NamedValue ||
+                expr.kind == ast::ExpressionKind::HierarchicalValue) {
+                const auto& nv = expr.as<ast::ValueExpressionBase>();
+                if (nv.symbol.kind == ast::SymbolKind::Parameter) {
+                    return TypeConverter::flattenConstant(
+                        *expr.type, nv.symbol.as<ast::ParameterSymbol>().getValue());
+                }
+            }
+            if (auto rp = tryResolvePath(expr, env)) {
+                LeafValueList out;
+                out.reserve(leaves.size());
+                for (const auto& leaf : leaves) {
+                    out.emplace_back(leaf.suffix,
+                                     ctx_.readSymbol(*rp->root, env, rp->unpackedPath + leaf.suffix));
+                }
+                return out;
+            }
+            if (expr.kind == ast::ExpressionKind::MemberAccess) {
+                const auto& mem = expr.as<ast::MemberAccessExpression>();
+                auto baseVals = convertAggregate(mem.value(), env);
+                std::string matchPrefix = "." + std::string(mem.member.name);
+                LeafValueList out;
+                for (auto& [suf, val] : baseVals) {
+                    if (suf.rfind(matchPrefix, 0) == 0 &&
+                        (suf.size() == matchPrefix.size() || suf[matchPrefix.size()] == '.' ||
+                         suf[matchPrefix.size()] == '[')) {
+                        out.emplace_back(suf.substr(matchPrefix.size()), std::move(val));
+                    }
+                }
+                if (out.empty())
+                    throw ConvertError("failed to resolve aggregate member: " + matchPrefix);
+                return out;
+            }
+            if (expr.kind == ast::ExpressionKind::ElementSelect) {
+                const auto& sel = expr.as<ast::ElementSelectExpression>();
+                auto idx = evalConstInt(sel.selector(), env);
+                if (!idx)
+                    throw ConvertError("non-constant unpacked array index");
+                const auto& selBaseCanon = sel.value().type->getCanonicalType();
+                if (selBaseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
+                    const auto& arrTy = selBaseCanon.as<ast::FixedSizeUnpackedArrayType>();
+                    if (!arrTy.range.containsPoint(static_cast<int32_t>(*idx)))
+                        throw ConvertError("unpacked array index out of bounds");
+                }
+                auto baseVals = convertAggregate(sel.value(), env);
+                std::string matchPrefix = "[" + std::to_string(*idx) + "]";
+                LeafValueList out;
+                for (auto& [suf, val] : baseVals) {
+                    if (suf.rfind(matchPrefix, 0) == 0)
+                        out.emplace_back(suf.substr(matchPrefix.size()), std::move(val));
+                }
+                if (out.empty())
+                    throw ConvertError("failed to resolve aggregate array element: " + matchPrefix);
+                return out;
+            }
+            throw ConvertError("unsupported aggregate path expression");
+        }
+
+        default:
+            throw ConvertError("unsupported aggregate expression kind");
     }
 }
 
@@ -227,7 +498,7 @@ ir::ExprPtr ExprConverter::convertConcatenation(const ast::ConcatenationExpressi
 
 ir::ExprPtr ExprConverter::convertReplication(const ast::ReplicationExpression& rep,
                                               const ConvertContext::Env& env) {
-    auto cnt = ctx_.evalConstInt(rep.count());
+    auto cnt = evalConstInt(rep.count(), env);
     if (!cnt || *cnt <= 0)
         throw ConvertError("replication count must be a positive constant");
     ir::ExprPtr inner = convert(rep.concat(), env);
@@ -240,20 +511,120 @@ ir::ExprPtr ExprConverter::convertReplication(const ast::ReplicationExpression& 
 
 ir::ExprPtr ExprConverter::convertElementSelect(const ast::ElementSelectExpression& sel,
                                                 const ConvertContext::Env& env) {
-    ir::ExprPtr val = convert(sel.value(), env);
-    auto idx = ctx_.evalConstInt(sel.selector());
+    auto idx = evalConstInt(sel.selector(), env);
     if (!idx)
         throw ConvertError("dynamic bit-select index is not supported yet");
-    auto bit = static_cast<uint32_t>(
-        sel.value().type->getFixedRange().translateIndex(static_cast<int32_t>(*idx)));
-    return ir::mkExtract(val, bit, bit);
+
+    const auto& baseCanon = sel.value().type->getCanonicalType();
+    if (baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
+        const auto& arrTy = baseCanon.as<ast::FixedSizeUnpackedArrayType>();
+        if (!arrTy.range.containsPoint(static_cast<int32_t>(*idx)))
+            throw ConvertError("unpacked array index out of bounds");
+        if (auto rp = tryResolvePath(sel, env))
+            return ctx_.readSymbol(*rp->root, env, rp->unpackedPath);
+        auto baseVals = convertAggregate(sel.value(), env);
+        std::string targetKey = "[" + std::to_string(*idx) + "]";
+        for (const auto& [suf, val] : baseVals) {
+            if (suf == targetKey)
+                return val;
+        }
+        throw ConvertError("failed to resolve unpacked array element: " + targetKey);
+    }
+
+    ir::ExprPtr val = convert(sel.value(), env);
+    const auto range = sel.value().type->getFixedRange();
+    if (!range.containsPoint(static_cast<int32_t>(*idx)))
+        throw ConvertError("packed element-select index out of bounds");
+    uint32_t elemW = static_cast<uint32_t>(sel.type->getBitWidth());
+    uint32_t translated = static_cast<uint32_t>(range.translateIndex(static_cast<int32_t>(*idx)));
+    uint32_t lo = translated * elemW;
+    uint32_t hi = lo + elemW - 1;
+    ir::ExprPtr extracted = ir::mkExtract(val, hi, lo);
+    if (auto sort = TypeConverter::typeToSort(*sel.type))
+        return TypeConverter::coerceSort(extracted, *sort);
+    return extracted;
 }
 
 ir::ExprPtr ExprConverter::convertRangeSelect(const ast::RangeSelectExpression& sel,
                                               const ConvertContext::Env& env) {
     ir::ExprPtr val = convert(sel.value(), env);
-    auto [hi, lo] = ctx_.evalRangeBounds(sel);
+    auto [hiIdx, loIdx] = evalRangeBounds(sel, env);
+    uint32_t elemW = 1;
+    const auto& baseCanon = sel.value().type->getCanonicalType();
+    if (baseCanon.kind == ast::SymbolKind::PackedArrayType)
+        elemW =
+            static_cast<uint32_t>(baseCanon.as<ast::PackedArrayType>().elementType.getBitWidth());
+    uint32_t lo = loIdx * elemW;
+    uint32_t hi = (hiIdx + 1) * elemW - 1;
     return ir::mkExtract(val, hi, lo);
+}
+
+ir::ExprPtr ExprConverter::convertMemberAccess(const ast::MemberAccessExpression& mem,
+                                               const ConvertContext::Env& env) {
+    const auto& baseCanon = mem.value().type->getCanonicalType();
+    if (baseCanon.kind == ast::SymbolKind::PackedStructType) {
+        ir::ExprPtr base = convert(mem.value(), env);
+        const auto& field = mem.member.as<ast::FieldSymbol>();
+        uint32_t lo = static_cast<uint32_t>(field.bitOffset);
+        uint32_t w = static_cast<uint32_t>(field.getType().getBitWidth());
+        ir::ExprPtr extracted = ir::mkExtract(base, lo + w - 1, lo);
+        if (auto sort = TypeConverter::typeToSort(field.getType()))
+            return TypeConverter::coerceSort(extracted, *sort);
+        return extracted;
+    }
+
+    if (baseCanon.kind == ast::SymbolKind::UnpackedStructType) {
+        if (auto rp = tryResolvePath(mem, env))
+            return ctx_.readSymbol(*rp->root, env, rp->unpackedPath);
+        auto baseVals = convertAggregate(mem.value(), env);
+        std::string targetKey = "." + std::string(mem.member.name);
+        for (const auto& [suf, val] : baseVals) {
+            if (suf == targetKey)
+                return val;
+        }
+        throw ConvertError("failed to resolve unpacked struct member: " + targetKey);
+    }
+
+    throw ConvertError("unsupported member access base type");
+}
+
+ir::ExprPtr ExprConverter::convertPackedAssignmentPattern(
+    const ast::AssignmentPatternExpressionBase& pat, const ConvertContext::Env& env) {
+    const auto& canon = pat.type->getCanonicalType();
+    auto targetSort = TypeConverter::typeToSort(canon);
+    if (!targetSort || !targetSort->isBV())
+        throw ConvertError("unsupported assignment pattern in scalar context");
+
+    auto elems = pat.elements();
+    if (canon.kind == ast::SymbolKind::PackedStructType) {
+        const auto& st = canon.as<ast::PackedStructType>();
+        ir::ExprPtr acc = TypeConverter::defaultZero(*targetSort);
+        uint32_t fieldIdx = 0;
+        for (const auto& member : st.membersOfType<ast::FieldSymbol>()) {
+            if (fieldIdx >= elems.size())
+                throw ConvertError("packed struct assignment pattern field count mismatch");
+            ir::ExprPtr fv = convert(*elems[fieldIdx++], env);
+            uint32_t lo = static_cast<uint32_t>(member.bitOffset);
+            uint32_t w = static_cast<uint32_t>(member.getType().getBitWidth());
+            acc = TypeConverter::replaceSlice(acc, targetSort->width, lo + w - 1, lo, fv);
+        }
+        return acc;
+    }
+
+    if (canon.kind == ast::SymbolKind::PackedArrayType) {
+        const auto& arr = canon.as<ast::PackedArrayType>();
+        uint32_t elemW = static_cast<uint32_t>(arr.elementType.getBitWidth());
+        std::vector<ir::ExprPtr> parts;
+        parts.reserve(elems.size());
+        for (const auto* e : elems)
+            parts.push_back(TypeConverter::coerceSort(convert(*e, env), ir::Sort::bv(elemW, false)));
+        if (parts.empty())
+            return TypeConverter::defaultZero(*targetSort);
+        return TypeConverter::coerceSort(ir::mkExpr(ir::Op::Concat, ir::Sort::bv(targetSort->width, false), std::move(parts)),
+                                         *targetSort);
+    }
+
+    throw ConvertError("unsupported packed assignment pattern type");
 }
 
 ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
@@ -300,7 +671,7 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
             throw ConvertError("$past expects at least 1 argument");
         int64_t ticks = 1;
         if (args.size() >= 2 && args[1]->kind != ast::ExpressionKind::EmptyArgument) {
-            auto t = ctx_.evalConstInt(*args[1]);
+            auto t = evalConstInt(*args[1], env);
             if (!t || *t <= 0)
                 throw ConvertError("$past number of ticks must be a positive constant");
             ticks = *t;
@@ -314,7 +685,53 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
         return cur;
     }
 
+    if (name == "$rose" || name == "$fell" || name == "$stable" || name == "$changed") {
+        if (args.empty())
+            throw ConvertError(std::string(name) + " expects at least 1 argument");
+        ir::ExprPtr cur = convert(*args[0], env);
+        auto monId = ctx_.synthesizeMonitor("past", cur->sort, /*init=*/nullptr, cur);
+        ir::ExprPtr prev = ts().ref(monId);
+        ctx_.markUsedPast();
+
+        if (name == "$stable")
+            return ir::mkExpr(ir::Op::Eq, ir::Sort::boolean(), {cur, prev});
+        if (name == "$changed")
+            return ir::mkExpr(ir::Op::Ne, ir::Sort::boolean(), {cur, prev});
+
+        auto lsbOf = [](const ir::ExprPtr& e) -> ir::ExprPtr {
+            if (e->sort.isBV() && e->sort.width > 1)
+                return ir::mkExtract(e, 0, 0);
+            return TypeConverter::toBool(e);
+        };
+        ir::ExprPtr curBit = lsbOf(cur);
+        ir::ExprPtr prevBit = lsbOf(prev);
+        if (name == "$rose")
+            return ir::mkAnd(ir::mkNot(prevBit), curBit);
+        return ir::mkAnd(prevBit, ir::mkNot(curBit));
+    }
+
     throw ConvertError("unsupported system function: " + std::string(name));
+}
+
+ExprConverter::LeafValueList ExprConverter::convertUserFunctionCall(
+    const ast::CallExpression& call, const ConvertContext::Env& env) {
+    if (!stmtConverter_)
+        throw ConvertError("internal error: StmtConverter not wired for user function call");
+
+    const auto* sub = std::get<const ast::SubroutineSymbol*>(call.subroutine);
+    if (!sub)
+        throw ConvertError("invalid subroutine call target");
+
+    auto args = call.arguments();
+    std::vector<LeafValueList> argVals;
+    argVals.reserve(args.size());
+    for (const auto* arg : args) {
+        if (!arg || arg->kind == ast::ExpressionKind::EmptyArgument)
+            throw ConvertError("missing argument in function call: " + std::string(sub->name));
+        argVals.push_back(convertAggregate(*arg, env));
+    }
+
+    return stmtConverter_->convertFunctionCall(*sub, argVals);
 }
 
 } // namespace formalrnm::frontend

@@ -5,13 +5,16 @@
 #include "ast_converter_base.hpp"
 #include "ir.hpp"
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace slang::ast {
 class AssertionExpr;
+class BinaryAssertionExpr;
 class ConcurrentAssertionStatement;
 class ImmediateAssertionStatement;
+class SequenceConcatExpr;
 } // namespace slang::ast
 
 namespace formalrnm::frontend {
@@ -32,8 +35,20 @@ public:
                            const std::string& label);
 
 private:
+    void convertImplication(const slang::ast::BinaryAssertionExpr& bin,
+                            const ir::ExprPtr& disableCond, ir::Property& prop);
+    void convertSequenceConsequent(const slang::ast::SequenceConcatExpr& concat,
+                                   const ir::ExprPtr& baseTrig, const ir::ExprPtr& disableCond,
+                                   ir::Property& prop, bool recordAntecedent);
+    ir::ExprPtr delaySignal(const ir::ExprPtr& sig, uint32_t dMin, uint32_t dMax,
+                            const ir::ExprPtr& disableCond);
+    ir::ExprPtr convertSequenceMatch(const slang::ast::AssertionExpr& ae,
+                                     const ir::ExprPtr& disableCond, bool& usedPast,
+                                     const ir::ExprPtr& initialSeed = nullptr);
     ir::ExprPtr convertAssertionBool(const slang::ast::AssertionExpr& ae, bool& usedPast);
     ir::ExprPtr getOrCreateHasPast(const ir::ExprPtr& disableCond);
+    static const slang::ast::AssertionExpr& unwrapSequenceParens(
+        const slang::ast::AssertionExpr& ae);
 
     ExprConverter& exprConverter_;
 };

@@ -51,6 +51,8 @@ private:
     void convertChildPortConnections(const slang::ast::InstanceSymbol& child);
     void convertContinuousAssign(const slang::ast::Expression& expr);
     void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs);
+    void assignContinuousAggregateLhs(const slang::ast::Expression& lhs,
+                                      const ConvertContext::LeafValueList& values);
 
     void convertProceduralBlock(const slang::ast::ProceduralBlockSymbol& proc);
     void convertCombinationalBlock(const slang::ast::Statement& body);

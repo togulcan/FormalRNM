@@ -3,12 +3,16 @@
 
 #include "convert.hpp"
 
+#include <slang/ast/symbols/VariableSymbols.h>
+#include <slang/ast/types/AllTypes.h>
 #include <slang/ast/types/Type.h>
 #include <slang/numeric/ConstantValue.h>
 #include <slang/numeric/SVInt.h>
 
+#include <bit>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace formalrnm::frontend {
@@ -95,6 +99,343 @@ std::optional<ir::Sort> TypeConverter::typeToSort(const slang::ast::Type& ty) {
     if (ty.isIntegral())
         return ir::Sort::bv(static_cast<uint32_t>(ty.getBitWidth()), ty.isSigned());
     return std::nullopt;
+}
+
+namespace {
+
+void flattenLeavesImpl(const slang::ast::Type& ty, const std::string& prefix,
+                       std::vector<TypeConverter::LeafSpec>& out) {
+    const auto& canon = ty.getCanonicalType();
+    if (auto sort = TypeConverter::typeToSort(canon)) {
+        out.push_back({prefix, *sort});
+        return;
+    }
+
+    if (canon.kind == slang::ast::SymbolKind::UnpackedStructType) {
+        const auto& st = canon.as<slang::ast::UnpackedStructType>();
+        for (const auto* field : st.fields) {
+            if (!field)
+                continue;
+            flattenLeavesImpl(field->getType(), prefix + "." + std::string(field->name), out);
+        }
+        return;
+    }
+
+    if (canon.kind == slang::ast::SymbolKind::FixedSizeUnpackedArrayType) {
+        const auto& arr = canon.as<slang::ast::FixedSizeUnpackedArrayType>();
+        const auto range = arr.range;
+        const int32_t step = range.isDescending() ? -1 : 1;
+        int32_t idx = range.left;
+        for (uint32_t count = range.width(); count > 0; --count, idx += step) {
+            flattenLeavesImpl(arr.elementType, prefix + "[" + std::to_string(idx) + "]", out);
+        }
+        return;
+    }
+}
+
+uint64_t maskWidth(uint64_t v, uint32_t width) {
+    if (width == 0)
+        return 0;
+    if (width >= 64)
+        return v;
+    return v & ((uint64_t{1} << width) - 1);
+}
+
+int64_t signExtend(uint64_t v, uint32_t width) {
+    if (width == 0)
+        return 0;
+    if (width >= 64)
+        return static_cast<int64_t>(v);
+    uint64_t m = uint64_t{1} << (width - 1);
+    uint64_t masked = maskWidth(v, width);
+    return static_cast<int64_t>((masked ^ m) - m);
+}
+
+std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
+    if (!e || !e->sort.isBV() || e->sort.width > 64)
+        return std::nullopt;
+
+    const uint32_t w = e->sort.width;
+    switch (e->op) {
+        case ir::Op::ConstBV: {
+            uint64_t v = 0;
+            for (size_t i = 0; i < e->bits.size() && i < 64; ++i) {
+                if (e->bits[i])
+                    v |= (uint64_t{1} << i);
+            }
+            return maskWidth(v, w);
+        }
+        case ir::Op::BitNot: {
+            auto a = evalConstBits(e->args[0]);
+            return a ? std::optional<uint64_t>(maskWidth(~(*a), w)) : std::nullopt;
+        }
+        case ir::Op::Neg: {
+            auto a = evalConstBits(e->args[0]);
+            return a ? std::optional<uint64_t>(maskWidth(uint64_t{0} - *a, w)) : std::nullopt;
+        }
+        case ir::Op::LogNot: {
+            auto a = evalConstBits(e->args[0]);
+            return a ? std::optional<uint64_t>(*a == 0 ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::RedAnd: {
+            auto a = evalConstBits(e->args[0]);
+            if (!a)
+                return std::nullopt;
+            uint32_t aw = e->args[0]->sort.width;
+            return maskWidth(*a, aw) == maskWidth(~uint64_t{0}, aw) ? 1 : 0;
+        }
+        case ir::Op::RedOr: {
+            auto a = evalConstBits(e->args[0]);
+            return a ? std::optional<uint64_t>(*a != 0 ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::RedXor: {
+            auto a = evalConstBits(e->args[0]);
+            if (!a)
+                return std::nullopt;
+            return std::popcount(*a) & 1u;
+        }
+        case ir::Op::Add: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l + *r, w)) : std::nullopt;
+        }
+        case ir::Op::Sub: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l - *r, w)) : std::nullopt;
+        }
+        case ir::Op::Mul: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l * *r, w)) : std::nullopt;
+        }
+        case ir::Op::Div: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r || *r == 0)
+                return std::nullopt;
+            if (e->sort.isSigned) {
+                int64_t sl = signExtend(*l, e->args[0]->sort.width);
+                int64_t sr = signExtend(*r, e->args[1]->sort.width);
+                if (sr == -1 && sl == std::numeric_limits<int64_t>::min())
+                    return std::nullopt;
+                return maskWidth(static_cast<uint64_t>(sl / sr), w);
+            }
+            return maskWidth(*l / *r, w);
+        }
+        case ir::Op::Mod: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r || *r == 0)
+                return std::nullopt;
+            if (e->sort.isSigned) {
+                int64_t sl = signExtend(*l, e->args[0]->sort.width);
+                int64_t sr = signExtend(*r, e->args[1]->sort.width);
+                if (sr == -1 && sl == std::numeric_limits<int64_t>::min())
+                    return 0;
+                return maskWidth(static_cast<uint64_t>(sl % sr), w);
+            }
+            return maskWidth(*l % *r, w);
+        }
+        case ir::Op::BitAnd: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l & *r, w)) : std::nullopt;
+        }
+        case ir::Op::BitOr: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l | *r, w)) : std::nullopt;
+        }
+        case ir::Op::BitXor: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(maskWidth(*l ^ *r, w)) : std::nullopt;
+        }
+        case ir::Op::Shl: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r)
+                return std::nullopt;
+            if (*r >= 64)
+                return 0;
+            return maskWidth(*l << *r, w);
+        }
+        case ir::Op::LShr: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r)
+                return std::nullopt;
+            if (*r >= 64)
+                return 0;
+            return maskWidth(*l >> *r, w);
+        }
+        case ir::Op::AShr: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r)
+                return std::nullopt;
+            int64_t sl = signExtend(*l, e->args[0]->sort.width);
+            if (*r >= 64)
+                return maskWidth(sl < 0 ? ~uint64_t{0} : uint64_t{0}, w);
+            return maskWidth(static_cast<uint64_t>(sl >> *r), w);
+        }
+        case ir::Op::Eq: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(*l == *r ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::Ne: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>(*l != *r ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::Lt:
+        case ir::Op::Le:
+        case ir::Op::Gt:
+        case ir::Op::Ge: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            if (!l || !r)
+                return std::nullopt;
+            bool isSigned = e->args[0]->sort.isSigned && e->args[1]->sort.isSigned;
+            bool res = false;
+            if (isSigned) {
+                int64_t sl = signExtend(*l, e->args[0]->sort.width);
+                int64_t sr = signExtend(*r, e->args[1]->sort.width);
+                if (e->op == ir::Op::Lt) res = sl < sr;
+                else if (e->op == ir::Op::Le) res = sl <= sr;
+                else if (e->op == ir::Op::Gt) res = sl > sr;
+                else res = sl >= sr;
+            } else {
+                if (e->op == ir::Op::Lt) res = *l < *r;
+                else if (e->op == ir::Op::Le) res = *l <= *r;
+                else if (e->op == ir::Op::Gt) res = *l > *r;
+                else res = *l >= *r;
+            }
+            return res ? 1 : 0;
+        }
+        case ir::Op::LogAnd: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>((*l != 0 && *r != 0) ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::LogOr: {
+            auto l = evalConstBits(e->args[0]);
+            auto r = evalConstBits(e->args[1]);
+            return (l && r) ? std::optional<uint64_t>((*l != 0 || *r != 0) ? 1 : 0) : std::nullopt;
+        }
+        case ir::Op::Ite: {
+            auto c = evalConstBits(e->args[0]);
+            if (!c)
+                return std::nullopt;
+            return evalConstBits(*c != 0 ? e->args[1] : e->args[2]);
+        }
+        case ir::Op::ZExt: {
+            auto a = evalConstBits(e->args[0]);
+            return a ? std::optional<uint64_t>(maskWidth(*a, w)) : std::nullopt;
+        }
+        case ir::Op::SExt: {
+            auto a = evalConstBits(e->args[0]);
+            if (!a)
+                return std::nullopt;
+            return maskWidth(static_cast<uint64_t>(signExtend(*a, e->args[0]->sort.width)), w);
+        }
+        case ir::Op::Extract: {
+            auto a = evalConstBits(e->args[0]);
+            if (!a || e->lo >= 64)
+                return std::nullopt;
+            return maskWidth(*a >> e->lo, e->hi - e->lo + 1);
+        }
+        case ir::Op::Concat: {
+            uint64_t res = 0;
+            for (const auto& part : e->args) {
+                auto pv = evalConstBits(part);
+                if (!pv)
+                    return std::nullopt;
+                uint32_t pw = part->sort.width;
+                if (pw >= 64)
+                    res = *pv;
+                else
+                    res = (res << pw) | maskWidth(*pv, pw);
+            }
+            return maskWidth(res, w);
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+} // namespace
+
+std::vector<TypeConverter::LeafSpec> TypeConverter::flattenLeaves(const slang::ast::Type& ty) {
+    std::vector<LeafSpec> out;
+    flattenLeavesImpl(ty, "", out);
+    return out;
+}
+
+namespace {
+
+void flattenConstantImpl(const slang::ast::Type& ty, const slang::ConstantValue& cv,
+                         const std::string& prefix,
+                         std::vector<std::pair<std::string, ir::ExprPtr>>& out) {
+    const auto& canon = ty.getCanonicalType();
+    if (auto sort = TypeConverter::typeToSort(canon)) {
+        out.emplace_back(prefix,
+                         TypeConverter::coerceSort(TypeConverter::constantToIr(cv), *sort));
+        return;
+    }
+
+    if (!cv.isUnpacked())
+        throw ConvertError("unsupported constant value for aggregate type");
+
+    auto elems = cv.elements();
+    if (canon.kind == slang::ast::SymbolKind::UnpackedStructType) {
+        const auto& st = canon.as<slang::ast::UnpackedStructType>();
+        if (elems.size() != st.fields.size())
+            throw ConvertError("constant struct field count mismatch");
+        for (size_t i = 0; i < st.fields.size(); ++i) {
+            if (!st.fields[i])
+                continue;
+            flattenConstantImpl(st.fields[i]->getType(), elems[i],
+                                prefix + "." + std::string(st.fields[i]->name), out);
+        }
+        return;
+    }
+
+    if (canon.kind == slang::ast::SymbolKind::FixedSizeUnpackedArrayType) {
+        const auto& arr = canon.as<slang::ast::FixedSizeUnpackedArrayType>();
+        const auto range = arr.range;
+        if (elems.size() != range.width())
+            throw ConvertError("constant unpacked array element count mismatch");
+        const int32_t step = range.isDescending() ? -1 : 1;
+        int32_t idx = range.left;
+        for (size_t i = 0; i < elems.size(); ++i, idx += step) {
+            flattenConstantImpl(arr.elementType, elems[i], prefix + "[" + std::to_string(idx) + "]",
+                                out);
+        }
+        return;
+    }
+
+    throw ConvertError("unsupported aggregate constant type");
+}
+
+} // namespace
+
+std::vector<std::pair<std::string, ir::ExprPtr>> TypeConverter::flattenConstant(
+    const slang::ast::Type& ty, const slang::ConstantValue& cv) {
+    std::vector<std::pair<std::string, ir::ExprPtr>> out;
+    flattenConstantImpl(ty, cv, "", out);
+    return out;
+}
+
+std::optional<int64_t> TypeConverter::tryEvalConstInt(const ir::ExprPtr& e) {
+    auto bits = evalConstBits(e);
+    if (!bits)
+        return std::nullopt;
+    if (e->sort.isSigned)
+        return signExtend(*bits, e->sort.width);
+    return static_cast<int64_t>(*bits);
 }
 
 ir::ExprPtr TypeConverter::toBool(const ir::ExprPtr& e) {

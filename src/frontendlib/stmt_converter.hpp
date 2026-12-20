@@ -6,8 +6,10 @@
 #include "ir.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace slang::ast {
@@ -15,7 +17,12 @@ class CaseStatement;
 class ConditionalStatement;
 class Expression;
 class ExpressionStatement;
+class ForLoopStatement;
+class RepeatLoopStatement;
+class ReturnStatement;
 class Statement;
+class SubroutineSymbol;
+class Type;
 class VariableDeclStatement;
 } // namespace slang::ast
 
@@ -26,6 +33,14 @@ class ExprConverter;
 
 class StmtConverter final : public AstConverterBase {
 public:
+    using LeafValueList = ConvertContext::LeafValueList;
+
+    struct ReturnState {
+        const slang::ast::Type* returnType = nullptr;
+        ir::ExprPtr returned; ///< 1-bit guard tracking whether a return has executed.
+        LeafValueList value;  ///< Flattened leaf return value.
+    };
+
     StmtConverter(ConvertContext& ctx, ExprConverter& exprConverter,
                   AssertionConverter& assertionConverter);
 
@@ -33,7 +48,10 @@ public:
 
     void convert(const slang::ast::Statement& stmt, ConvertContext::Env& blockingEnv,
                  ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond, bool isSequential,
-                 const std::string& label = {});
+                 const std::string& label = {}, ReturnState* retState = nullptr);
+
+    LeafValueList convertFunctionCall(const slang::ast::SubroutineSymbol& sub,
+                                      const std::vector<LeafValueList>& argValues);
 
 private:
     struct CaseBranch {
@@ -41,29 +59,52 @@ private:
         const slang::ast::Statement* stmt = nullptr;
     };
 
+    static constexpr uint32_t kMaxLoopIterations = 256;
+    static constexpr uint32_t kMaxFunctionInlineDepth = 16;
+
+    void convertGuardedForReturn(const slang::ast::Statement& stmt,
+                                 ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
+                                 const ir::ExprPtr& pathCond, bool isSequential,
+                                 ReturnState* retState);
     void convertVarDecl(const slang::ast::VariableDeclStatement& decl,
                         ConvertContext::Env& blockingEnv);
     void convertExprStmt(const slang::ast::ExpressionStatement& es,
                          ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
                          bool isSequential);
+    void convertStepExpr(const slang::ast::Expression& expr, ConvertContext::Env& blockingEnv,
+                         ConvertContext::Env& nbaEnv, bool isSequential);
     void convertConditional(const slang::ast::ConditionalStatement& cs,
                             ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
-                            const ir::ExprPtr& pathCond, bool isSequential);
+                            const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
     void convertCase(const slang::ast::CaseStatement& cs, ConvertContext::Env& blockingEnv,
-                     ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond, bool isSequential);
+                     ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond, bool isSequential,
+                     ReturnState* retState);
     void convertCaseBranches(const std::vector<CaseBranch>& branches, size_t idx,
                              const slang::ast::Statement* defStmt,
                              ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
-                             const ir::ExprPtr& pathCond, bool isSequential);
+                             const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
+    void convertForLoop(const slang::ast::ForLoopStatement& fl, ConvertContext::Env& blockingEnv,
+                        ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond, bool isSequential,
+                        ReturnState* retState);
+    void convertRepeatLoop(const slang::ast::RepeatLoopStatement& rl,
+                           ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
+                           const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
+    void convertReturn(const slang::ast::ReturnStatement& rs, ConvertContext::Env& blockingEnv,
+                       ReturnState* retState);
 
     void writeTarget(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs,
                      ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv);
+    void writeAggregateTarget(const slang::ast::Expression& lhs, const LeafValueList& values,
+                              ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv);
     void mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env& thenEnv,
                    const ConvertContext::Env& elseEnv, ConvertContext::Env& outEnv,
                    const ConvertContext::Env& fallbackReadEnv);
+    void mergeReturnState(const ir::ExprPtr& cond, const ReturnState& thenRet,
+                          const ReturnState& elseRet, ReturnState& outRet);
 
     ExprConverter& exprConverter_;
     AssertionConverter& assertionConverter_;
+    uint32_t fnCallDepth_ = 0;
 };
 
 } // namespace formalrnm::frontend
