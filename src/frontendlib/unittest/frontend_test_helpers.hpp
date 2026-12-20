@@ -3,7 +3,6 @@
 #pragma once
 
 #include "frontend.hpp"
-#include "ir.hpp"
 #include "convert.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -11,6 +10,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 
 namespace formalrnm::test {
@@ -20,10 +20,15 @@ struct TempSvFile {
     std::filesystem::path path;
 
     explicit TempSvFile(const std::string& content, const std::string& prefix = "formalrnm_test") {
+        static const uint64_t procToken = []() {
+            std::random_device rd;
+            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        }();
         static std::atomic<uint64_t> counter{0};
         auto dir = std::filesystem::temp_directory_path() / "formalrnm_tests";
         std::filesystem::create_directories(dir);
-        path = dir / (prefix + "_" + std::to_string(++counter) + ".sv");
+        path = dir / (prefix + "_" + std::to_string(procToken) + "_" +
+                      std::to_string(++counter) + ".sv");
         std::ofstream os(path);
         REQUIRE(os.good());
         os << content;

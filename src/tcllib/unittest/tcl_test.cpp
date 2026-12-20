@@ -8,6 +8,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 using namespace formalrnm;
@@ -18,10 +19,15 @@ struct TempTclFile {
     std::filesystem::path path;
 
     explicit TempTclFile(const std::string& content) {
+        static const uint64_t procToken = []() {
+            std::random_device rd;
+            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        }();
         static std::atomic<uint64_t> counter{0};
         auto dir = std::filesystem::temp_directory_path() / "formalrnm_tcl_tests";
         std::filesystem::create_directories(dir);
-        path = dir / ("script_" + std::to_string(++counter) + ".tcl");
+        path = dir / ("script_" + std::to_string(procToken) + "_" + std::to_string(++counter) +
+                      ".tcl");
         std::ofstream os(path);
         REQUIRE(os.good());
         os << content;
