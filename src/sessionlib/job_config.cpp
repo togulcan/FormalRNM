@@ -55,8 +55,11 @@ std::vector<std::string> parseStringArray(const toml::node& node, const std::str
 }
 
 void parseDesignSection(const toml::table& designTbl, const std::filesystem::path& baseDir,
-                        FrontendOptions& out) {
-    rejectUnknownKeys(designTbl, "design", {"files", "top", "defines", "include_dirs", "params"});
+                        FrontendOptions& out, ConvertOptions& convOut) {
+    rejectUnknownKeys(designTbl, "design",
+                      {"files", "top", "defines", "include_dirs", "params", "reset",
+                       "reset_active_low", "auto_async_reset", "max_loop_iterations",
+                       "max_inline_depth"});
 
     if (const auto* filesNode = designTbl.get("files")) {
         for (auto& f : parseStringArray(*filesNode, "design.files"))
@@ -99,51 +102,120 @@ void parseDesignSection(const toml::table& designTbl, const std::filesystem::pat
             }
         }
     }
+
+    if (const auto* autoRstNode = designTbl.get("auto_async_reset"))
+        convOut.autoAsyncReset = parseStrictBool(*autoRstNode, "design.auto_async_reset");
+
+    if (const auto* rstNode = designTbl.get("reset")) {
+        auto s = rstNode->value<std::string>();
+        if (!s || s->empty())
+            throw std::runtime_error("'design.reset' must be a non-empty signal name");
+        if (*s == "none") {
+            if (designTbl.get("reset_active_low")) {
+                throw std::runtime_error(
+                    "'design.reset_active_low' cannot be combined with design.reset = \"none\"");
+            }
+            convOut.reset.reset();
+            convOut.autoAsyncReset = false;
+        } else {
+            bool activeLow = true;
+            std::string sig = *s;
+            if (!sig.empty() && sig[0] == '!') {
+                sig.erase(sig.begin());
+                activeLow = true;
+                if (sig.empty())
+                    throw std::runtime_error("'design.reset' must name a signal after '!'");
+            }
+            if (const auto* polNode = designTbl.get("reset_active_low"))
+                activeLow = parseStrictBool(*polNode, "design.reset_active_low");
+            convOut.reset = ResetConfig{.signal = std::move(sig), .activeLow = activeLow};
+        }
+    } else if (designTbl.get("reset_active_low")) {
+        throw std::runtime_error("'design.reset_active_low' requires 'design.reset' to be set");
+    }
+
+    if (const auto* loopNode = designTbl.get("max_loop_iterations")) {
+        auto v = loopNode->value<int64_t>();
+        if (!v || *v <= 0 || *v > 100000)
+            throw std::runtime_error("'design.max_loop_iterations' must be a positive integer");
+        convOut.maxLoopIterations = static_cast<uint32_t>(*v);
+    }
+
+    if (const auto* inlNode = designTbl.get("max_inline_depth")) {
+        auto v = inlNode->value<int64_t>();
+        if (!v || *v <= 0 || *v > 1024)
+            throw std::runtime_error("'design.max_inline_depth' must be a positive integer");
+        convOut.maxInlineDepth = static_cast<uint32_t>(*v);
+    }
 }
 
-void parseBmcSection(const toml::table& bmcTbl, BmcOptions& out) {
-    rejectUnknownKeys(bmcTbl, "bmc",
+void parseCheckSection(const toml::table& tbl, const std::string& secName, CheckOptions& out) {
+    rejectUnknownKeys(tbl, secName,
                       {"depth", "property", "show_monitors", "engine", "coi", "vacuity",
-                       "strict_vacuity"});
+                       "strict_vacuity", "simple_path", "timeout_ms", "rlimit", "jobs"});
 
-    if (const auto* depthNode = bmcTbl.get("depth")) {
+    if (const auto* depthNode = tbl.get("depth")) {
         auto v = depthNode->value<int64_t>();
         if (!v || *v <= 0 || *v > 100000)
-            throw std::runtime_error("'bmc.depth' must be a positive integer");
+            throw std::runtime_error("'" + secName + ".depth' must be a positive integer");
         out.depth = static_cast<uint32_t>(*v);
     }
 
-    if (const auto* propNode = bmcTbl.get("property")) {
+    if (const auto* propNode = tbl.get("property")) {
         auto s = propNode->value<std::string>();
         if (!s || s->empty())
-            throw std::runtime_error("'bmc.property' must be a non-empty string");
+            throw std::runtime_error("'" + secName + ".property' must be a non-empty string");
         out.property = *s;
     }
 
-    if (const auto* monNode = bmcTbl.get("show_monitors"))
-        out.showMonitors = parseStrictBool(*monNode, "bmc.show_monitors");
+    if (const auto* monNode = tbl.get("show_monitors"))
+        out.showMonitors = parseStrictBool(*monNode, secName + ".show_monitors");
 
-    if (const auto* engNode = bmcTbl.get("engine")) {
+    if (const auto* engNode = tbl.get("engine")) {
         auto s = engNode->value<std::string>();
         if (!s)
-            throw std::runtime_error("'bmc.engine' must be a string");
+            throw std::runtime_error("'" + secName + ".engine' must be a string");
         if (*s == "bmc")
             out.engine = Engine::Bmc;
         else if (*s == "kinduction" || *s == "k-induction" || *s == "ind")
             out.engine = Engine::KInduction;
         else
-            throw std::runtime_error("unknown 'bmc.engine': '" + *s +
+            throw std::runtime_error("unknown '" + secName + ".engine': '" + *s +
                                      "' (expected 'bmc' or 'kinduction')");
     }
 
-    if (const auto* coiNode = bmcTbl.get("coi"))
-        out.enableCoi = parseStrictBool(*coiNode, "bmc.coi");
+    if (const auto* coiNode = tbl.get("coi"))
+        out.enableCoi = parseStrictBool(*coiNode, secName + ".coi");
 
-    if (const auto* vacNode = bmcTbl.get("vacuity"))
-        out.checkVacuity = parseStrictBool(*vacNode, "bmc.vacuity");
+    if (const auto* vacNode = tbl.get("vacuity"))
+        out.checkVacuity = parseStrictBool(*vacNode, secName + ".vacuity");
 
-    if (const auto* svacNode = bmcTbl.get("strict_vacuity"))
-        out.strictVacuity = parseStrictBool(*svacNode, "bmc.strict_vacuity");
+    if (const auto* svacNode = tbl.get("strict_vacuity"))
+        out.strictVacuity = parseStrictBool(*svacNode, secName + ".strict_vacuity");
+
+    if (const auto* spNode = tbl.get("simple_path"))
+        out.simplePath = parseStrictBool(*spNode, secName + ".simple_path");
+
+    if (const auto* toNode = tbl.get("timeout_ms")) {
+        auto v = toNode->value<int64_t>();
+        if (!v || *v < 0 || *v > 86400000)
+            throw std::runtime_error("'" + secName + ".timeout_ms' must be a non-negative integer");
+        out.timeoutMs = static_cast<uint32_t>(*v);
+    }
+
+    if (const auto* rlNode = tbl.get("rlimit")) {
+        auto v = rlNode->value<int64_t>();
+        if (!v || *v < 0)
+            throw std::runtime_error("'" + secName + ".rlimit' must be a non-negative integer");
+        out.rlimit = static_cast<uint64_t>(*v);
+    }
+
+    if (const auto* jobsNode = tbl.get("jobs")) {
+        auto v = jobsNode->value<int64_t>();
+        if (!v || *v < 0 || *v > 1024)
+            throw std::runtime_error("'" + secName + ".jobs' must be an integer in [0, 1024]");
+        out.jobs = static_cast<uint32_t>(*v);
+    }
 }
 
 void parseOutputSection(const toml::table& outTbl, const std::filesystem::path& baseDir,
@@ -172,24 +244,33 @@ JobConfig JobConfigLoader::parseToml(std::string_view tomlText,
         throw std::runtime_error(std::string("TOML parse error: ") + std::string(err.description()));
     }
 
-    static const std::unordered_set<std::string_view> allowedTop{"design", "bmc", "output"};
+    static const std::unordered_set<std::string_view> allowedTop{"design", "check", "bmc",
+                                                                 "output"};
     for (const auto& [k, _] : root) {
         if (!allowedTop.contains(k.str()))
             throw std::runtime_error("unknown top-level section [" + std::string(k.str()) + "]");
     }
+
+    if (root.get("check") && root.get("bmc"))
+        throw std::runtime_error("job config cannot define both [check] and [bmc] sections");
 
     JobConfig job;
 
     const auto* designTbl = root["design"].as_table();
     if (!designTbl)
         throw std::runtime_error("job config must contain a [design] table");
-    parseDesignSection(*designTbl, baseDir, job.frontend);
+    parseDesignSection(*designTbl, baseDir, job.frontend, job.convert);
 
-    if (const auto* bmcNode = root.get("bmc")) {
+    if (const auto* checkNode = root.get("check")) {
+        const auto* checkTbl = checkNode->as_table();
+        if (!checkTbl)
+            throw std::runtime_error("'check' must be a table");
+        parseCheckSection(*checkTbl, "check", job.check);
+    } else if (const auto* bmcNode = root.get("bmc")) {
         const auto* bmcTbl = bmcNode->as_table();
         if (!bmcTbl)
             throw std::runtime_error("'bmc' must be a table");
-        parseBmcSection(*bmcTbl, job.bmc);
+        parseCheckSection(*bmcTbl, "bmc", job.check);
     }
 
     if (const auto* outNode = root.get("output")) {

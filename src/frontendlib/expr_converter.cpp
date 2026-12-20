@@ -2,6 +2,7 @@
 #include "expr_converter.hpp"
 
 #include "convert.hpp"
+#include "ir_simplify.hpp"
 #include "stmt_converter.hpp"
 #include "type_converter.hpp"
 
@@ -24,6 +25,8 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace formalrnm::frontend {
@@ -31,6 +34,10 @@ namespace formalrnm::frontend {
 namespace ast = slang::ast;
 
 namespace {
+
+constexpr size_t kMaxConstIteDistributeNodes = 128;
+constexpr size_t kMaxSymIteDistributeNodes = 16;
+constexpr size_t kMaxSpecializeBudget = 2048;
 
 bool isPureConstReal(const ir::ExprPtr& e) {
     if (!e || !e->sort.isReal())
@@ -54,7 +61,9 @@ std::optional<int> exactConstRealSign(const ir::ExprPtr& e) {
         return std::nullopt;
     switch (e->op) {
         case ir::Op::ConstReal: {
-            const std::string& s = e->text;
+            if (auto r = ir::parseSmallReal(e->text()))
+                return (r->num > 0) ? 1 : (r->num < 0 ? -1 : 0);
+            const std::string& s = e->text();
             if (s.empty())
                 return std::nullopt;
             size_t pos = 0;
@@ -121,9 +130,9 @@ std::optional<int> exactConstRealSign(const ir::ExprPtr& e) {
 /// so identical conditions across generated child instances merge into a single ITE.
 ir::ExprPtr peelWireAlias(const ir::TransitionSystem& ts, ir::ExprPtr e) {
     for (int hop = 0; hop < 16 && e && e->op == ir::Op::Var; ++hop) {
-        if (e->var >= ts.signals.size())
+        if (e->var() >= ts.signals.size())
             break;
-        const auto& sig = ts.signals[e->var];
+        const auto& sig = ts.signals[e->var()];
         if (sig.kind != ir::SignalKind::Wire || !sig.def)
             break;
         if (sig.def->op != ir::Op::Var && sig.def->op != ir::Op::LogNot)
@@ -145,28 +154,186 @@ bool sameCondViaAliases(const ir::TransitionSystem& ts, const ir::ExprPtr& a,
         pa->args.size() == 1 && pb->args.size() == 1) {
         return sameCondViaAliases(ts, pa->args[0], pb->args[0]);
     }
+    if (pa && pb && pa->op == ir::Op::Extract && pb->op == ir::Op::Extract &&
+        pa->args.size() == 1 && pb->args.size() == 1 && pa->slice() == pb->slice()) {
+        return sameCondViaAliases(ts, pa->args[0], pb->args[0]);
+    }
     return false;
+}
+
+bool checkIteTreeSize(const ir::ExprPtr& e, bool requireConstLeaves, size_t maxIteNodes,
+                      std::unordered_set<const ir::Expr*>& seenIte) {
+    if (!e)
+        return false;
+    if (e->op != ir::Op::Ite)
+        return !requireConstLeaves || isPureConstReal(e);
+    if (!seenIte.insert(e.get()).second)
+        return true;
+    if (seenIte.size() > maxIteNodes)
+        return false;
+    return checkIteTreeSize(e->args[1], requireConstLeaves, maxIteNodes, seenIte) &&
+           checkIteTreeSize(e->args[2], requireConstLeaves, maxIteNodes, seenIte);
+}
+
+bool isBoundedConstRealIteTree(const ir::ExprPtr& e, size_t maxIteNodes) {
+    if (!e || e->op != ir::Op::Ite)
+        return false;
+    std::unordered_set<const ir::Expr*> seen;
+    return checkIteTreeSize(e, /*requireConstLeaves=*/true, maxIteNodes, seen);
+}
+
+bool isBoundedIteSpine(const ir::ExprPtr& e, size_t maxIteNodes) {
+    if (!e || e->op != ir::Op::Ite)
+        return false;
+    std::unordered_set<const ir::Expr*> seen;
+    return checkIteTreeSize(e, /*requireConstLeaves=*/false, maxIteNodes, seen);
+}
+
+ir::ExprPtr mkRealBinOp(const ir::TransitionSystem& ts, ir::Op op, const ir::ExprPtr& l,
+                        const ir::ExprPtr& r, const ir::Sort& outSort);
+
+ir::ExprPtr distributeLeftIte(const ir::TransitionSystem& ts, ir::Op op, const ir::ExprPtr& l,
+                              const ir::ExprPtr& r, const ir::Sort& outSort,
+                              std::unordered_map<const ir::Expr*, ir::ExprPtr>& memo,
+                              std::unordered_map<std::string, ir::ExprPtr>& leafCache) {
+    if (l->op != ir::Op::Ite) {
+        if (l->op == ir::Op::ConstReal) {
+            if (auto it = leafCache.find(l->text()); it != leafCache.end())
+                return it->second;
+            ir::ExprPtr res = mkRealBinOp(ts, op, l, r, outSort);
+            leafCache.emplace(l->text(), res);
+            return res;
+        }
+        return mkRealBinOp(ts, op, l, r, outSort);
+    }
+    if (auto it = memo.find(l.get()); it != memo.end())
+        return it->second;
+    ir::ExprPtr cond = peelWireAlias(ts, l->args[0]);
+    ir::ExprPtr t = distributeLeftIte(ts, op, l->args[1], r, outSort, memo, leafCache);
+    ir::ExprPtr f = distributeLeftIte(ts, op, l->args[2], r, outSort, memo, leafCache);
+    ir::ExprPtr res = ir::mkIte(std::move(cond), std::move(t), std::move(f));
+    memo.emplace(l.get(), res);
+    return res;
+}
+
+ir::ExprPtr distributeRightIte(const ir::TransitionSystem& ts, ir::Op op, const ir::ExprPtr& l,
+                               const ir::ExprPtr& r, const ir::Sort& outSort,
+                               std::unordered_map<const ir::Expr*, ir::ExprPtr>& memo,
+                               std::unordered_map<std::string, ir::ExprPtr>& leafCache) {
+    if (r->op != ir::Op::Ite) {
+        if (r->op == ir::Op::ConstReal) {
+            if (auto it = leafCache.find(r->text()); it != leafCache.end())
+                return it->second;
+            ir::ExprPtr res = mkRealBinOp(ts, op, l, r, outSort);
+            leafCache.emplace(r->text(), res);
+            return res;
+        }
+        return mkRealBinOp(ts, op, l, r, outSort);
+    }
+    if (auto it = memo.find(r.get()); it != memo.end())
+        return it->second;
+    ir::ExprPtr cond = peelWireAlias(ts, r->args[0]);
+    ir::ExprPtr t = distributeRightIte(ts, op, l, r->args[1], outSort, memo, leafCache);
+    ir::ExprPtr f = distributeRightIte(ts, op, l, r->args[2], outSort, memo, leafCache);
+    ir::ExprPtr res = ir::mkIte(std::move(cond), std::move(t), std::move(f));
+    memo.emplace(r.get(), res);
+    return res;
 }
 
 /// Exact algebraic simplification & ITE-linearization for Real binary ops.
 /// Eliminates dead `/0` branches and keeps constant-resistance EEnet resolution in QF_LRA.
 ir::ExprPtr mkRealBinOp(const ir::TransitionSystem& ts, ir::Op op, const ir::ExprPtr& l,
                         const ir::ExprPtr& r, const ir::Sort& outSort) {
+    // 1. Exact overflow-safe rational folding on two ConstReal operands.
+    if (l->op == ir::Op::ConstReal && r->op == ir::Op::ConstReal) {
+        if (auto la = ir::parseSmallReal(l->text()), rb = ir::parseSmallReal(r->text()); la && rb) {
+            if (outSort.isReal()) {
+                std::optional<ir::SmallRat> folded;
+                if (op == ir::Op::Add)
+                    folded = ir::addSmallRat(*la, *rb);
+                else if (op == ir::Op::Sub)
+                    folded = ir::subSmallRat(*la, *rb);
+                else if (op == ir::Op::Mul)
+                    folded = ir::mulSmallRat(*la, *rb);
+                else if (op == ir::Op::Div)
+                    folded = ir::divSmallRat(*la, *rb); // nullopt if rb == 0
+                if (folded)
+                    return ir::mkReal(ir::formatSmallRat(*folded));
+            } else if (outSort == ir::Sort::boolean()) {
+                if (auto c = ir::cmpSmallRat(*la, *rb)) {
+                    bool res = false;
+                    if (op == ir::Op::Eq) res = (*c == 0);
+                    else if (op == ir::Op::Ne) res = (*c != 0);
+                    else if (op == ir::Op::Lt) res = (*c < 0);
+                    else if (op == ir::Op::Le) res = (*c <= 0);
+                    else if (op == ir::Op::Gt) res = (*c > 0);
+                    else if (op == ir::Op::Ge) res = (*c >= 0);
+                    else return ir::mkExpr(op, outSort, {l, r});
+                    return res ? ir::mkTrue() : ir::mkFalse();
+                }
+            }
+        }
+    }
+
     auto ls = exactConstRealSign(l);
     auto rs = exactConstRealSign(r);
 
-    // Exact arithmetic identities with 0.0.
+    // 2. Exact arithmetic identities with 0.0 and 1.0, and constant-divisor reciprocal mul.
     if (op == ir::Op::Add) {
         if (ls && *ls == 0) return r;
         if (rs && *rs == 0) return l;
     } else if (op == ir::Op::Sub) {
         if (rs && *rs == 0) return l;
+        if (l == r) return ir::mkReal("0.0");
     } else if (op == ir::Op::Mul) {
         if ((ls && *ls == 0) || (rs && *rs == 0))
             return ir::mkReal("0.0");
+        if (l->op == ir::Op::ConstReal) {
+            if (auto la = ir::parseSmallReal(l->text()); la && la->num == 1 && la->den == 1)
+                return r;
+        }
+        if (r->op == ir::Op::ConstReal) {
+            if (auto rb = ir::parseSmallReal(r->text()); rb && rb->num == 1 && rb->den == 1)
+                return l;
+        }
+        // Fold associative constant real scaling: `(x * c1) * c2 -> x * (c1 * c2)`.
+        if (r->op == ir::Op::ConstReal && l->op == ir::Op::Mul && l->args.size() == 2) {
+            if (l->args[1]->op == ir::Op::ConstReal) {
+                if (auto c1 = ir::parseSmallReal(l->args[1]->text()),
+                    c2 = ir::parseSmallReal(r->text());
+                    c1 && c2) {
+                    if (auto prod = ir::mulSmallRat(*c1, *c2)) {
+                        return mkRealBinOp(ts, ir::Op::Mul, l->args[0],
+                                           ir::mkReal(ir::formatSmallRat(*prod)), outSort);
+                    }
+                }
+            } else if (l->args[0]->op == ir::Op::ConstReal) {
+                if (auto c1 = ir::parseSmallReal(l->args[0]->text()),
+                    c2 = ir::parseSmallReal(r->text());
+                    c1 && c2) {
+                    if (auto prod = ir::mulSmallRat(*c1, *c2)) {
+                        return mkRealBinOp(ts, ir::Op::Mul, l->args[1],
+                                           ir::mkReal(ir::formatSmallRat(*prod)), outSort);
+                    }
+                }
+            }
+        }
+    } else if (op == ir::Op::Div) {
+        if (ls && *ls == 0 && rs && *rs != 0)
+            return ir::mkReal("0.0");
+        if (r->op == ir::Op::ConstReal) {
+            if (auto rb = ir::parseSmallReal(r->text()); rb && rb->num != 0) {
+                if (rb->num == 1 && rb->den == 1)
+                    return l;
+                if (auto inv = ir::divSmallRat(ir::SmallRat{1, 1}, *rb)) {
+                    return mkRealBinOp(ts, ir::Op::Mul, l, ir::mkReal(ir::formatSmallRat(*inv)),
+                                       outSort);
+                }
+            }
+        }
     }
 
-    // Exact constant-vs-zero comparison folding (e.g. `R_i > 0.0`, `0.0 > 0.0`, `g_sum > 0.0`).
+    // 3. Exact constant-vs-zero comparison folding (e.g. `R_i > 0.0`, `0.0 > 0.0`, `g_sum > 0.0`).
     if (outSort == ir::Sort::boolean() && ls && rs && (*ls == 0 || *rs == 0)) {
         int diff = *ls - *rs; // exact ordering since at least one operand is 0
         bool res = false;
@@ -180,7 +347,7 @@ ir::ExprPtr mkRealBinOp(const ir::TransitionSystem& ts, ir::Op op, const ir::Exp
         return res ? ir::mkTrue() : ir::mkFalse();
     }
 
-    // Merge two ITEs with the exact same condition (or pass-through wire alias).
+    // 4. Merge two ITEs with the exact same condition (or pass-through wire alias).
     if (l->op == ir::Op::Ite && r->op == ir::Op::Ite &&
         sameCondViaAliases(ts, l->args[0], r->args[0])) {
         ir::ExprPtr cond = peelWireAlias(ts, l->args[0]);
@@ -188,33 +355,204 @@ ir::ExprPtr mkRealBinOp(const ir::TransitionSystem& ts, ir::Op op, const ir::Exp
                          mkRealBinOp(ts, op, l->args[2], r->args[2], outSort));
     }
 
-    // Distribute pure-constant Real operand into an ITE (linear, no blowup).
-    if (l->op == ir::Op::Ite && isPureConstReal(r)) {
-        ir::ExprPtr cond = peelWireAlias(ts, l->args[0]);
-        return ir::mkIte(cond, mkRealBinOp(ts, op, l->args[1], r, outSort),
-                         mkRealBinOp(ts, op, l->args[2], r, outSort));
+    // 5. Distribute pure-constant Real operand into a bounded ITE tree (memoized DAG walk).
+    if (l->op == ir::Op::Ite && isPureConstReal(r) &&
+        (isBoundedConstRealIteTree(l, kMaxConstIteDistributeNodes) ||
+         isBoundedIteSpine(l, kMaxSymIteDistributeNodes))) {
+        std::unordered_map<const ir::Expr*, ir::ExprPtr> memo;
+        std::unordered_map<std::string, ir::ExprPtr> leafCache;
+        return distributeLeftIte(ts, op, l, r, outSort, memo, leafCache);
     }
-    if (r->op == ir::Op::Ite && isPureConstReal(l)) {
-        ir::ExprPtr cond = peelWireAlias(ts, r->args[0]);
-        return ir::mkIte(cond, mkRealBinOp(ts, op, l, r->args[1], outSort),
-                         mkRealBinOp(ts, op, l, r->args[2], outSort));
+    if (r->op == ir::Op::Ite && isPureConstReal(l) &&
+        (isBoundedConstRealIteTree(r, kMaxConstIteDistributeNodes) ||
+         isBoundedIteSpine(r, kMaxSymIteDistributeNodes))) {
+        std::unordered_map<const ir::Expr*, ir::ExprPtr> memo;
+        std::unordered_map<std::string, ir::ExprPtr> leafCache;
+        return distributeRightIte(ts, op, l, r, outSort, memo, leafCache);
     }
 
-    // Lift Real division over an ITE divisor with a constant branch (`i_sum / ite(en, G, 0.0)`),
-    // turning conditional constant-conductance EEnet dividers into pure QF_LRA.
-    if (op == ir::Op::Div && r->op == ir::Op::Ite &&
-        (isPureConstReal(r->args[1]) || isPureConstReal(r->args[2]))) {
-        ir::ExprPtr cond = peelWireAlias(ts, r->args[0]);
-        return ir::mkIte(cond, mkRealBinOp(ts, op, l, r->args[1], outSort),
-                         mkRealBinOp(ts, op, l, r->args[2], outSort));
+    // 6. Linearize Real Div / Mul over a bounded constant-leaf ITE tree (`i_sum / g_sum`,
+    //    `vin * gain_ite`), keeping multi-driver EEnet resolution and switched-gain paths in QF_LRA.
+    if ((op == ir::Op::Div || op == ir::Op::Mul) && r->op == ir::Op::Ite &&
+        isBoundedConstRealIteTree(r, kMaxConstIteDistributeNodes)) {
+        std::unordered_map<const ir::Expr*, ir::ExprPtr> memo;
+        std::unordered_map<std::string, ir::ExprPtr> leafCache;
+        return distributeRightIte(ts, op, l, r, outSort, memo, leafCache);
+    }
+    if (op == ir::Op::Mul && l->op == ir::Op::Ite &&
+        isBoundedConstRealIteTree(l, kMaxConstIteDistributeNodes)) {
+        std::unordered_map<const ir::Expr*, ir::ExprPtr> memo;
+        std::unordered_map<std::string, ir::ExprPtr> leafCache;
+        return distributeLeftIte(ts, op, l, r, outSort, memo, leafCache);
     }
 
     return ir::mkExpr(op, outSort, {l, r});
 }
 
+struct CondFact {
+    ir::ExprPtr atom;
+    bool value = true;
+};
+
+bool isAtomicGuardExpr(const ir::ExprPtr& e) {
+    if (!e || e->sort != ir::Sort::boolean())
+        return false;
+    if (e->op == ir::Op::Var)
+        return true;
+    if (e->op == ir::Op::Extract && e->args.size() == 1 && e->args[0]->op == ir::Op::Var)
+        return true;
+    return false;
+}
+
+void collectCondFacts(const ir::TransitionSystem& ts, const ir::ExprPtr& cond, bool assumedVal,
+                      std::vector<CondFact>& facts) {
+    if (!cond || facts.size() >= 16)
+        return;
+    if (cond->op == ir::Op::LogNot && cond->args.size() == 1 &&
+        cond->args[0]->sort == ir::Sort::boolean()) {
+        collectCondFacts(ts, cond->args[0], !assumedVal, facts);
+        return;
+    }
+    if (assumedVal && cond->op == ir::Op::LogAnd && cond->args.size() == 2) {
+        collectCondFacts(ts, cond->args[0], true, facts);
+        collectCondFacts(ts, cond->args[1], true, facts);
+        return;
+    }
+    if (!assumedVal && cond->op == ir::Op::LogOr && cond->args.size() == 2) {
+        collectCondFacts(ts, cond->args[0], false, facts);
+        collectCondFacts(ts, cond->args[1], false, facts);
+        return;
+    }
+    if (!assumedVal && cond->op == ir::Op::Ite && cond->args.size() == 3) {
+        if (auto tb = cond->args[1]->constBool(); tb && *tb) {
+            collectCondFacts(ts, cond->args[0], false, facts);
+            collectCondFacts(ts, cond->args[2], false, facts);
+            return;
+        }
+        if (auto fb = cond->args[2]->constBool(); fb && *fb) {
+            collectCondFacts(ts, cond->args[0], true, facts);
+            collectCondFacts(ts, cond->args[1], false, facts);
+            return;
+        }
+    }
+    ir::ExprPtr atom = peelWireAlias(ts, cond);
+    if (atom && atom->op == ir::Op::LogNot && atom->args.size() == 1 &&
+        atom->args[0]->sort == ir::Sort::boolean()) {
+        collectCondFacts(ts, atom->args[0], !assumedVal, facts);
+        return;
+    }
+    if (isAtomicGuardExpr(atom))
+        facts.push_back(CondFact{std::move(atom), assumedVal});
+}
+
+std::optional<bool> lookupFactValue(const ir::TransitionSystem& ts, const ir::ExprPtr& e,
+                                    const std::vector<CondFact>& facts) {
+    if (!e || e->sort != ir::Sort::boolean())
+        return std::nullopt;
+    for (const auto& f : facts) {
+        if (sameCondViaAliases(ts, e, f.atom))
+            return f.value;
+    }
+    if (e->op == ir::Op::LogNot && e->args.size() == 1) {
+        if (auto v = lookupFactValue(ts, e->args[0], facts))
+            return !*v;
+    }
+    return std::nullopt;
+}
+
+ir::ExprPtr specializeExpr(const ir::TransitionSystem& ts, const ir::ExprPtr& e,
+                           const std::vector<CondFact>& facts,
+                           std::unordered_map<const ir::Expr*, ir::ExprPtr>& memo,
+                           size_t& budget) {
+    if (!e || budget == 0)
+        return e;
+    if (auto it = memo.find(e.get()); it != memo.end())
+        return it->second;
+    --budget;
+
+    if (e->sort == ir::Sort::boolean()) {
+        if (auto v = lookupFactValue(ts, e, facts)) {
+            ir::ExprPtr res = *v ? ir::mkTrue() : ir::mkFalse();
+            memo.emplace(e.get(), res);
+            return res;
+        }
+    }
+
+    if (e->op == ir::Op::Ite && e->args.size() == 3) {
+        if (auto v = lookupFactValue(ts, e->args[0], facts)) {
+            ir::ExprPtr res = specializeExpr(ts, *v ? e->args[1] : e->args[2], facts, memo, budget);
+            memo.emplace(e.get(), res);
+            return res;
+        }
+    }
+
+    if (e->args.empty()) {
+        memo.emplace(e.get(), e);
+        return e;
+    }
+
+    bool changed = false;
+    std::vector<ir::ExprPtr> newArgs;
+    newArgs.reserve(e->args.size());
+    for (const auto& a : e->args) {
+        ir::ExprPtr na = specializeExpr(ts, a, facts, memo, budget);
+        if (na != a)
+            changed = true;
+        newArgs.push_back(std::move(na));
+    }
+
+    if (!changed) {
+        memo.emplace(e.get(), e);
+        return e;
+    }
+
+    ir::ExprPtr rebuilt;
+    if (e->op == ir::Op::Ite && newArgs.size() == 3) {
+        rebuilt = ir::mkIte(std::move(newArgs[0]), std::move(newArgs[1]), std::move(newArgs[2]));
+    } else if (e->op == ir::Op::LogNot && newArgs.size() == 1) {
+        rebuilt = ir::mkNot(std::move(newArgs[0]));
+    } else if (e->op == ir::Op::LogAnd && newArgs.size() == 2) {
+        rebuilt = ir::mkAnd(std::move(newArgs[0]), std::move(newArgs[1]));
+    } else if (e->op == ir::Op::LogOr && newArgs.size() == 2) {
+        rebuilt = ir::mkOr(std::move(newArgs[0]), std::move(newArgs[1]));
+    } else if (newArgs.size() == 2 && newArgs[0]->sort.isReal() && newArgs[1]->sort.isReal() &&
+               (e->op == ir::Op::Add || e->op == ir::Op::Sub || e->op == ir::Op::Mul ||
+                e->op == ir::Op::Div || e->op == ir::Op::Eq || e->op == ir::Op::Ne ||
+                e->op == ir::Op::Lt || e->op == ir::Op::Le || e->op == ir::Op::Gt ||
+                e->op == ir::Op::Ge)) {
+        rebuilt = mkRealBinOp(ts, e->op, newArgs[0], newArgs[1], e->sort);
+    } else {
+        auto node = std::make_shared<ir::Expr>();
+        node->op = e->op;
+        node->sort = e->sort;
+        node->args = std::move(newArgs);
+        node->payload = e->payload;
+        rebuilt = std::move(node);
+    }
+
+    memo.emplace(e.get(), rebuilt);
+    return rebuilt;
+}
+
 } // namespace
 
 ExprConverter::ExprConverter(ConvertContext& ctx) : AstConverterBase(ctx) {}
+
+void ExprConverter::specializeEnvUnderCond(ConvertContext::Env& env, const ir::ExprPtr& cond,
+                                           bool assumedVal) const {
+    std::vector<CondFact> facts;
+    collectCondFacts(ts(), cond, assumedVal, facts);
+    if (facts.empty())
+        return;
+
+    std::unordered_map<const ir::Expr*, ir::ExprPtr> memo;
+    size_t budget = kMaxSpecializeBudget;
+    for (auto& [_, val] : env) {
+        if (budget == 0)
+            break;
+        val = specializeExpr(ts(), val, facts, memo, budget);
+    }
+}
 
 ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::ExprPtr& rawL,
                                            const ir::ExprPtr& rawR, const ir::Sort& resultSort) {
@@ -436,7 +774,7 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
                 return std::nullopt;
             const auto& baseCanon = mem.value().type->getCanonicalType();
             if (baseCanon.kind == ast::SymbolKind::UnpackedStructType) {
-                base->unpackedPath += "." + std::string(mem.member.name);
+                base->unpackedPath.pushField(std::string(mem.member.name));
                 return base;
             }
             if (baseCanon.kind == ast::SymbolKind::PackedStructType) {
@@ -464,7 +802,7 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
                 const auto& arrTy = baseCanon.as<ast::FixedSizeUnpackedArrayType>();
                 if (!arrTy.range.containsPoint(static_cast<int32_t>(*idx)))
                     throw ConvertError("unpacked array index out of bounds");
-                base->unpackedPath += "[" + std::to_string(*idx) + "]";
+                base->unpackedPath.pushIndex(static_cast<int32_t>(*idx));
                 return base;
             }
             if (baseCanon.kind == ast::SymbolKind::DynamicArrayType) {
@@ -473,7 +811,7 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
                     throw ConvertError("dynamic array has unknown size in FormalRNM subset");
                 if (*idx < 0 || static_cast<uint64_t>(*idx) >= *sz)
                     throw ConvertError("dynamic array index out of bounds");
-                base->unpackedPath += "[" + std::to_string(*idx) + "]";
+                base->unpackedPath.pushIndex(static_cast<int32_t>(*idx));
                 return base;
             }
             const auto range = sel.value().type->getFixedRange();
@@ -525,7 +863,7 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
 
     // Scalar (includes packed structs and packed arrays).
     if (leaves.size() == 1 && leaves[0].suffix.empty())
-        return {{"", TypeConverter::coerceSort(convert(expr, env), leaves[0].sort)}};
+        return {{AggregatePath{}, TypeConverter::coerceSort(convert(expr, env), leaves[0].sort)}};
 
     const auto& canon = expr.type->getCanonicalType();
 
@@ -567,9 +905,10 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                 for (size_t i = 0; i < st.fields.size(); ++i) {
                     const auto* field = st.fields[i];
                     auto subVals = convertAggregate(*elems[i], env);
-                    std::string prefix = "." + std::string(field->name);
+                    AggregatePath prefix;
+                    prefix.pushField(std::string(field->name));
                     for (auto& [suf, val] : subVals)
-                        out.emplace_back(prefix + suf, std::move(val));
+                        out.emplace_back(prefix.concat(suf), std::move(val));
                 }
                 return out;
             }
@@ -582,9 +921,10 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                 int32_t idx = range.left;
                 for (size_t i = 0; i < elems.size(); ++i, idx += step) {
                     auto subVals = convertAggregate(*elems[i], env);
-                    std::string prefix = "[" + std::to_string(idx) + "]";
+                    AggregatePath prefix;
+                    prefix.pushIndex(idx);
                     for (auto& [suf, val] : subVals)
-                        out.emplace_back(prefix + suf, std::move(val));
+                        out.emplace_back(prefix.concat(suf), std::move(val));
                 }
                 return out;
             }
@@ -614,25 +954,24 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                 LeafValueList out;
                 out.reserve(leaves.size());
                 for (const auto& leaf : leaves) {
-                    out.emplace_back(leaf.suffix,
-                                     ctx_.readSymbol(*rp->root, env, rp->unpackedPath + leaf.suffix));
+                    out.emplace_back(
+                        leaf.suffix,
+                        ctx_.readSymbol(*rp->root, env, rp->unpackedPath.concat(leaf.suffix)));
                 }
                 return out;
             }
             if (expr.kind == ast::ExpressionKind::MemberAccess) {
                 const auto& mem = expr.as<ast::MemberAccessExpression>();
                 auto baseVals = convertAggregate(mem.value(), env);
-                std::string matchPrefix = "." + std::string(mem.member.name);
+                PathStep want = PathStep::makeField(std::string(mem.member.name));
                 LeafValueList out;
                 for (auto& [suf, val] : baseVals) {
-                    if (suf.rfind(matchPrefix, 0) == 0 &&
-                        (suf.size() == matchPrefix.size() || suf[matchPrefix.size()] == '.' ||
-                         suf[matchPrefix.size()] == '[')) {
-                        out.emplace_back(suf.substr(matchPrefix.size()), std::move(val));
-                    }
+                    if (!suf.steps.empty() && suf.steps.front() == want)
+                        out.emplace_back(suf.tail(), std::move(val));
                 }
                 if (out.empty())
-                    throw ConvertError("failed to resolve aggregate member: " + matchPrefix);
+                    throw ConvertError("failed to resolve aggregate member: ." +
+                                       std::string(mem.member.name));
                 return out;
             }
             if (expr.kind == ast::ExpressionKind::ElementSelect) {
@@ -647,14 +986,15 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                         throw ConvertError("unpacked array index out of bounds");
                 }
                 auto baseVals = convertAggregate(sel.value(), env);
-                std::string matchPrefix = "[" + std::to_string(*idx) + "]";
+                PathStep want = PathStep::makeIndex(static_cast<int32_t>(*idx));
                 LeafValueList out;
                 for (auto& [suf, val] : baseVals) {
-                    if (suf.rfind(matchPrefix, 0) == 0)
-                        out.emplace_back(suf.substr(matchPrefix.size()), std::move(val));
+                    if (!suf.steps.empty() && suf.steps.front() == want)
+                        out.emplace_back(suf.tail(), std::move(val));
                 }
                 if (out.empty())
-                    throw ConvertError("failed to resolve aggregate array element: " + matchPrefix);
+                    throw ConvertError("failed to resolve aggregate array element: [" +
+                                       std::to_string(*idx) + "]");
                 return out;
             }
             throw ConvertError("unsupported aggregate path expression");
@@ -758,12 +1098,13 @@ ir::ExprPtr ExprConverter::convertElementSelect(const ast::ElementSelectExpressi
         if (auto rp = tryResolvePath(sel, env))
             return ctx_.readSymbol(*rp->root, env, rp->unpackedPath);
         auto baseVals = convertAggregate(sel.value(), env);
-        std::string targetKey = "[" + std::to_string(*idx) + "]";
+        AggregatePath targetKey;
+        targetKey.pushIndex(static_cast<int32_t>(*idx));
         for (const auto& [suf, val] : baseVals) {
             if (suf == targetKey)
                 return val;
         }
-        throw ConvertError("failed to resolve unpacked array element: " + targetKey);
+        throw ConvertError("failed to resolve unpacked array element: " + targetKey.str());
     }
     if (baseCanon.kind == ast::SymbolKind::DynamicArrayType) {
         if (auto rp = tryResolvePath(sel, env))
@@ -817,12 +1158,13 @@ ir::ExprPtr ExprConverter::convertMemberAccess(const ast::MemberAccessExpression
         if (auto rp = tryResolvePath(mem, env))
             return ctx_.readSymbol(*rp->root, env, rp->unpackedPath);
         auto baseVals = convertAggregate(mem.value(), env);
-        std::string targetKey = "." + std::string(mem.member.name);
+        AggregatePath targetKey;
+        targetKey.pushField(std::string(mem.member.name));
         for (const auto& [suf, val] : baseVals) {
             if (suf == targetKey)
                 return val;
         }
-        throw ConvertError("failed to resolve unpacked struct member: " + targetKey);
+        throw ConvertError("failed to resolve unpacked struct member: " + targetKey.str());
     }
 
     throw ConvertError("unsupported member access base type");

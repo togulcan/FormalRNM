@@ -63,11 +63,11 @@ TEST_CASE("parseCliArgs parses check command with all options", "[cli]") {
     CHECK(cmd.job.frontend.includeDirs == std::vector<std::string>{"inc1", "inc2"});
     CHECK(cmd.job.frontend.params.at("V_OFFSET") == "0.03");
     CHECK(cmd.job.frontend.params.at("WIDTH") == "8");
-    CHECK(cmd.job.bmc.depth == 12);
-    CHECK(cmd.job.bmc.engine == Engine::KInduction);
-    CHECK(cmd.job.bmc.enableCoi == false);
-    CHECK(cmd.job.bmc.property == "p_ok");
-    CHECK(cmd.job.bmc.showMonitors == true);
+    CHECK(cmd.job.check.depth == 12);
+    CHECK(cmd.job.check.engine == Engine::KInduction);
+    CHECK(cmd.job.check.enableCoi == false);
+    CHECK(cmd.job.check.property == "p_ok");
+    CHECK(cmd.job.check.showMonitors == true);
     CHECK(cmd.job.vcdPath == "out.vcd");
     CHECK(cmd.job.dumpIr == true);
 }
@@ -209,8 +209,8 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
     }
 
     SECTION("failing property exits 1 and prints trace") {
-        auto r = invoke({"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
-                         "--depth", "10", "--property", "p_no_glitch_reset"});
+        auto r = invoke({"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--depth",
+                         "10", "--property", "p_no_glitch_reset"});
         INFO("stdout:\n" << r.out << "\nstderr:\n" << r.err);
         CHECK(r.code == 1);
         CHECK(r.out.find("[FAIL] p_no_glitch_reset") != std::string::npos);
@@ -222,7 +222,7 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
                                       "p_reset_when_low"};
         auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
         CHECK(cmd.kind == CliCommand::Kind::Check);
-        CHECK(cmd.job.bmc.engine == Engine::KInduction);
+        CHECK(cmd.job.check.engine == Engine::KInduction);
 
         std::ostringstream out, err;
         int rc = CliRunner(out, err).execute(cmd);
@@ -234,8 +234,8 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         std::vector<const char*> args{"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
                                       "--no-vacuity", "--strict-vacuity"};
         auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
-        CHECK_FALSE(cmd.job.bmc.checkVacuity);
-        CHECK(cmd.job.bmc.strictVacuity);
+        CHECK_FALSE(cmd.job.check.checkVacuity);
+        CHECK(cmd.job.check.strictVacuity);
 
         std::vector<const char*> bad1{"formalrnm", "elaborate",
                                       FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--no-vacuity"};
@@ -259,12 +259,58 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
                         std::runtime_error);
     }
 
+    SECTION("CLI --reset / --reset-active-low / --reset-active-high parsing") {
+        std::vector<const char*> activeLow{"formalrnm", "check",
+                                           FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--reset",
+                                           "rst_n"};
+        auto cLow = CliParser().parse(static_cast<int>(activeLow.size()), activeLow.data());
+        REQUIRE(cLow.job.convert.reset.has_value());
+        CHECK(cLow.job.convert.reset->signal == "rst_n");
+        CHECK(cLow.job.convert.reset->activeLow == true);
+
+        std::vector<const char*> activeHigh{"formalrnm", "check",
+                                            FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--reset",
+                                            "rst", "--reset-active-high"};
+        auto cHigh = CliParser().parse(static_cast<int>(activeHigh.size()), activeHigh.data());
+        REQUIRE(cHigh.job.convert.reset.has_value());
+        CHECK(cHigh.job.convert.reset->signal == "rst");
+        CHECK(cHigh.job.convert.reset->activeLow == false);
+
+        // Polarity flag without --reset must be rejected.
+        std::vector<const char*> noRst{"formalrnm", "check",
+                                       FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                                       "--reset-active-high"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(noRst.size()), noRst.data()),
+                        std::runtime_error);
+
+        // --no-reset disables auto async-reset inference and conflicts with --reset.
+        std::vector<const char*> disRst{"formalrnm", "check",
+                                        FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--no-reset"};
+        auto cDis = CliParser().parse(static_cast<int>(disRst.size()), disRst.data());
+        CHECK_FALSE(cDis.job.convert.autoAsyncReset);
+        CHECK_FALSE(cDis.job.convert.reset.has_value());
+
+        std::vector<const char*> both{"formalrnm", "check",
+                                      FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--reset", "rst_n",
+                                      "--no-reset"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(both.size()), both.data()),
+                        std::runtime_error);
+    }
+
     SECTION("CLI e2e cover witnesses, vacuity warning, and strict vacuity exit codes") {
         auto rCov = invoke({"formalrnm", "check", FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv",
                             "--depth", "6", "--property", "c_uvlo_trips"});
         CHECK(rCov.code == 0);
         CHECK(rCov.out.find("[COVERED] c_uvlo_trips") != std::string::npos);
 
+        // With --no-reset, deglitch_cnt starts unconstrained so 3 is reachable at cycle 0.
+        auto rNoReset = invoke({"formalrnm", "check",
+                                FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--no-reset",
+                                "--depth", "6", "--property", "c_cnt_reaches_3"});
+        CHECK(rNoReset.code == 0);
+        CHECK(rNoReset.out.find("[COVERED] c_cnt_reaches_3") != std::string::npos);
+
+        // By default, structural async reset initializes deglitch_cnt to 0 and saturates at 2.
         auto rUnreach = invoke({"formalrnm", "check",
                                 FORMALRNM_DESIGNS_DIR "/uvlo_cover_vacuity.sv", "--depth", "6",
                                 "--property", "c_cnt_reaches_3"});
@@ -294,5 +340,80 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         CHECK(rAssume.code == 1);
         CHECK(rAssume.out.find("[WARN] assumptions become unsatisfiable at cycle 0") !=
               std::string::npos);
+    }
+
+    SECTION("CLI Wave 2 solver limits, jobs, simple-path, and conversion caps") {
+        std::vector<const char*> args{
+            "formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+            "--timeout", "3000", "--rlimit", "50000", "--jobs", "4", "--no-simple-path",
+            "--max-loop-iterations", "512", "--max-inline-depth", "24"};
+        auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
+        CHECK(cmd.job.check.timeoutMs == 3000);
+        CHECK(cmd.job.check.rlimit == 50000);
+        CHECK(cmd.job.check.jobs == 4);
+        CHECK(cmd.job.check.simplePath == false);
+        CHECK(cmd.job.convert.maxLoopIterations == 512);
+        CHECK(cmd.job.convert.maxInlineDepth == 24);
+
+        // Elaborate rejects prover/conversion-limit flags.
+        std::vector<const char*> badElab{"formalrnm", "elaborate",
+                                         FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv", "--timeout",
+                                         "1000"};
+        CHECK_THROWS_AS(CliParser().parse(static_cast<int>(badElab.size()), badElab.data()),
+                        std::runtime_error);
+
+        // End-to-end --rlimit 1 returns exit code 1 with [UNKNOWN].
+        auto rUnk = invoke({"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                            "--reset", "rst_n", "--depth", "6", "--rlimit", "1", "--property",
+                            "p_no_glitch_reset"});
+        CHECK(rUnk.code == 1);
+        CHECK(rUnk.out.find("[UNKNOWN] p_no_glitch_reset") != std::string::npos);
+
+        // End-to-end `run` with TOML `[check]` + CLI overrides (--no-reset, --reset, --jobs,
+        // --no-simple-path, --dump-ir, --vcd) on reset_corner_cases_stress.sv.
+        auto tmpDir = std::filesystem::temp_directory_path() / "formalrnm_cli_stress";
+        std::filesystem::create_directories(tmpDir);
+        auto tomlPath = tmpDir / "reset_stress_job.toml";
+        auto vcdPath = tmpDir / "reset_stress_out.vcd";
+        {
+            std::ofstream os(tomlPath);
+            REQUIRE(os.good());
+            os << "[design]\n"
+               << "files = [\"" << FORMALRNM_DESIGNS_DIR << "/reset_corner_cases_stress.sv\"]\n"
+               << "top = \"reset_corner_cases_stress\"\n"
+               << "[check]\n"
+               << "depth = 6\n"
+               << "engine = \"kinduction\"\n"
+               << "property = \"p_hier_cnt_bound\"\n"
+               << "jobs = 2\n";
+        }
+
+        // Default TOML proves p_hier_cnt_bound unboundedly -> exit 0.
+        const std::string tomlStr = tomlPath.string();
+        const std::string vcdStr = vcdPath.string();
+        auto rTomlOk = invoke({"formalrnm", "run", tomlStr.c_str(), "--jobs", "4", "--dump-ir"});
+        INFO("stdout:\n" << rTomlOk.out << "\nstderr:\n" << rTomlOk.err);
+        CHECK(rTomlOk.code == 0);
+        CHECK(rTomlOk.out.find("transition system 'reset_corner_cases_stress'") !=
+              std::string::npos);
+        CHECK(rTomlOk.out.find("[PROVEN] p_hier_cnt_bound") != std::string::npos);
+
+        // Overriding with --no-reset disables async reset -> p_hier_cnt_bound FAILS + writes VCD!
+        std::error_code ec;
+        std::filesystem::remove(vcdPath, ec);
+        auto rTomlNoRst = invoke({"formalrnm", "run", tomlStr.c_str(), "--no-reset", "--engine",
+                                  "bmc", "--depth", "3", "--vcd", vcdStr.c_str()});
+        CHECK(rTomlNoRst.code == 1);
+        CHECK(rTomlNoRst.out.find("[FAIL] p_hier_cnt_bound") != std::string::npos);
+        CHECK(std::filesystem::exists(vcdPath));
+
+        // Overriding with explicit --reset sync_rst --reset-active-high proves p_sync_rst_eq_11!
+        auto rTomlSync = invoke({"formalrnm", "run", tomlStr.c_str(), "--reset", "sync_rst",
+                                 "--reset-active-high", "--property", "p_sync_rst_eq_11"});
+        CHECK(rTomlSync.code == 0);
+        CHECK(rTomlSync.out.find("[PROVEN] p_sync_rst_eq_11") != std::string::npos);
+
+        std::filesystem::remove(vcdPath, ec);
+        std::filesystem::remove(tomlPath, ec);
     }
 }

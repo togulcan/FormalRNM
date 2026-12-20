@@ -62,9 +62,6 @@ private:
         const slang::ast::Statement* stmt = nullptr;
     };
 
-    static constexpr uint32_t kMaxLoopIterations = 256;
-    static constexpr uint32_t kMaxFunctionInlineDepth = 16;
-
     void convertGuardedForReturn(const slang::ast::Statement& stmt,
                                  ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
                                  const ir::ExprPtr& pathCond, bool isSequential,
@@ -109,7 +106,9 @@ private:
                               ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv);
     void mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env& thenEnv,
                    const ConvertContext::Env& elseEnv, ConvertContext::Env& outEnv,
-                   const ConvertContext::Env& fallbackReadEnv);
+                   const ConvertContext::Env& fallbackReadEnv,
+                   const ConvertContext::Env* initThenEnv = nullptr,
+                   const ConvertContext::Env* initElseEnv = nullptr);
     void mergeReturnState(const ir::ExprPtr& cond, const ReturnState& thenRet,
                           const ReturnState& elseRet, ReturnState& outRet);
 

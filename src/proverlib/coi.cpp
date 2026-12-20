@@ -12,9 +12,9 @@ void CoiPruner::collectExprVars(const ir::ExprPtr& expr, std::vector<bool>& live
         return;
 
     if (expr->op == ir::Op::Var) {
-        if (expr->var < live.size() && !live[expr->var]) {
-            live[expr->var] = true;
-            worklist.push(expr->var);
+        if (expr->var() < live.size() && !live[expr->var()]) {
+            live[expr->var()] = true;
+            worklist.push(expr->var());
         }
         return;
     }
@@ -32,7 +32,7 @@ ir::ExprPtr CoiPruner::remapExpr(const ir::ExprPtr& expr,
 
     ir::ExprPtr out;
     if (expr->op == ir::Op::Var) {
-        auto mapped = origToPruned.at(expr->var);
+        auto mapped = origToPruned.at(expr->var());
         out = ir::mkVar(*mapped, expr->sort);
     } else if (expr->isConst()) {
         out = expr;

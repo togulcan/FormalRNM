@@ -10,7 +10,7 @@ namespace formalrnm {
 class BmcEngine final : public ModelChecker {
 public:
     Engine engineKind() const override { return Engine::Bmc; }
-    BmcReport check(const ir::TransitionSystem& ts, const BmcOptions& options) const override;
+    CheckReport check(const ir::TransitionSystem& ts, const CheckOptions& options) const override;
 };
 
 } // namespace formalrnm

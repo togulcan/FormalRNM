@@ -11,7 +11,7 @@ using namespace formalrnm::ir;
 
 namespace {
 
-const PropertyResult* findResult(const BmcReport& report, const std::string& name) {
+const PropertyResult* findResult(const CheckReport& report, const std::string& name) {
     for (const auto& r : report.results) {
         if (r.name == name)
             return &r;
@@ -303,15 +303,260 @@ TEST_CASE("k-Induction cleanly returns bounded Pass on non-inductive reachable i
         .enable = mkTrue(),
     });
 
-    auto report = proveKInduction(ts, {.depth = 8});
-    REQUIRE(report.results.size() == 1);
-    CHECK(report.results[0].status == CheckStatus::Pass);
-    CHECK_FALSE(report.results[0].inductionK.has_value());
-    CHECK_FALSE(report.results[0].cex.has_value());
-    CHECK(report.allPassed());
-    CHECK_FALSE(report.allProven());
+    // Without simple-path constraints, the unconstrained inductive step can self-loop at s=2
+    // for k cycles then jump to s=3, so plain k-Induction returns bounded Pass.
+    auto plainReport = proveKInduction(ts, {.depth = 8, .simplePath = false});
+    REQUIRE(plainReport.results.size() == 1);
+    CHECK(plainReport.results[0].status == CheckStatus::Pass);
+    CHECK_FALSE(plainReport.results[0].inductionK.has_value());
+    CHECK_FALSE(plainReport.results[0].cex.has_value());
+    CHECK(plainReport.allPassed());
+    CHECK_FALSE(plainReport.allProven());
 
-    auto formatted = formatReport(ts, report);
+    auto formatted = formatReport(ts, plainReport);
     CHECK(formatted.find("[PASS] p_never_3") != std::string::npos);
     CHECK(formatted.find("k-induction inconclusive up to k=7") != std::string::npos);
+
+    // With simple-path state-distinctness constraints enabled (the default), the unreachable
+    // self-loop at s=2 is blocked and k-Induction closes the proof unboundedly at k=2!
+    auto spReport = proveKInduction(ts, {.depth = 8, .simplePath = true});
+    REQUIRE(spReport.results.size() == 1);
+    CHECK(spReport.results[0].status == CheckStatus::Proven);
+    CHECK(spReport.results[0].inductionK == 2);
+    CHECK(spReport.allProven());
+    CHECK(spReport.allPassed());
+}
+
+TEST_CASE("Simple-path k-Induction closes 2-state unreachable cycles without breaking soundness",
+          "[kinduction][bv]") {
+    // 3-bit FSM:
+    //   Reachable: 0 -> 1 -> 0
+    //   Unreachable 2-cycle: 4 <-> 5, with 5 -> 6 (bad) when flag=1
+    //   Bad state: 6 -> 6
+    // Property: s != 6.
+    // Plain k-Induction loops 4->5->4->5->...->6 forever (inconclusive).
+    // Simple-path k-Induction closes at k=3 (since 4, 5, 6 can only form a 3-state simple path).
+    TransitionSystem ts;
+    ts.top = "unreachable_2cycle";
+    auto idFlag = ts.addSignal({.name = "flag", .sort = Sort::boolean(), .kind = SignalKind::Input});
+    auto idS = ts.addSignal({.name = "s", .sort = Sort::bv(3), .kind = SignalKind::State});
+    ts.signals[idS].init = mkBV(0, 3);
+
+    auto eq = [&](uint64_t v) { return mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idS), mkBV(v, 3)}); };
+    auto from5 = mkIte(ts.ref(idFlag), mkBV(6, 3), mkBV(4, 3));
+    ts.signals[idS].next = mkIte(
+        eq(0), mkBV(1, 3),
+        mkIte(eq(1), mkBV(0, 3),
+              mkIte(eq(4), mkBV(5, 3), mkIte(eq(5), from5, mkBV(6, 3)))));
+
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_never_6",
+        .cond = mkExpr(Op::Ne, Sort::boolean(), {ts.ref(idS), mkBV(6, 3)}),
+        .enable = mkTrue(),
+    });
+
+    auto plain = proveKInduction(ts, {.depth = 8, .simplePath = false});
+    CHECK(plain.results[0].status == CheckStatus::Pass);
+
+    auto sp = proveKInduction(ts, {.depth = 8, .simplePath = true});
+    CHECK(sp.results[0].status == CheckStatus::Proven);
+    CHECK(sp.results[0].inductionK == 3);
+
+    // Soundness check: if 1 can transition to 4 on `flag`, then 6 IS reachable at cycle 4
+    // (0 -> 1 -> 4 -> 5 -> 6) and simple-path MUST still return Fail at cycle 4!
+    auto from1 = mkIte(ts.ref(idFlag), mkBV(4, 3), mkBV(0, 3));
+    ts.signals[idS].next = mkIte(
+        eq(0), mkBV(1, 3),
+        mkIte(eq(1), from1,
+              mkIte(eq(4), mkBV(5, 3), mkIte(eq(5), from5, mkBV(6, 3)))));
+
+    auto buggy = proveKInduction(ts, {.depth = 8, .simplePath = true});
+    CHECK(buggy.results[0].status == CheckStatus::Fail);
+    REQUIRE(buggy.results[0].cex.has_value());
+    CHECK(buggy.results[0].cex->failCycle == 4);
+}
+
+TEST_CASE("Simple-path k-Induction stress: 4-state unreachable cycle and mixed Real+BV state",
+          "[kinduction][real][stress]") {
+    SECTION("4-state unreachable cycle closes at k=5 and still catches reachable cycle-6 bug") {
+        // 4-bit FSM:
+        //   Reachable: 0 -> 1 -> 0
+        //   Unreachable 4-cycle: 4 -> 5 -> 6 -> 7 -> (flag ? 8 : 4), 8 -> 8
+        TransitionSystem ts;
+        ts.top = "unreachable_4cycle";
+        auto idFlag = ts.addSignal({.name = "flag", .sort = Sort::boolean(), .kind = SignalKind::Input});
+        auto idS = ts.addSignal({.name = "s", .sort = Sort::bv(4), .kind = SignalKind::State});
+        ts.signals[idS].init = mkBV(0, 4);
+
+        auto eq = [&](uint64_t v) { return mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idS), mkBV(v, 4)}); };
+        auto from7 = mkIte(ts.ref(idFlag), mkBV(8, 4), mkBV(4, 4));
+        ts.signals[idS].next = mkIte(
+            eq(0), mkBV(1, 4),
+            mkIte(eq(1), mkBV(0, 4),
+                  mkIte(eq(4), mkBV(5, 4),
+                        mkIte(eq(5), mkBV(6, 4),
+                              mkIte(eq(6), mkBV(7, 4), mkIte(eq(7), from7, mkBV(8, 4)))))));
+
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_never_8",
+            .cond = mkExpr(Op::Ne, Sort::boolean(), {ts.ref(idS), mkBV(8, 4)}),
+            .enable = mkTrue(),
+        });
+
+        auto plain = proveKInduction(ts, {.depth = 10, .simplePath = false});
+        CHECK(plain.results[0].status == CheckStatus::Pass);
+
+        auto sp = proveKInduction(ts, {.depth = 10, .simplePath = true});
+        CHECK(sp.results[0].status == CheckStatus::Proven);
+        CHECK(sp.results[0].inductionK == 5);
+
+        // Connect 1 -> 4 on `flag` => 0->1->4->5->6->7->8 reaches bad state at cycle 6.
+        auto from1 = mkIte(ts.ref(idFlag), mkBV(4, 4), mkBV(0, 4));
+        ts.signals[idS].next = mkIte(
+            eq(0), mkBV(1, 4),
+            mkIte(eq(1), from1,
+                  mkIte(eq(4), mkBV(5, 4),
+                        mkIte(eq(5), mkBV(6, 4),
+                              mkIte(eq(6), mkBV(7, 4), mkIte(eq(7), from7, mkBV(8, 4)))))));
+        auto buggy = proveKInduction(ts, {.depth = 10, .simplePath = true});
+        CHECK(buggy.results[0].status == CheckStatus::Fail);
+        REQUIRE(buggy.results[0].cex.has_value());
+        CHECK(buggy.results[0].cex->failCycle == 6);
+    }
+
+    SECTION("Heterogeneous Real + BV state vector under simple-path k-Induction") {
+        TransitionSystem ts;
+        ts.top = "mixed_real_bv_simplepath";
+        auto idFlag = ts.addSignal({.name = "flag", .sort = Sort::boolean(), .kind = SignalKind::Input});
+        auto idVin = ts.addSignal({.name = "vin", .sort = Sort::real(), .kind = SignalKind::Input});
+        auto idS = ts.addSignal({.name = "s", .sort = Sort::bv(2), .kind = SignalKind::State});
+        auto idV = ts.addSignal({.name = "v", .sort = Sort::real(), .kind = SignalKind::State});
+
+        ts.signals[idS].init = mkBV(0, 2);
+        auto eq = [&](uint64_t v) { return mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idS), mkBV(v, 2)}); };
+        ts.signals[idS].next = mkIte(
+            eq(0), mkBV(1, 2),
+            mkIte(eq(1), mkBV(0, 2),
+                  mkIte(eq(2), mkIte(ts.ref(idFlag), mkBV(3, 2), mkBV(2, 2)), mkBV(3, 2))));
+
+        // Case A: `v` holds its value while `s == 2` (so (s=2, v) repeats on the unreachable
+        // self-loop even though the full state vector contains a Real signal).
+        ts.signals[idV].init = mkReal("0.0");
+        auto vNormal = mkExpr(
+            Op::Add, Sort::real(),
+            {mkExpr(Op::Mul, Sort::real(), {ts.ref(idV), mkReal("0.5")}), ts.ref(idVin)});
+        ts.signals[idV].next = mkIte(eq(3), mkReal("10.0"), mkIte(eq(2), ts.ref(idV), vNormal));
+
+        ts.properties.push_back({
+            .kind = Property::Kind::Assume,
+            .name = "a_vin",
+            .cond = mkAnd(mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idVin), mkReal("0.0")}),
+                          mkExpr(Op::Le, Sort::boolean(), {ts.ref(idVin), mkReal("1.0")})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_mixed_safe",
+            .cond = mkAnd(mkExpr(Op::Ne, Sort::boolean(), {ts.ref(idS), mkBV(3, 2)}),
+                          mkAnd(mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idV), mkReal("0.0")}),
+                                mkExpr(Op::Le, Sort::boolean(), {ts.ref(idV), mkReal("2.0")}))),
+            .enable = mkTrue(),
+        });
+
+        // Without simple-path, (s=2, v) self-loops forever and jumps to s=3.
+        auto plain = proveKInduction(ts, {.depth = 6, .simplePath = false});
+        CHECK(plain.results[0].status == CheckStatus::Pass);
+
+        // With simple-path over the mixed (BV, Real) state vector, closes unboundedly at k=2!
+        auto sp = proveKInduction(ts, {.depth = 6, .simplePath = true});
+        CHECK(sp.results[0].status == CheckStatus::Proven);
+        CHECK(sp.results[0].inductionK == 2);
+
+        // Case B: If `v` drifts continuously under free `vin` while `s == 2`, (s=2, v_t) visits
+        // infinitely many distinct real values so simple-path soundly stays bounded Pass.
+        ts.signals[idV].next = mkIte(eq(3), mkReal("10.0"), vNormal);
+        auto spDrift = proveKInduction(ts, {.depth = 6, .simplePath = true});
+        CHECK(spDrift.results[0].status == CheckStatus::Pass);
+    }
+}
+
+TEST_CASE("Parallel prover stress: 16 mixed properties repeated across 8 worker threads",
+          "[kinduction][bmc][parallel][stress]") {
+    TransitionSystem ts;
+    ts.top = "parallel_16prop_stress";
+    auto idCnt = ts.addSignal({.name = "cnt", .sort = Sort::bv(4), .kind = SignalKind::State});
+    auto idV = ts.addSignal({.name = "v", .sort = Sort::real(), .kind = SignalKind::Input});
+    ts.signals[idCnt].init = mkBV(0, 4);
+    ts.signals[idCnt].next = mkExpr(Op::Add, Sort::bv(4), {ts.ref(idCnt), mkBV(1, 4)});
+
+    ts.properties.push_back({
+        .kind = Property::Kind::Assume,
+        .name = "a_v_range",
+        .cond = mkAnd(mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idV), mkReal("0.0")}),
+                      mkExpr(Op::Le, Sort::boolean(), {ts.ref(idV), mkReal("3.3")})),
+        .enable = mkTrue(),
+    });
+
+    // 16 mixed properties: 4 Proven, 4 Fail (different cycles), 4 Covered, 2 Unreachable, 2 Vacuous.
+    for (int i = 0; i < 4; ++i) {
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_proven_" + std::to_string(i),
+            .cond = mkExpr(Op::Le, Sort::boolean(),
+                           {ts.ref(idV), mkReal(std::to_string(4 + i) + ".0")}),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_fail_" + std::to_string(i),
+            .cond = mkExpr(Op::Lt, Sort::boolean(),
+                           {ts.ref(idCnt), mkBV(static_cast<uint64_t>(2 + i), 4)}),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Cover,
+            .name = "c_hit_" + std::to_string(i),
+            .cond = mkExpr(Op::Eq, Sort::boolean(),
+                           {ts.ref(idCnt), mkBV(static_cast<uint64_t>(1 + i), 4)}),
+            .enable = mkTrue(),
+        });
+    }
+    for (int i = 0; i < 2; ++i) {
+        ts.properties.push_back({
+            .kind = Property::Kind::Cover,
+            .name = "c_unreach_" + std::to_string(i),
+            .cond = mkExpr(Op::Gt, Sort::boolean(),
+                           {ts.ref(idV), mkReal(std::to_string(5 + i) + ".0")}),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_vacuous_" + std::to_string(i),
+            .cond = mkTrue(),
+            .enable = mkTrue(),
+            .antecedent = mkExpr(Op::Lt, Sort::boolean(), {ts.ref(idV), mkReal("-1.0")}),
+        });
+    }
+
+    auto baseline = check(ts, {.depth = 6, .engine = Engine::KInduction, .enableCoi = true, .jobs = 1});
+    REQUIRE(baseline.results.size() == 16);
+
+    for (int iter = 0; iter < 5; ++iter) {
+        auto par =
+            check(ts, {.depth = 6, .engine = Engine::KInduction, .enableCoi = true, .jobs = 8});
+        REQUIRE(par.results.size() == baseline.results.size());
+        CHECK(par.warnings == baseline.warnings);
+        for (size_t i = 0; i < baseline.results.size(); ++i) {
+            CHECK(par.results[i].name == baseline.results[i].name);
+            CHECK(par.results[i].status == baseline.results[i].status);
+            CHECK(par.results[i].vacuous == baseline.results[i].vacuous);
+            CHECK(par.results[i].inductionK == baseline.results[i].inductionK);
+            if (baseline.results[i].cex) {
+                REQUIRE(par.results[i].cex.has_value());
+                CHECK(par.results[i].cex->failCycle == baseline.results[i].cex->failCycle);
+            }
+        }
+    }
 }

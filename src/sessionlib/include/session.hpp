@@ -8,15 +8,17 @@
 #pragma once
 
 #include "bmc.hpp"
+#include "convert.hpp"
 #include "frontend.hpp"
 #include "ir.hpp"
 #include "job_config.hpp"
-#include "convert.hpp"
+#include "session_options.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace formalrnm {
@@ -41,7 +43,7 @@ public:
     Session& setTop(std::string topModule);
     Session& clearTop();
 
-    /// Applies frontend + BMC configuration from a `JobConfig`.
+    /// Applies frontend + conversion + verification configuration from a `JobConfig`.
     /// Resets any previously staged sources/results first.
     Session& applyJob(const JobConfig& job);
 
@@ -56,19 +58,35 @@ public:
     /// Throws `std::runtime_error` on elaboration failure or `ConvertError`.
     const ir::TransitionSystem& convert();
 
-    /// BMC / k-Induction configuration tweaks preserve cached elaboration and conversion.
+    /// Conversion options (preserve cached elaboration, invalidate conversion).
+    Session& setReset(std::string signal, bool activeLow = true);
+    Session& clearReset();
+    Session& disableReset();
+    Session& setAutoAsyncReset(bool enable);
+    Session& setMaxLoopIterations(uint32_t limit);
+    Session& setMaxInlineDepth(uint32_t depth);
+
+    /// Verification options (preserve cached elaboration and conversion).
     Session& setDepth(uint32_t depth);
     Session& setEngine(Engine engine);
     Session& setEnableCoi(bool enable);
     Session& setCheckVacuity(bool enable);
     Session& setStrictVacuity(bool enable);
+    Session& setSimplePath(bool enable);
+    Session& setTimeoutMs(uint32_t timeoutMs);
+    Session& setRlimit(uint64_t rlimit);
+    Session& setJobs(uint32_t jobs);
     Session& selectProperty(std::string propertyName);
     Session& clearPropertySelection();
     Session& setShowMonitors(bool show);
 
+    /// Unified string-keyed option access backed by `sessionOptionSpecs()`.
+    Session& setOption(std::string_view name, std::string_view value);
+    std::string getOption(std::string_view name) const;
+
     // --- Stage 4: Prove & Trace export --------------------------------------
     /// Runs the configured verification engine on the converted transition system.
-    const BmcReport& prove();
+    const CheckReport& prove();
 
     /// Checks whether all `Assume` constraints remain jointly satisfiable up to `depth`.
     /// Returns the earliest conflicting cycle, or `std::nullopt` if consistent.
@@ -86,28 +104,31 @@ public:
     // --- Inspection & lifecycle ---------------------------------------------
     State state() const { return state_; }
     const FrontendOptions& frontendOptions() const { return frontend_; }
-    const BmcOptions& bmcOptions() const { return bmc_; }
+    const ConvertOptions& convertOptions() const { return convert_; }
+    const CheckOptions& checkOptions() const { return check_; }
     const std::string& lastDiagnostics() const { return diagnostics_; }
 
     const Design* design() const { return design_.get(); }
     Design* design() { return design_.get(); }
     const ir::TransitionSystem* transitionSystem() const { return ts_ ? &*ts_ : nullptr; }
-    const BmcReport* lastReport() const { return report_ ? &*report_ : nullptr; }
+    const CheckReport* lastReport() const { return report_ ? &*report_ : nullptr; }
 
     /// Clears all staged files, configuration, and cached pipeline artifacts.
     void reset();
 
 private:
     void invalidateElaboration();
+    void invalidateConversion();
     void invalidateProof();
 
     State state_ = State::Empty;
     FrontendOptions frontend_;
-    BmcOptions bmc_;
+    ConvertOptions convert_;
+    CheckOptions check_;
     std::string diagnostics_;
     std::unique_ptr<Design> design_;
     std::optional<ir::TransitionSystem> ts_;
-    std::optional<BmcReport> report_;
+    std::optional<CheckReport> report_;
 };
 
 } // namespace formalrnm

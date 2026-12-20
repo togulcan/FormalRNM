@@ -180,6 +180,9 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
     def test_session_kinduction_unbounded_proof(self):
         s = fr.Session()
         s.read(str(EXAMPLES_DIR / "ldo_regulator.sv")).set_top("ldo_regulator")
+        s.set_reset("rst_n", active_low=True)
+        self.assertEqual(s.reset_signal, "rst_n")
+        self.assertTrue(s.reset_active_low)
         self.assertTrue(s.elaborate(), msg=s.diagnostics)
 
         s.set_engine(fr.Engine.KINDUCTION).set_depth(5).select_property("p_vout_bounded_high")
@@ -224,6 +227,7 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
 
         s = fr.Session()
         s.read(str(designs_dir / "uvlo_cover_vacuity.sv")).set_top("uvlo_cover_vacuity").set_depth(6)
+        s.set_reset("rst_n", active_low=True)
         self.assertTrue(s.elaborate(), msg=s.diagnostics)
 
         # Cover witness
@@ -265,6 +269,141 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertFalse(bad_vac.assumptions_consistent)
         self.assertEqual(bad_vac.assume_conflict_cycle, 0)
         self.assertFalse(bad_vac.ok)
+
+    def test_explicit_reset_and_unknown_trace_value(self):
+        job = fr.load_job(str(EXAMPLES_DIR / "uvlo_monitor.toml"))
+        self.assertIsNone(job.reset_signal)
+        self.assertTrue(job.auto_async_reset)
+
+        s = fr.Session()
+        s.read(str(EXAMPLES_DIR / "ldo_regulator.sv")).set_top("ldo_regulator")
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        # Structural async reset is auto-inferred by default -> vout proves unboundedly.
+        s.set_engine(fr.Engine.KINDUCTION).set_depth(5).select_property("p_vout_bounded_high")
+        rep_auto = s.prove()
+        self.assertEqual(rep_auto["p_vout_bounded_high"].status, fr.CheckStatus.PROVEN)
+
+        # disable_reset() turns off async-reset auto-inference -> vout fails at cycle 0.
+        s.disable_reset().set_engine(fr.Engine.BMC).set_depth(3)
+        self.assertFalse(s.auto_async_reset)
+        rep_no_rst = s.prove()
+        self.assertEqual(rep_no_rst["p_vout_bounded_high"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep_no_rst["p_vout_bounded_high"].cex.fail_cycle, 0)
+
+        # clear_reset() restores structural auto-inference.
+        s.clear_reset().set_engine(fr.Engine.KINDUCTION).set_depth(5)
+        self.assertTrue(s.auto_async_reset)
+        self.assertEqual(s.prove()["p_vout_bounded_high"].status, fr.CheckStatus.PROVEN)
+
+        # Unknown TraceValue markers
+        ub = fr.TraceValue.unknown_bv(4)
+        ur = fr.TraceValue.unknown_real()
+        self.assertTrue(ub.is_unknown)
+        self.assertTrue(ur.is_unknown)
+        self.assertEqual(str(ub), "?")
+        self.assertEqual(str(ur), "?")
+        self.assertIsNone(ub.as_uint())
+
+    def test_wave2_options_limits_parallel_and_check_report(self):
+        self.assertTrue(hasattr(fr, "CheckReport"))
+        opt_names = fr.Session.option_names()
+        for expected in (
+            "depth",
+            "engine",
+            "timeout_ms",
+            "rlimit",
+            "jobs",
+            "simple_path",
+            "max_loop_iterations",
+            "max_inline_depth",
+        ):
+            self.assertIn(expected, opt_names)
+
+        job = fr.parse_job_toml(
+            """
+            [design]
+            files = ["uvlo_monitor.sv"]
+            top = "uvlo_monitor"
+            reset = "rst_n"
+            max_loop_iterations = 512
+            max_inline_depth = 24
+            [check]
+            depth = 6
+            engine = "bmc"
+            simple_path = false
+            timeout_ms = 2000
+            rlimit = 0
+            jobs = 2
+            """,
+            str(EXAMPLES_DIR),
+        )
+        self.assertEqual(job.max_loop_iterations, 512)
+        self.assertEqual(job.max_inline_depth, 24)
+        self.assertEqual(job.timeout_ms, 2000)
+        self.assertEqual(job.jobs, 2)
+        self.assertFalse(job.simple_path)
+
+        s = fr.Session()
+        s.apply_job(job)
+        self.assertEqual(s.get_option("jobs"), "2")
+        s.set_option("jobs", 4).set_simple_path(True).set_timeout(0).set_rlimit(1)
+        self.assertEqual(s.jobs, 4)
+        self.assertTrue(s.simple_path)
+        self.assertEqual(s.rlimit, 1)
+
+        s.select_property("p_no_glitch_reset")
+        rep = s.prove()
+        self.assertIsInstance(rep, fr.CheckReport)
+        self.assertTrue(rep.has_unknown)
+        self.assertFalse(rep.all_passed)
+        self.assertEqual(rep["p_no_glitch_reset"].status, fr.CheckStatus.UNKNOWN)
+
+    def test_reset_corner_cases_and_parallel_stress(self):
+        designs_dir = REPO_ROOT / "tests" / "regression" / "designs"
+        sv = str(designs_dir / "reset_corner_cases_stress.sv")
+
+        s = fr.Session().read(sv).set_top("reset_corner_cases_stress")
+        self.assertTrue(s.elaborate(), msg=s.diagnostics)
+
+        # 1. Default auto-async reset: parallel jobs=4 matches serial jobs=1 across all 12 props.
+        rep1 = s.set_engine(fr.Engine.KINDUCTION).set_depth(6).set_jobs(1).prove()
+        rep4 = s.set_jobs(4).prove()
+        self.assertEqual(len(rep1), 12)
+        self.assertEqual(len(rep4), 12)
+        for r1, r4 in zip(rep1.results, rep4.results):
+            self.assertEqual(r1.name, r4.name)
+            self.assertEqual(r1.status, r4.status)
+
+        self.assertEqual(rep4["p_hier_cnt_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_arst_cnt_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_struct_rail_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_array_lanes_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_initial_blk_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_var_init_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep4["p_first_not_reset_fail"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep4["p_burst_not_reset_fail"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep4["p_worst_not_reset_fail"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep4["p_forgot_rst_fail"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep4["p_sync_rst_eq_11"].status, fr.CheckStatus.FAIL)
+
+        # 2. disable_reset(): async resets become unconstrained, initial/var-init still prove.
+        rep_off = s.disable_reset().set_depth(6).prove()
+        self.assertEqual(rep_off["p_hier_cnt_bound"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep_off["p_arst_cnt_bound"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep_off["p_initial_blk_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep_off["p_var_init_bound"].status, fr.CheckStatus.PROVEN)
+
+        # 3. Explicit sync reset override: ONLY sync_rst initializes; por_b/arst stay free.
+        rep_sync = s.set_reset("sync_rst", active_low=False).set_depth(6).prove()
+        self.assertEqual(rep_sync["p_sync_rst_eq_11"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep_sync["p_hier_cnt_bound"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(rep_sync["p_arst_cnt_bound"].status, fr.CheckStatus.FAIL)
+
+        # 4. clear_reset() restores default structural async-reset auto-inference.
+        rep_restored = s.clear_reset().set_depth(6).prove()
+        self.assertEqual(rep_restored["p_hier_cnt_bound"].status, fr.CheckStatus.PROVEN)
+        self.assertEqual(rep_restored["p_arst_cnt_bound"].status, fr.CheckStatus.PROVEN)
 
 
 if __name__ == "__main__":

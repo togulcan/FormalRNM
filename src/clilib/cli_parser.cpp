@@ -17,6 +17,27 @@ uint32_t CliParser::parsePositiveUint(std::string_view s, const char* flagName) 
     return static_cast<uint32_t>(val);
 }
 
+uint32_t CliParser::parseNonNegUint32(std::string_view s, const char* flagName, uint32_t maxVal) {
+    uint64_t val = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || val > maxVal) {
+        throw std::runtime_error(std::string("invalid value for ") + flagName + ": '" +
+                                 std::string(s) + "' (expected integer in [0, " +
+                                 std::to_string(maxVal) + "])");
+    }
+    return static_cast<uint32_t>(val);
+}
+
+uint64_t CliParser::parseNonNegUint64(std::string_view s, const char* flagName) {
+    uint64_t val = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        throw std::runtime_error(std::string("invalid value for ") + flagName + ": '" +
+                                 std::string(s) + "' (expected non-negative integer)");
+    }
+    return val;
+}
+
 Engine CliParser::parseEngine(std::string_view val) {
     if (val == "bmc")
         return Engine::Bmc;
@@ -46,12 +67,22 @@ void CliParser::printUsage(std::ostream& os) {
        << "  formalrnm --help | --version\n\n"
        << "Options:\n"
        << "  --top <module>        Select top-level module\n"
+       << "  --reset <signal>      Explicit reset signal for sync/async init (default: auto async)\n"
+       << "  --reset-active-low    Interpret --reset as active-low (!rst)\n"
+       << "  --reset-active-high   Interpret --reset as active-high (rst)\n"
+       << "  --no-reset            Disable async-reset auto-inference (all regs start free)\n"
        << "  --depth, -k <N>       BMC depth / max k-induction bound (default: 10)\n"
        << "  --engine <E>          Verification engine: bmc (default) or kinduction\n"
        << "  --kinduction          Shorthand for --engine kinduction (unbounded proofs)\n"
        << "  --no-coi              Disable Cone-of-Influence pruning\n"
        << "  --no-vacuity          Disable assumption sanity & vacuity checks\n"
        << "  --strict-vacuity      Fail if assumptions conflict or assertions are vacuous\n"
+       << "  --no-simple-path      Disable simple-path state-distinctness in k-induction\n"
+       << "  --timeout <ms>        Per-solver-call timeout in ms (0 = unlimited)\n"
+       << "  --rlimit <N>          Per-solver-call Z3 resource limit (0 = unlimited)\n"
+       << "  --jobs, -j <N>        Parallel property workers (0 = auto, 1 = serial)\n"
+       << "  --max-loop-iterations <N> Static loop unroll cap (default: 256)\n"
+       << "  --max-inline-depth <N>    Function/resolver inline depth cap (default: 16)\n"
        << "  --property, -p <name> Check only the named assert/cover property\n"
        << "  -D, --define <M[=V]>  Add preprocessor macro (-DFORMAL is always defined)\n"
        << "  -I, --include <dir>   Add include search directory\n"
@@ -170,7 +201,7 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideDepth = d;
         else
-            cmd.job.bmc.depth = d;
+            cmd.job.check.depth = d;
     } else if (arg == "--engine" || arg == "--kinduction") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
@@ -179,28 +210,77 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideEngine = eng;
         else
-            cmd.job.bmc.engine = eng;
+            cmd.job.check.engine = eng;
     } else if (arg == "--no-coi") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--no-coi' is not valid for 'elaborate'");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideEnableCoi = false;
         else
-            cmd.job.bmc.enableCoi = false;
+            cmd.job.check.enableCoi = false;
     } else if (arg == "--no-vacuity") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--no-vacuity' is not valid for 'elaborate'");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideCheckVacuity = false;
         else
-            cmd.job.bmc.checkVacuity = false;
+            cmd.job.check.checkVacuity = false;
     } else if (arg == "--strict-vacuity") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--strict-vacuity' is not valid for 'elaborate'");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideStrictVacuity = true;
         else
-            cmd.job.bmc.strictVacuity = true;
+            cmd.job.check.strictVacuity = true;
+    } else if (arg == "--no-simple-path") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--no-simple-path' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideSimplePath = false;
+        else
+            cmd.job.check.simplePath = false;
+    } else if (arg == "--timeout" || arg == "--timeout-ms") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        uint32_t ms = parseNonNegUint32(requireValue(argc, argv, i, arg), "--timeout", 86400000);
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideTimeoutMs = ms;
+        else
+            cmd.job.check.timeoutMs = ms;
+    } else if (arg == "--rlimit") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--rlimit' is not valid for 'elaborate'");
+        uint64_t rl = parseNonNegUint64(requireValue(argc, argv, i, arg), "--rlimit");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideRlimit = rl;
+        else
+            cmd.job.check.rlimit = rl;
+    } else if (arg == "--jobs" || arg == "-j") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        uint32_t j = parseNonNegUint32(requireValue(argc, argv, i, arg), "--jobs", 1024);
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideJobs = j;
+        else
+            cmd.job.check.jobs = j;
+    } else if (arg == "--max-loop-iterations") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--max-loop-iterations' is not valid for 'elaborate'");
+        uint32_t v = parsePositiveUint(requireValue(argc, argv, i, arg), "--max-loop-iterations");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideMaxLoopIterations = v;
+        else
+            cmd.job.convert.maxLoopIterations = v;
+    } else if (arg == "--max-inline-depth") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--max-inline-depth' is not valid for 'elaborate'");
+        uint32_t v = parsePositiveUint(requireValue(argc, argv, i, arg), "--max-inline-depth");
+        if (v > 1024)
+            throw std::runtime_error("'--max-inline-depth' must be <= 1024");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideMaxInlineDepth = v;
+        else
+            cmd.job.convert.maxInlineDepth = v;
     } else if (arg == "--property" || arg == "-p") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--property' is not valid for 'elaborate'");
@@ -208,7 +288,7 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideProperty = std::move(p);
         else
-            cmd.job.bmc.property = std::move(p);
+            cmd.job.check.property = std::move(p);
     } else if (arg == "--vcd") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--vcd' is not valid for 'elaborate'");
@@ -224,13 +304,45 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
             cmd.overrideDumpIr = true;
         else
             cmd.job.dumpIr = true;
+    } else if (arg == "--reset") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--reset' is not valid for 'elaborate'");
+        std::string sig = requireValue(argc, argv, i, arg);
+        if (sig.empty())
+            throw std::runtime_error("'--reset' requires a non-empty signal name");
+        if (sig[0] == '!') {
+            sig.erase(sig.begin());
+            if (sig.empty())
+                throw std::runtime_error("'--reset' requires a signal name after '!'");
+        }
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideReset = std::move(sig);
+        else
+            cmd.job.convert.reset = ResetConfig{.signal = std::move(sig), .activeLow = true};
+    } else if (arg == "--reset-active-low" || arg == "--reset-active-high") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        bool activeLow = (arg == "--reset-active-low");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideResetActiveLow = activeLow;
+        else
+            cmd.pendingResetActiveLow = activeLow;
+    } else if (arg == "--no-reset") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--no-reset' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::RunJob) {
+            cmd.overrideNoReset = true;
+        } else {
+            cmd.pendingNoReset = true;
+            cmd.job.convert.autoAsyncReset = false;
+        }
     } else if (arg == "--show-monitors") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--show-monitors' is not valid for 'elaborate'");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideShowMonitors = true;
         else
-            cmd.job.bmc.showMonitors = true;
+            cmd.job.check.showMonitors = true;
     } else if (arg.starts_with("-")) {
         throw std::runtime_error("unknown option '" + std::string(arg) + "'");
     } else {
@@ -252,8 +364,12 @@ void CliParser::validateCommand(CliCommand& cmd) {
         // Allow `formalrnm run script.tcl` seamlessly.
         if (std::string_view(cmd.jobFile).ends_with(".tcl")) {
             if (cmd.overrideDepth || cmd.overrideEngine || cmd.overrideEnableCoi ||
-                cmd.overrideCheckVacuity || cmd.overrideStrictVacuity || cmd.overrideProperty ||
-                cmd.overrideVcd || cmd.overrideDumpIr || cmd.overrideShowMonitors) {
+                cmd.overrideCheckVacuity || cmd.overrideStrictVacuity || cmd.overrideSimplePath ||
+                cmd.overrideTimeoutMs || cmd.overrideRlimit || cmd.overrideJobs ||
+                cmd.overrideMaxLoopIterations || cmd.overrideMaxInlineDepth ||
+                cmd.overrideProperty || cmd.overrideVcd || cmd.overrideDumpIr ||
+                cmd.overrideShowMonitors || cmd.overrideReset || cmd.overrideResetActiveLow ||
+                cmd.overrideNoReset) {
                 throw std::runtime_error(
                     "TOML override flags cannot be combined with a .tcl script");
             }
@@ -261,6 +377,19 @@ void CliParser::validateCommand(CliCommand& cmd) {
             cmd.tclFile = std::move(cmd.jobFile);
             cmd.jobFile.clear();
         }
+    }
+
+    if (cmd.pendingNoReset && (cmd.job.convert.reset || cmd.pendingResetActiveLow))
+        throw std::runtime_error("'--no-reset' cannot be combined with '--reset'");
+    if (cmd.overrideNoReset && (cmd.overrideReset || cmd.overrideResetActiveLow))
+        throw std::runtime_error("'--no-reset' cannot be combined with '--reset'");
+
+    if (cmd.pendingResetActiveLow) {
+        if (!cmd.job.convert.reset) {
+            throw std::runtime_error(
+                "'--reset-active-low'/'--reset-active-high' requires '--reset <signal>'");
+        }
+        cmd.job.convert.reset->activeLow = *cmd.pendingResetActiveLow;
     }
 
     if ((cmd.kind == CliCommand::Kind::Check || cmd.kind == CliCommand::Kind::Elaborate) &&

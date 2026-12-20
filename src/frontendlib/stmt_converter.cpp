@@ -55,7 +55,7 @@ void StmtConverter::writeTarget(const ast::Expression& lhs, const ir::ExprPtr& r
         auto sort = TypeConverter::typeToSort(*lhs.type);
         if (!sort)
             throw ConvertError("unsupported LHS variable type: " + std::string(rp.root->name) +
-                               rp.unpackedPath);
+                               rp.unpackedPath.str());
         targetEnv[std::move(key)] = TypeConverter::coerceSort(rhs, *sort);
         return;
     }
@@ -85,14 +85,16 @@ void StmtConverter::writeAggregateTarget(const ast::Expression& lhs, const LeafV
         throw ConvertError("aggregate assignment leaf count mismatch");
 
     for (size_t i = 0; i < leaves.size(); ++i) {
-        ConvertContext::EnvKey key{rp.root, rp.unpackedPath + leaves[i].suffix};
+        ConvertContext::EnvKey key{rp.root, rp.unpackedPath.concat(leaves[i].suffix)};
         targetEnv[std::move(key)] = TypeConverter::coerceSort(values[i].second, leaves[i].sort);
     }
 }
 
 void StmtConverter::mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env& thenEnv,
                               const ConvertContext::Env& elseEnv, ConvertContext::Env& outEnv,
-                              const ConvertContext::Env& fallbackReadEnv) {
+                              const ConvertContext::Env& fallbackReadEnv,
+                              const ConvertContext::Env* initThenEnv,
+                              const ConvertContext::Env* initElseEnv) {
     std::vector<ConvertContext::EnvKey> keys;
     for (const auto& [k, _] : thenEnv)
         keys.push_back(k);
@@ -102,6 +104,20 @@ void StmtConverter::mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env
     }
 
     for (const auto& key : keys) {
+        if (initThenEnv && initElseEnv) {
+            auto itCurT = thenEnv.find(key);
+            auto itInitT = initThenEnv->find(key);
+            auto itCurF = elseEnv.find(key);
+            auto itInitF = initElseEnv->find(key);
+            bool tUnchanged = (itCurT == thenEnv.end() && itInitT == initThenEnv->end()) ||
+                              (itCurT != thenEnv.end() && itInitT != initThenEnv->end() &&
+                               itCurT->second == itInitT->second);
+            bool fUnchanged = (itCurF == elseEnv.end() && itInitF == initElseEnv->end()) ||
+                              (itCurF != elseEnv.end() && itInitF != initElseEnv->end() &&
+                               itCurF->second == itInitF->second);
+            if (tUnchanged && fUnchanged)
+                continue;
+        }
         auto findRaw = [&](const ConvertContext::Env& e) -> ir::ExprPtr {
             if (auto it = e.find(key); it != e.end())
                 return it->second;
@@ -257,9 +273,8 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
             return;
 
         case ast::StatementKind::Timed:
-            convert(stmt.as<ast::TimedStatement>().stmt, blockingEnv, nbaEnv, pathCond,
-                    isSequential, label, retState);
-            return;
+            throw ConvertError(
+                "intra-procedural timing controls (#delay / @event) are not supported");
 
         default:
             throw ConvertError("unsupported statement kind in FormalRNM subset");
@@ -312,9 +327,12 @@ StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
     if (sub.hasOutputArgs())
         throw ConvertError("functions with output/inout/ref arguments are not supported: " +
                            std::string(sub.name));
-    if (fnCallDepth_ >= kMaxFunctionInlineDepth)
-        throw ConvertError("recursive function call exceeded maximum inline depth (16): " +
-                           std::string(sub.name));
+    const uint32_t maxInlineDepth = ctx_.options().maxInlineDepth;
+    if (fnCallDepth_ >= maxInlineDepth) {
+        throw ConvertError("recursive function call exceeded maximum inline depth (" +
+                           std::to_string(maxInlineDepth) +
+                           "; configurable via max_inline_depth): " + std::string(sub.name));
+    }
 
     DepthGuard guard(fnCallDepth_);
 
@@ -347,9 +365,12 @@ StmtConverter::LeafValueList StmtConverter::convertResolutionFunction(
     if (resolver.hasOutputArgs())
         throw ConvertError("nettype resolution function cannot have output/inout/ref arguments: " +
                            std::string(resolver.name));
-    if (fnCallDepth_ >= kMaxFunctionInlineDepth)
-        throw ConvertError("resolution function exceeded maximum inline depth (16): " +
-                           std::string(resolver.name));
+    const uint32_t maxInlineDepth = ctx_.options().maxInlineDepth;
+    if (fnCallDepth_ >= maxInlineDepth) {
+        throw ConvertError("resolution function exceeded maximum inline depth (" +
+                           std::to_string(maxInlineDepth) +
+                           "; configurable via max_inline_depth): " + std::string(resolver.name));
+    }
 
     DepthGuard guard(fnCallDepth_);
 
@@ -375,9 +396,10 @@ StmtConverter::LeafValueList StmtConverter::convertResolutionFunction(
         if (driverValues[d].size() != elemLeaves.size())
             throw ConvertError("driver value shape mismatch for resolution function: " +
                                std::string(resolver.name));
-        std::string elemPrefix = "[" + std::to_string(d) + "]";
+        AggregatePath elemPrefix;
+        elemPrefix.pushIndex(static_cast<int32_t>(d));
         for (size_t k = 0; k < elemLeaves.size(); ++k) {
-            fnEnv[ConvertContext::EnvKey{formal, elemPrefix + elemLeaves[k].suffix}] =
+            fnEnv[ConvertContext::EnvKey{formal, elemPrefix.concat(elemLeaves[k].suffix)}] =
                 TypeConverter::coerceSort(driverValues[d][k].second, elemLeaves[k].sort);
         }
     }
@@ -413,8 +435,13 @@ void StmtConverter::convertStepExpr(const ast::Expression& expr, ConvertContext:
                                     ConvertContext::Env& nbaEnv, bool isSequential) {
     if (expr.kind == ast::ExpressionKind::Assignment) {
         const auto& assign = expr.as<ast::AssignmentExpression>();
-        ConvertContext::Env& target =
-            (assign.isNonBlocking() && isSequential) ? nbaEnv : blockingEnv;
+        if (assign.timingControl)
+            throw ConvertError("intra-assignment timing controls (#delay) are not supported");
+        if (assign.isNonBlocking() && !isSequential) {
+            throw ConvertError(
+                "non-blocking assignment (<=) is only supported inside clocked sequential blocks");
+        }
+        ConvertContext::Env& target = assign.isNonBlocking() ? nbaEnv : blockingEnv;
 
         if (!assign.isCompound()) {
             auto lhsLeaves = TypeConverter::flattenLeaves(*assign.left().type);
@@ -484,6 +511,8 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
     }
 
     ConvertContext::Env thenBlock = blockingEnv;
+    exprConverter_.specializeEnvUnderCond(thenBlock, cond, /*assumedVal=*/true);
+    ConvertContext::Env initThenBlock = thenBlock;
     ConvertContext::Env thenNba = nbaEnv;
     ReturnState thenRet;
     if (retState)
@@ -492,6 +521,8 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
             retState ? &thenRet : nullptr);
 
     ConvertContext::Env elseBlock = blockingEnv;
+    exprConverter_.specializeEnvUnderCond(elseBlock, cond, /*assumedVal=*/false);
+    ConvertContext::Env initElseBlock = elseBlock;
     ConvertContext::Env elseNba = nbaEnv;
     ReturnState elseRet;
     if (retState)
@@ -501,7 +532,7 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
                 {}, retState ? &elseRet : nullptr);
     }
 
-    mergeEnvs(cond, thenBlock, elseBlock, blockingEnv, blockingEnv);
+    mergeEnvs(cond, thenBlock, elseBlock, blockingEnv, blockingEnv, &initThenBlock, &initElseBlock);
     if (isSequential)
         mergeEnvs(cond, thenNba, elseNba, nbaEnv, blockingEnv);
     if (retState)
@@ -613,7 +644,7 @@ void StmtConverter::convertForLoop(const ast::ForLoopStatement& fl,
                                       : TypeConverter::defaultZero(*sort);
             if (auto folded = TypeConverter::tryEvalConstInt(initVal))
                 initVal = ir::mkBV(static_cast<uint64_t>(*folded), sort->width, sort->isSigned);
-            ConvertContext::EnvKey key{var, ""};
+            ConvertContext::EnvKey key{var, {}};
             blockingEnv[key] = std::move(initVal);
             localLoopKeys.push_back(std::move(key));
         }
@@ -636,8 +667,12 @@ void StmtConverter::convertForLoop(const ast::ForLoopStatement& fl,
             if (*condVal == 0)
                 break;
         }
-        if (iter >= kMaxLoopIterations)
-            throw ConvertError("for-loop exceeded maximum static unroll limit (256 iterations)");
+        const uint32_t maxLoopIters = ctx_.options().maxLoopIterations;
+        if (iter >= maxLoopIters) {
+            throw ConvertError("for-loop exceeded maximum static unroll limit (" +
+                               std::to_string(maxLoopIters) +
+                               " iterations; configurable via max_loop_iterations)");
+        }
 
         convertGuardedForReturn(fl.body, blockingEnv, nbaEnv, pathCond, isSequential, retState);
         if (retState) {
@@ -702,13 +737,17 @@ void StmtConverter::convertForeachDim(const ast::ForeachLoopStatement& fl, size_
         throw ConvertError("multi-dimensional dynamic foreach is not supported");
     }
 
-    if (count > kMaxLoopIterations)
-        throw ConvertError("foreach loop exceeded maximum static unroll limit (256 iterations)");
+    const uint32_t maxLoopIters = ctx_.options().maxLoopIterations;
+    if (count > maxLoopIters) {
+        throw ConvertError("foreach loop exceeded maximum static unroll limit (" +
+                           std::to_string(maxLoopIters) +
+                           " iterations; configurable via max_loop_iterations)");
+    }
 
     int32_t idx = startIdx;
     for (uint32_t iter = 0; iter < count; ++iter, idx += step) {
         if (dim.loopVar) {
-            blockingEnv[ConvertContext::EnvKey{dim.loopVar, ""}] =
+            blockingEnv[ConvertContext::EnvKey{dim.loopVar, {}}] =
                 ir::mkBV(static_cast<uint64_t>(static_cast<int64_t>(idx)), 32, /*isSigned=*/true);
         }
         convertForeachDim(fl, dimIdx + 1, blockingEnv, nbaEnv, pathCond, isSequential, retState);
@@ -719,7 +758,7 @@ void StmtConverter::convertForeachDim(const ast::ForeachLoopStatement& fl, size_
     }
 
     if (dim.loopVar)
-        blockingEnv.erase(ConvertContext::EnvKey{dim.loopVar, ""});
+        blockingEnv.erase(ConvertContext::EnvKey{dim.loopVar, {}});
 }
 
 void StmtConverter::convertRepeatLoop(const ast::RepeatLoopStatement& rl,
@@ -731,8 +770,12 @@ void StmtConverter::convertRepeatLoop(const ast::RepeatLoopStatement& rl,
         throw ConvertError("repeat-loop count must evaluate to a compile-time constant");
     if (*cnt < 0)
         return;
-    if (static_cast<uint64_t>(*cnt) > kMaxLoopIterations)
-        throw ConvertError("repeat-loop exceeded maximum static unroll limit (256 iterations)");
+    const uint32_t maxLoopIters = ctx_.options().maxLoopIterations;
+    if (static_cast<uint64_t>(*cnt) > maxLoopIters) {
+        throw ConvertError("repeat-loop exceeded maximum static unroll limit (" +
+                           std::to_string(maxLoopIters) +
+                           " iterations; configurable via max_loop_iterations)");
+    }
 
     for (int64_t i = 0; i < *cnt; ++i) {
         convertGuardedForReturn(rl.body, blockingEnv, nbaEnv, pathCond, isSequential, retState);

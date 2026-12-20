@@ -4,6 +4,7 @@
 #pragma once
 
 #include "bmc.hpp"
+#include "convert.hpp"
 #include "frontend.hpp"
 
 #include <filesystem>
@@ -16,7 +17,8 @@ namespace formalrnm {
 /// Declarative verification job specification (loaded from `.toml` or CLI).
 struct JobConfig {
     FrontendOptions frontend;
-    BmcOptions bmc;
+    ConvertOptions convert;
+    CheckOptions check;
     std::optional<std::string> vcdPath;
     bool dumpIr = false;
 };

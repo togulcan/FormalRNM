@@ -64,24 +64,24 @@ TEST_CASE("TclShell executes staged read, elaborate, and configuration commands"
     // Configuring BMC parameters between elaborate and prove preserves elaboration.
     REQUIRE(shell.eval("set_depth 20"));
     CHECK(shell.lastResult() == "20");
-    CHECK(shell.session().bmcOptions().depth == 20);
+    CHECK(shell.session().checkOptions().depth == 20);
     CHECK(shell.session().state() == Session::State::Elaborated);
 
     REQUIRE(shell.eval("set_engine kinduction"));
     CHECK(shell.lastResult() == "kinduction");
-    CHECK(shell.session().bmcOptions().engine == Engine::KInduction);
+    CHECK(shell.session().checkOptions().engine == Engine::KInduction);
     REQUIRE(shell.eval("set_coi false"));
-    CHECK(shell.session().bmcOptions().enableCoi == false);
+    CHECK(shell.session().checkOptions().enableCoi == false);
     REQUIRE(shell.eval("set_engine bmc"));
     REQUIRE(shell.eval("set_coi true"));
     CHECK_FALSE(shell.eval("set_engine bogus"));
 
     REQUIRE(shell.eval("select_property p_reset_when_low"));
-    CHECK(shell.session().bmcOptions().property == "p_reset_when_low");
+    CHECK(shell.session().checkOptions().property == "p_reset_when_low");
     REQUIRE(shell.eval("set_show_monitors true"));
-    CHECK(shell.session().bmcOptions().showMonitors == true);
+    CHECK(shell.session().checkOptions().showMonitors == true);
     REQUIRE(shell.eval("clear_property"));
-    CHECK_FALSE(shell.session().bmcOptions().property.has_value());
+    CHECK_FALSE(shell.session().checkOptions().property.has_value());
 
     // Frontend mutations invalidate elaboration.
     REQUIRE(shell.eval("set_param V_OFFSET 0.04"));
@@ -156,7 +156,7 @@ TEST_CASE("TclShell::evalFile executes .tcl scripts with $script_dir", "[tcl]") 
 
     REQUIRE(shell.evalFile(script.str()));
     CHECK(shell.lastResult() == "uvlo_monitor");
-    CHECK(shell.session().bmcOptions().depth == 12);
+    CHECK(shell.session().checkOptions().depth == 12);
 }
 
 TEST_CASE("TclShell reports errors cleanly on bad scripts, usage, and files", "[tcl]") {
@@ -266,4 +266,122 @@ TEST_CASE("TclShell cover witnesses and strict vacuity end-to-end", "[tcl][e2e]"
     INFO("stderr:\n" << err.str() << "\nlastResult: " << shell.lastResult());
     REQUIRE(shell.eval(script));
     CHECK(shell.lastResult() == "COVERED UNREACHABLE PASS FAIL UNSAT VACUOUS");
+}
+
+TEST_CASE("TclShell set_reset and clear_reset control explicit reset initialization", "[tcl]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    REQUIRE(shell.eval("set_reset rst_n -active_low"));
+    CHECK(shell.lastResult() == "!rst_n");
+    REQUIRE(shell.session().convertOptions().reset.has_value());
+    CHECK(shell.session().convertOptions().reset->signal == "rst_n");
+    CHECK(shell.session().convertOptions().reset->activeLow == true);
+
+    REQUIRE(shell.eval("set_reset rst -active_high"));
+    CHECK(shell.lastResult() == "rst");
+    CHECK(shell.session().convertOptions().reset->signal == "rst");
+    CHECK(shell.session().convertOptions().reset->activeLow == false);
+
+    REQUIRE(shell.eval("set_reset -none"));
+    CHECK(shell.lastResult() == "none");
+    CHECK_FALSE(shell.session().convertOptions().reset.has_value());
+    CHECK_FALSE(shell.session().convertOptions().autoAsyncReset);
+
+    REQUIRE(shell.eval("clear_reset"));
+    CHECK_FALSE(shell.session().convertOptions().reset.has_value());
+    CHECK(shell.session().convertOptions().autoAsyncReset);
+
+    CHECK_FALSE(shell.eval("set_reset"));
+    CHECK_FALSE(shell.eval("set_reset rst_n -bogus"));
+}
+
+TEST_CASE("TclShell preserves Tcl channel read, exposes ::frnm namespace, and avoids dump_ir double-print",
+          "[tcl]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    // 1. Standard Tcl file channel I/O (`read $fh`, `read -nonewline $fh`) must still work!
+    TempTclFile dataFile("hello_tcl_channel\n");
+    std::string ioScript = "set fh [open {" + dataFile.str() +
+                           "} r]; set a [read -nonewline $fh]; close $fh; "
+                           "set fh2 [open {" + dataFile.str() +
+                           "} r]; set b [read $fh2 5]; close $fh2; "
+                           "list $a $b";
+    INFO("err: " << shell.lastResult());
+    REQUIRE(shell.eval(ioScript));
+    CHECK(shell.lastResult() == "hello_tcl_channel hello");
+
+    // 2. Qualified `frnm::read` and global `read` still stage SV files cleanly.
+    const std::string svPath = FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv";
+    REQUIRE(shell.eval("frnm::read {" + svPath + "}"));
+    REQUIRE(shell.eval("frnm::elaborate -top uvlo_monitor"));
+    CHECK(shell.lastResult() == "uvlo_monitor");
+
+    // 3. `dump_ir` returns IR without printing to stdout (so `puts [dump_ir]` prints once).
+    out.str("");
+    out.clear();
+    REQUIRE(shell.eval("set ir_text [dump_ir]; string length $ir_text"));
+    CHECK(std::stoi(shell.lastResult()) > 20);
+    CHECK(out.str().empty());
+
+    REQUIRE(shell.eval("dump_ir -print"));
+    CHECK(out.str().find("transition system 'uvlo_monitor'") != std::string::npos);
+
+    // 4. Unified option setters + get_option/set_option + `prove -rlimit` -> UNKNOWN.
+    REQUIRE(shell.eval("set_timeout 2500"));
+    CHECK(shell.session().checkOptions().timeoutMs == 2500);
+    REQUIRE(shell.eval("set_rlimit 100000"));
+    CHECK(shell.session().checkOptions().rlimit == 100000);
+    REQUIRE(shell.eval("set_jobs 2"));
+    CHECK(shell.session().checkOptions().jobs == 2);
+    REQUIRE(shell.eval("set_simple_path false"));
+    CHECK(shell.session().checkOptions().simplePath == false);
+    REQUIRE(shell.eval("set_max_loop_iterations 128"));
+    CHECK(shell.session().convertOptions().maxLoopIterations == 128);
+    REQUIRE(shell.eval("set_max_inline_depth 8"));
+    CHECK(shell.session().convertOptions().maxInlineDepth == 8);
+    REQUIRE(shell.eval("set_option jobs 4"));
+    REQUIRE(shell.eval("get_option jobs"));
+    CHECK(shell.lastResult() == "4");
+
+    // Tiny rlimit triggers UNKNOWN result cleanly.
+    REQUIRE(shell.eval("set_timeout 0; set_simple_path true; set_reset rst_n -active_low"));
+    REQUIRE(shell.eval("prove -depth 4 -rlimit 1 -property p_no_glitch_reset"));
+    CHECK(shell.lastResult() == "UNKNOWN");
+}
+
+TEST_CASE("TclShell stress: all registered SessionOptionSpecs and interleaved channel I/O",
+          "[tcl][stress]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    // 1. Interleave two open Tcl channels alongside SV staging in one script.
+    TempTclFile f1("alpha_beta_gamma\n");
+    TempTclFile f2("1234567890\n");
+    std::string script =
+        "set c1 [open {" + f1.str() + "} r]\n"
+        "set c2 [open {" + f2.str() + "} r]\n"
+        "set p1 [read $c1 5]\n"
+        "frnm::read {" FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv}\n"
+        "set p2 [read $c2 4]\n"
+        "read -nonewline $c1\n"
+        "set rest2 [read -nonewline $c2]\n"
+        "close $c1; close $c2\n"
+        "set top [elaborate -top uvlo_monitor]\n"
+        "list $p1 $p2 $rest2 $top\n";
+    INFO("err: " << shell.lastResult());
+    REQUIRE(shell.eval(script));
+    CHECK(shell.lastResult() == "alpha 1234 567890 uvlo_monitor");
+
+    // 2. Every option in sessionOptionSpecs() must be callable via BOTH `get_option`/`set_option`
+    //    AND its auto-registered Tcl setter command (and `::frnm::` qualified form).
+    for (const auto& spec : sessionOptionSpecs()) {
+        std::string curVal = spec.get(shell.session());
+        REQUIRE(shell.eval("get_option " + std::string(spec.name)));
+        CHECK(shell.lastResult() == curVal);
+        REQUIRE(shell.eval("set_option " + std::string(spec.name) + " " + curVal));
+        REQUIRE(shell.eval(std::string(spec.tclCommand) + " " + curVal));
+        REQUIRE(shell.eval("::frnm::" + std::string(spec.tclCommand) + " " + curVal));
+    }
 }

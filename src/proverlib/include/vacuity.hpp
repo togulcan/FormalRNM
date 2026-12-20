@@ -18,11 +18,12 @@ public:
     /// Checks whether the transition system's `Assume` constraints remain jointly
     /// satisfiable across cycles `0..depth-1`. Returns the earliest conflicting
     /// cycle if UNSAT, or `std::nullopt` if consistent up to `depth`.
-    std::optional<uint32_t> checkAssumptions(uint32_t depth, bool enableCoi = true) const;
+    std::optional<uint32_t> checkAssumptions(uint32_t depth, bool enableCoi = true,
+                                             uint32_t timeoutMs = 0, uint64_t rlimit = 0) const;
 
     /// Runs assumption consistency checking and per-assertion trigger reachability
     /// (recording the earliest witness trace for each triggered assertion).
-    VacuityReport check(const BmcOptions& options = {}) const;
+    VacuityReport check(const CheckOptions& options = {}) const;
 
 private:
     const ir::TransitionSystem& ts_;

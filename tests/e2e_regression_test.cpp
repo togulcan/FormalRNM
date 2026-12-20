@@ -15,7 +15,7 @@ using namespace formalrnm;
 
 namespace {
 
-const PropertyResult* findResult(const BmcReport& report, const std::string& name) {
+const PropertyResult* findResult(const CheckReport& report, const std::string& name) {
     for (const auto& r : report.results) {
         if (r.name == name)
             return &r;
@@ -23,11 +23,12 @@ const PropertyResult* findResult(const BmcReport& report, const std::string& nam
     return nullptr;
 }
 
-BmcReport runExample(const std::string& filename, BmcOptions opts = {.depth = 10}) {
+CheckReport runExample(const std::string& filename, CheckOptions opts = {.depth = 10},
+                       ConvertOptions convOpts = {}) {
     auto elab = elaborate({.files = {std::string(FORMALRNM_EXAMPLES_DIR) + "/" + filename}});
     INFO("Elaboration diagnostics for " << filename << ":\n" << elab.diagnostics);
     REQUIRE(elab.ok());
-    auto ts = convert(*elab.design);
+    auto ts = convert(*elab.design, convOpts);
     return check(ts, opts);
 }
 
@@ -59,7 +60,7 @@ TEST_CASE("regression: uvlo_monitor.sv", "[e2e][regression][uvlo]") {
 TEST_CASE("regression: uvlo_monitor.sv property filter and VCD export", "[e2e][regression][uvlo]") {
     auto elab = elaborate({.files = {FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv"}});
     REQUIRE(elab.ok());
-    auto ts = convert(*elab.design);
+    auto ts = convert(*elab.design, {.reset = ResetConfig{"rst_n", true}});
 
     auto passOnly = check(ts, {.depth = 10, .property = "p_reset_when_low"});
     REQUIRE(passOnly.results.size() == 1);

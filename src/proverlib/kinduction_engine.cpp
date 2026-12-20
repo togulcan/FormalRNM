@@ -1,85 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "kinduction_engine.hpp"
 
-#include "cex_extractor.hpp"
-#include "coi.hpp"
+#include "unrolling_session.hpp"
 #include "vacuity.hpp"
-#include "z3_encoder.hpp"
 
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace formalrnm {
 
-PropertyResult KInductionEngine::checkSingleCover(const ir::TransitionSystem& origTs,
-                                                  const ir::Property& origProp,
-                                                  const BmcOptions& options) {
-    PropertyResult res;
-    res.kind = ir::Property::Kind::Cover;
-    res.name = origProp.name;
-    res.location = origProp.location;
-    res.status = CheckStatus::Unreachable;
-
-    if (options.depth == 0)
-        return res;
-
-    std::optional<CoiResult> coi;
-    const ir::TransitionSystem* workTs = &origTs;
-    const ir::Property* workProp = &origProp;
-
-    if (options.enableCoi) {
-        coi = CoiPruner(origTs).prune({origProp.name});
-        workTs = &coi->pruned;
-        workProp = nullptr;
-        for (const auto* p : workTs->covers()) {
-            if (p->name == origProp.name) {
-                workProp = p;
-                break;
-            }
-        }
-        if (!workProp)
-            throw std::logic_error("COI pruning dropped target cover: " + origProp.name);
-    }
-
-    z3::context ctx;
-    z3::solver solver(ctx, z3::solver::simple{});
-    prover::Z3TsEncoder enc(*workTs, ctx, "c");
-    prover::CounterexampleExtractor extractor(enc);
-
-    for (uint32_t t = 0; t < options.depth; ++t) {
-        enc.assertCycleConstraints(solver, t, /*constrainInit=*/true);
-        z3::expr hit = enc.encodeCoverHit(t, *workProp);
-        enc.flushAux(solver);
-
-        solver.push();
-        solver.add(hit);
-        z3::check_result chk = solver.check();
-        if (chk == z3::sat) {
-            Counterexample rawWitness = extractor.extract(solver.get_model(), t);
-            res.status = CheckStatus::Covered;
-            res.cex = coi ? prover::CounterexampleExtractor::lift(rawWitness, origTs, *coi)
-                          : std::move(rawWitness);
-            solver.pop();
-            return res;
-        }
-        if (chk == z3::unknown) {
-            res.status = CheckStatus::Unknown;
-            res.detail = solver.reason_unknown();
-            solver.pop();
-            return res;
-        }
-        solver.pop();
-    }
-
-    res.detail = "not reached within depth " + std::to_string(options.depth);
-    return res;
-}
-
 PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem& origTs,
                                                      const ir::Property& origProp,
-                                                     const BmcOptions& options) {
+                                                     const CheckOptions& options) {
     PropertyResult res;
     res.kind = ir::Property::Kind::Assert;
     res.name = origProp.name;
@@ -89,94 +22,61 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     if (options.depth == 0)
         return res;
 
-    // Apply per-property Cone-of-Influence pruning when enabled.
-    std::optional<CoiResult> coi;
-    const ir::TransitionSystem* workTs = &origTs;
-    const ir::Property* workProp = &origProp;
-
-    if (options.enableCoi) {
-        coi = CoiPruner(origTs).prune({origProp.name});
-        workTs = &coi->pruned;
-        workProp = nullptr;
-        for (const auto* p : workTs->asserts()) {
-            if (p->name == origProp.name) {
-                workProp = p;
-                break;
-            }
-        }
-        if (!workProp)
-            throw std::logic_error("COI pruning dropped target assertion: " + origProp.name);
-    }
-
-    z3::context ctx;
-    z3::solver baseSolver(ctx, z3::solver::simple{});
-    z3::solver indSolver(ctx, z3::solver::simple{});
-    prover::Z3TsEncoder baseEnc(*workTs, ctx, "b");
-    prover::Z3TsEncoder indEnc(*workTs, ctx, "i");
-    prover::CounterexampleExtractor baseExtractor(baseEnc);
+    prover::ScopedPropertyTarget target(origTs, origProp, options.enableCoi);
+    prover::UnrollingSession baseSession(*target.ts, options.timeoutMs, options.rlimit, "b");
+    prover::UnrollingSession indSession(*target.ts, options.timeoutMs, options.rlimit, "i");
 
     bool triggered = false;
-
     auto checkTriggerAt = [&](uint32_t t) {
-        z3::expr trig = baseEnc.encodePropertyTrigger(t, *workProp);
-        baseEnc.flushAux(baseSolver);
-        baseSolver.push();
-        baseSolver.add(trig);
-        if (baseSolver.check() == z3::sat)
+        z3::expr trig = baseSession.encoder().encodePropertyTrigger(t, *target.prop);
+        if (baseSession.checkGoal(trig, t, /*extractTrace=*/false).status == z3::sat)
             triggered = true;
-        baseSolver.pop();
     };
+
+    const bool hasResourceLimit = (options.timeoutMs > 0 || options.rlimit > 0);
 
     for (uint32_t k = 0; k < options.depth; ++k) {
         // --- 1. Base case at cycle k (constrained by initial state I(s_0)) ---
-        baseEnc.assertCycleConstraints(baseSolver, k, /*constrainInit=*/true);
-        z3::expr baseViol = baseEnc.encodePropertyViolation(k, *workProp);
-        baseEnc.flushAux(baseSolver);
-
-        baseSolver.push();
-        baseSolver.add(baseViol);
-        z3::check_result baseRes = baseSolver.check();
-        if (baseRes == z3::sat) {
-            Counterexample rawCex = baseExtractor.extract(baseSolver.get_model(), k);
+        baseSession.step(k, /*constrainInit=*/true);
+        z3::expr baseViol = baseSession.encoder().encodePropertyViolation(k, *target.prop);
+        prover::GoalCheckResult baseChk = baseSession.checkGoal(baseViol, k, /*extractTrace=*/true);
+        if (baseChk.status == z3::sat) {
             res.status = CheckStatus::Fail;
-            res.cex = coi ? prover::CounterexampleExtractor::lift(rawCex, origTs, *coi)
-                          : std::move(rawCex);
-            baseSolver.pop();
+            res.cex = target.maybeLift(std::move(*baseChk.trace), origTs);
             return res;
         }
-        if (baseRes == z3::unknown) {
+        if (baseChk.status == z3::unknown) {
             res.status = CheckStatus::Unknown;
-            res.detail = baseSolver.reason_unknown();
-            baseSolver.pop();
+            res.detail = std::move(baseChk.unknownReason);
             return res;
         }
-        baseSolver.pop();
 
         if (options.checkVacuity && !triggered)
             checkTriggerAt(k);
 
         // --- 2. Inductive step at depth k (unconstrained arbitrary start s_0) ---
-        indEnc.assertCycleConstraints(indSolver, k, /*constrainInit=*/false);
-        z3::expr indViol = indEnc.encodePropertyViolation(k, *workProp);
-        indEnc.flushAux(indSolver);
+        indSession.step(k, /*constrainInit=*/false);
+        if (options.simplePath && k > 0 && indSession.hasState()) {
+            // Simple-path constraint: any shortest reachable counterexample visits pairwise
+            // distinct states s_0..s_m, so its suffix s_{m-k}..s_m also has distinct states.
+            indSession.assertDistinctFromPrevious(k);
+        }
 
-        indSolver.push();
-        indSolver.add(indViol);
-        z3::check_result indRes = indSolver.check();
-        indSolver.pop();
+        z3::expr indViol = indSession.encoder().encodePropertyViolation(k, *target.prop);
+        prover::GoalCheckResult indChk = indSession.checkGoal(indViol, k, /*extractTrace=*/false);
 
-        if (indRes == z3::unsat) {
-            // Base holds for 0..k and P(0..k-1) /\ T(0..k-1) /\ A(0..k) => P(k).
+        if (indChk.status == z3::unsat) {
+            // Base holds for 0..k and P(0..k-1) /\ T(0..k-1) /\ A(0..k) [/\ simple-path] => P(k).
             // By strong induction, P holds for ALL cycles 0..infinity!
             res.status = CheckStatus::Proven;
             res.inductionK = k;
 
-            // If trigger hasn't fired yet by cycle k, keep scanning baseSolver up to
+            // If trigger hasn't fired yet by cycle k, keep scanning baseSession up to
             // `depth - 1` so delayed triggers aren't falsely flagged vacuous.
             if (options.checkVacuity && !triggered) {
                 for (uint32_t t = k + 1; t < options.depth && !triggered; ++t) {
-                    baseEnc.assertCycleConstraints(baseSolver, t, /*constrainInit=*/true);
-                    if (baseSolver.check() == z3::unsat)
+                    baseSession.step(t, /*constrainInit=*/true);
+                    if (baseSession.checkConsistent() == z3::unsat)
                         break;
                     checkTriggerAt(t);
                 }
@@ -189,10 +89,16 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
             return res;
         }
 
+        if (indChk.status == z3::unknown && hasResourceLimit) {
+            res.status = CheckStatus::Unknown;
+            res.detail =
+                "inductive step at k=" + std::to_string(k) + ": " + indChk.unknownReason;
+            return res;
+        }
+
         // Extend induction hypothesis with P(k) for the next step k + 1.
-        z3::expr indHold = indEnc.encodePropertyHolds(k, *workProp);
-        indEnc.flushAux(indSolver);
-        indSolver.add(indHold);
+        z3::expr indHold = indSession.encoder().encodePropertyHolds(k, *target.prop);
+        indSession.addConstraint(indHold);
     }
 
     // No counterexample found within `depth`, but induction did not close.
@@ -207,8 +113,9 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     return res;
 }
 
-BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptions& options) const {
-    BmcReport report;
+CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
+                                    const CheckOptions& options) const {
+    CheckReport report;
     report.depth = options.depth;
     report.engine = Engine::KInduction;
     report.strictVacuity = options.strictVacuity;
@@ -224,8 +131,8 @@ BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptio
         throw std::runtime_error("property not found: '" + *options.property + "'");
 
     if (options.checkVacuity && options.depth > 0 && !ts.assumes().empty()) {
-        if (auto conflict =
-                VacuityChecker(ts).checkAssumptions(options.depth, options.enableCoi)) {
+        if (auto conflict = VacuityChecker(ts).checkAssumptions(
+                options.depth, options.enableCoi, options.timeoutMs, options.rlimit)) {
             report.assumptionsConsistent = false;
             report.assumeConflictCycle = *conflict;
             report.warnings.push_back(
@@ -234,15 +141,22 @@ BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptio
         }
     }
 
-    report.results.reserve(targets.size());
-    for (const auto* prop : targets) {
-        PropertyResult res = (prop->kind == ir::Property::Kind::Cover)
-                                 ? checkSingleCover(ts, *prop, options)
-                                 : proveSingleProperty(ts, *prop, options);
-        if (!res.isCover() && res.vacuous) {
+    report.results.resize(targets.size());
+    prover::UnrollingSession::runParallel(targets.size(), options.jobs, [&](size_t i) {
+        const auto* prop = targets[i];
+        report.results[i] =
+            (prop->kind == ir::Property::Kind::Cover)
+                ? prover::UnrollingSession::checkCoverProperty(ts, *prop, options,
+                                                               report.assumeConflictCycle)
+                : proveSingleProperty(ts, *prop, options);
+    });
+
+    // Collect warnings in deterministic property order.
+    for (const auto& res : report.results) {
+        if (!res.isCover() && res.vacuous)
             report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-        }
-        report.results.push_back(std::move(res));
+        if (res.cex && !res.cex->warning.empty())
+            report.warnings.push_back(res.name + ": " + res.cex->warning);
     }
 
     return report;

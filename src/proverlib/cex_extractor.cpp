@@ -78,6 +78,7 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     // with trace depth (O(depth)) instead of accumulating multi-cycle BV/LIA bridges.
     // Soundness: CoiPruner preserves every Assume and its full backward cone, so no
     // pruned signal can constrain any COI signal or assumption at later cycles.
+    std::string failReason;
     try {
         Counterexample lifted;
         lifted.failCycle = prunedCex.failCycle;
@@ -96,7 +97,10 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                     pinSignalValue(ctx, solver, enc.sigVar(0, coi.prunedToOrig[pId]),
                                    pRow.values[pId]);
                 }
-                if (solver.check() != z3::sat) {
+                z3::check_result chk = solver.check();
+                if (chk != z3::sat) {
+                    failReason = (chk == z3::unsat) ? "unsat at cycle 0"
+                                                    : ("unknown at cycle 0: " + solver.reason_unknown());
                     ok = false;
                     break;
                 }
@@ -111,7 +115,12 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                                    pRow.values[pId]);
                 }
                 enc.assertCycleConstraints(solver, 1, /*constrainInit=*/false);
-                if (solver.check() != z3::sat) {
+                z3::check_result chk = solver.check();
+                if (chk != z3::sat) {
+                    failReason = (chk == z3::unsat)
+                                     ? ("unsat at cycle " + std::to_string(t))
+                                     : ("unknown at cycle " + std::to_string(t) + ": " +
+                                        solver.reason_unknown());
                     ok = false;
                     break;
                 }
@@ -121,12 +130,20 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
         }
         if (ok)
             return lifted;
+    } catch (const std::exception& ex) {
+        failReason = ex.what();
     } catch (...) {
-        // Fall through to zero-fill fallback if reconstruction fails.
+        failReason = "unexpected error";
     }
 
+    // Honest fallback: never fabricate zeros for pruned signals; mark them unknown ('?'/'x')
+    // and attach a diagnostic warning so traces/VCDs cannot mislead the user.
     Counterexample lifted;
     lifted.failCycle = prunedCex.failCycle;
+    lifted.hasUnknownSignals = true;
+    lifted.warning = "COI counterexample reconstruction failed (" +
+                     (failReason.empty() ? "solver error" : failReason) +
+                     "); pruned signals are marked '?' (unknown)";
     lifted.cycles.reserve(prunedCex.cycles.size());
 
     for (const auto& pRow : prunedCex.cycles) {
@@ -139,9 +156,9 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
             } else {
                 const auto& sig = origTs.signals[origId];
                 if (sig.sort.isReal())
-                    row.values.push_back(TraceValue::real("0", 0.0));
+                    row.values.push_back(TraceValue::unknownReal());
                 else
-                    row.values.push_back(TraceValue::bv(std::string(sig.sort.width, '0')));
+                    row.values.push_back(TraceValue::unknownBV(sig.sort.width));
             }
         }
         lifted.cycles.push_back(std::move(row));

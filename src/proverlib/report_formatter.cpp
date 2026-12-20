@@ -71,7 +71,7 @@ std::string ReportFormatter::formatTrace(const Counterexample& cex) const {
     return out.str();
 }
 
-std::string ReportFormatter::formatReport(const BmcReport& report) const {
+std::string ReportFormatter::formatReport(const CheckReport& report) const {
     std::ostringstream out;
     for (const auto& w : report.warnings)
         out << "[WARN] " << w << '\n';
@@ -123,7 +123,7 @@ std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& ce
     return ReportFormatter(ts, includeMonitors).formatTrace(cex);
 }
 
-std::string formatReport(const ir::TransitionSystem& ts, const BmcReport& report,
+std::string formatReport(const ir::TransitionSystem& ts, const CheckReport& report,
                          bool includeMonitors) {
     return ReportFormatter(ts, includeMonitors).formatReport(report);
 }

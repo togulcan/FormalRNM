@@ -16,7 +16,7 @@ using namespace formalrnm::ir;
 
 namespace {
 
-const PropertyResult* findResult(const BmcReport& report, const std::string& name) {
+const PropertyResult* findResult(const CheckReport& report, const std::string& name) {
     for (const auto& r : report.results) {
         if (r.name == name)
             return &r;

@@ -5,6 +5,7 @@ add_library(
   coi.cpp
   z3_encoder.cpp
   cex_extractor.cpp
+  unrolling_session.cpp
   vacuity.cpp
   bmc_engine.cpp
   kinduction_engine.cpp

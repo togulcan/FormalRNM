@@ -21,8 +21,35 @@ public:
 
     int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
                 TclCommandContext& ctx) override {
+        // When invoked as bare `read`, preserve Tcl's built-in channel I/O:
+        // forward `-nonewline` or any live Tcl channel handle to `::tcl::read`.
+        auto invoked = objView(objv[0]);
+        if ((invoked == "read" || invoked == "::read") && objc >= 2) {
+            auto a1 = objView(objv[1]);
+            bool isChannelIo = (a1 == "-nonewline");
+            if (!isChannelIo && !a1.starts_with("-")) {
+                std::string chanName(a1);
+                if (Tcl_GetChannel(ip, chanName.c_str(), nullptr) != nullptr)
+                    isChannelIo = true;
+                else
+                    Tcl_ResetResult(ip);
+            }
+            if (isChannelIo) {
+                std::vector<Tcl_Obj*> fwd;
+                fwd.reserve(static_cast<size_t>(objc));
+                Tcl_Obj* cmdObj = Tcl_NewStringObj("::tcl::read", -1);
+                Tcl_IncrRefCount(cmdObj);
+                fwd.push_back(cmdObj);
+                for (int i = 1; i < objc; ++i)
+                    fwd.push_back(objv[i]);
+                int rc = Tcl_EvalObjv(ip, objc, fwd.data(), 0);
+                Tcl_DecrRefCount(cmdObj);
+                return rc;
+            }
+        }
+
         if (objc < 2)
-            return setError(ip, "usage: read [-define M[=V]]... [-incdir DIR]... <file.sv>...");
+            return setError(ip, "usage: read_sv [-define M[=V]]... [-incdir DIR]... <file.sv>...");
 
         std::vector<std::string> files;
         for (int i = 1; i < objc; ++i) {
@@ -175,6 +202,52 @@ public:
     }
 };
 
+class SetResetCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"set_reset"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        if (objc < 2 || objc > 3)
+            return setError(ip, "usage: set_reset <signal> [-active_low | -active_high] | -none");
+        auto first = objView(objv[1]);
+        if (first == "-none") {
+            if (objc != 2)
+                return setError(ip, "usage: set_reset -none");
+            ctx.session.disableReset();
+            return setStringResult(ip, "none");
+        }
+        std::string sig(first);
+        bool activeLow = true;
+        if (objc == 3) {
+            auto opt = objView(objv[2]);
+            if (opt == "-active_low" || opt == "-active-low")
+                activeLow = true;
+            else if (opt == "-active_high" || opt == "-active-high")
+                activeLow = false;
+            else
+                return setError(ip, "unknown option '" + std::string(opt) +
+                                        "' for set_reset (expected -active_low or -active_high)");
+        }
+        ctx.session.setReset(sig, activeLow);
+        const auto& cfg = *ctx.session.convertOptions().reset;
+        return setStringResult(ip, (cfg.activeLow ? "!" : "") + cfg.signal);
+    }
+};
+
+class ClearResetCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"clear_reset"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const /*objv*/[],
+                TclCommandContext& ctx) override {
+        if (objc != 1)
+            return setError(ip, "usage: clear_reset");
+        ctx.session.clearReset();
+        return TCL_OK;
+    }
+};
+
 } // namespace
 
 void registerDesignCommands(TclCommandList& cmds) {
@@ -185,6 +258,8 @@ void registerDesignCommands(TclCommandList& cmds) {
     cmds.push_back(std::make_unique<ClearParamsCommand>());
     cmds.push_back(std::make_unique<AddDefineCommand>());
     cmds.push_back(std::make_unique<AddIncludeCommand>());
+    cmds.push_back(std::make_unique<SetResetCommand>());
+    cmds.push_back(std::make_unique<ClearResetCommand>());
 }
 
 } // namespace formalrnm::tcl

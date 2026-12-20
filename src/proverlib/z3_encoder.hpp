@@ -7,6 +7,7 @@
 #include <z3++.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,11 +62,32 @@ private:
     z3::expr linearIntToBV(const z3::expr& k, uint32_t width);
     z3::expr resizeBV(const z3::expr& a, uint32_t targetWidth, bool isSigned);
 
+    struct BridgeKey {
+        ir::Op op;
+        unsigned z3ArgId = 0;
+        bool operator==(const BridgeKey&) const = default;
+    };
+
+    struct BridgeKeyHash {
+        size_t operator()(const BridgeKey& k) const noexcept {
+            size_t h = std::hash<uint8_t>{}(static_cast<uint8_t>(k.op));
+            return h ^ (std::hash<unsigned>{}(k.z3ArgId) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+                        (h >> 2));
+        }
+    };
+
+    struct CachedBridge {
+        z3::expr kInt;
+        uint32_t widestWidth = 0;
+        std::optional<z3::expr> widestBv;
+    };
+
     const ir::TransitionSystem& ts_;
     z3::context& ctx_;
     std::string symPrefix_;
     std::vector<std::vector<z3::expr>> cycleVars_;
     std::vector<std::unordered_map<const ir::Expr*, z3::expr>> cycleMemo_;
+    std::vector<std::unordered_map<BridgeKey, CachedBridge, BridgeKeyHash>> cycleBridgeMemo_;
     std::vector<z3::expr> pendingAux_;
     uint64_t auxCounter_ = 0;
 };

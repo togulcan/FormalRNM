@@ -38,7 +38,7 @@ public:
     /// Resolved target of a symbol / unpacked-member / unpacked-element / packed-slice chain.
     struct ResolvedPath {
         const slang::ast::Symbol* root = nullptr;
-        std::string unpackedPath; ///< "" for scalars; ".V", "[0]", "[0].V", etc.
+        AggregatePath unpackedPath; ///< Empty for scalars; structured field/index steps.
         bool hasSlice = false;
         uint32_t hi = 0;
         uint32_t lo = 0;
@@ -55,6 +55,12 @@ public:
                                    const ConvertContext::Env& env);
     ir::ExprPtr convertBinaryOp(slang::ast::BinaryOperator op, const ir::ExprPtr& rawL,
                                 const ir::ExprPtr& rawR, const ir::Sort& resultSort);
+
+    /// Specializes all expressions in `env` assuming `cond == assumedVal`, pruning
+    /// dead ITE branches (e.g. `1.0 / 0.0` inside `if (drv[k].R > 0.0)`) before
+    /// downstream Real arithmetic is constructed.
+    void specializeEnvUnderCond(ConvertContext::Env& env, const ir::ExprPtr& cond,
+                                bool assumedVal) const;
 
     std::optional<int64_t> evalConstInt(const slang::ast::Expression& expr,
                                         const ConvertContext::Env& env);

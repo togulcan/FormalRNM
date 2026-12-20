@@ -15,7 +15,8 @@ public:
     virtual ~ModelChecker() = default;
 
     virtual Engine engineKind() const = 0;
-    virtual BmcReport check(const ir::TransitionSystem& ts, const BmcOptions& options) const = 0;
+    virtual CheckReport check(const ir::TransitionSystem& ts,
+                              const CheckOptions& options) const = 0;
 
     /// Instantiates the concrete verification engine for `engine`.
     static std::unique_ptr<ModelChecker> create(Engine engine);

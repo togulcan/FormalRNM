@@ -35,8 +35,11 @@ struct TclShell::Impl {
         (void)Tcl_Init(interp);
 
         // Preserve Tcl's built-in channel `read` under `::tcl::read` before
-        // registering FormalRNM's `read` command.
-        (void)Tcl_Eval(interp, "namespace eval ::tcl {}; if {[llength [info commands ::read]]} "
+        // registering FormalRNM's `read` command (which transparently forwards
+        // open Tcl channels and `-nonewline` back to `::tcl::read`), and create
+        // the `::frnm` namespace for conflict-free qualified access (`frnm::read`, etc.).
+        (void)Tcl_Eval(interp, "namespace eval ::tcl {}; namespace eval ::frnm {}; "
+                               "if {[llength [info commands ::read]]} "
                                "{rename ::read ::tcl::read}");
 
         tcl::registerDesignCommands(commands);
@@ -46,9 +49,12 @@ struct TclShell::Impl {
         for (auto& cmd : commands) {
             for (std::string_view name : cmd->names()) {
                 bindings.push_back({cmd.get(), &ctx});
-                std::string zName(name);
-                Tcl_CreateObjCommand(interp, zName.c_str(), &Impl::dispatch, &bindings.back(),
+                auto* boundPtr = &bindings.back();
+                std::string globalName(name);
+                Tcl_CreateObjCommand(interp, globalName.c_str(), &Impl::dispatch, boundPtr,
                                      nullptr);
+                std::string nsName = "::frnm::" + globalName;
+                Tcl_CreateObjCommand(interp, nsName.c_str(), &Impl::dispatch, boundPtr, nullptr);
             }
         }
     }

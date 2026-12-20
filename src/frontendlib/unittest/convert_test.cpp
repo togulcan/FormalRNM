@@ -114,6 +114,20 @@ TEST_CASE("convert handles always_ff state registers with reset and hold", "[con
         endmodule
     )";
 
+    // With autoAsyncReset disabled, registers start unconstrained (init == nullptr).
+    auto tsNoRst = convertInline(sv, {}, {.autoAsyncReset = false});
+    auto idCntNoRst = tsNoRst.find("cnt");
+    auto idVholdNoRst = tsNoRst.find("v_hold");
+    REQUIRE(idCntNoRst.has_value());
+    REQUIRE(idVholdNoRst.has_value());
+    CHECK(tsNoRst.signals[*idCntNoRst].kind == SignalKind::State);
+    CHECK(tsNoRst.signals[*idCntNoRst].init == nullptr);
+    CHECK(tsNoRst.signals[*idCntNoRst].next != nullptr);
+    CHECK(tsNoRst.signals[*idVholdNoRst].kind == SignalKind::State);
+    CHECK(tsNoRst.signals[*idVholdNoRst].init == nullptr);
+    CHECK(tsNoRst.signals[*idVholdNoRst].next != nullptr);
+
+    // By default, structural async reset `@(posedge clk or negedge rst_n)` populates State::init.
     auto ts = convertInline(sv);
     auto idCnt = ts.find("cnt");
     auto idVhold = ts.find("v_hold");
@@ -1143,4 +1157,519 @@ TEST_CASE("convert handles complex const-eval loop ops, zero repeat, and uwire c
         endmodule
     )";
     CHECK_THROWS_AS(convertInline(multiUwire), ConvertError);
+}
+
+TEST_CASE("convert never guesses reset by name and supports explicit active-high/low reset and var init",
+          "[convert][reset][soundness]") {
+    // Regression probe from review §3.1: `first` contains substring "rst", MUST NOT be treated as reset!
+    const std::string firstSv = R"(
+        module first_probe (
+            input  logic       clk,
+            input  logic       first,
+            input  logic [3:0] d,
+            output logic [3:0] q
+        );
+          always_ff @(posedge clk) begin
+            if (first) q <= 4'd5;
+            else q <= d;
+          end
+        endmodule
+    )";
+    auto tsFirst = convertInline(firstSv);
+    auto idQ = tsFirst.find("q");
+    REQUIRE(idQ.has_value());
+    CHECK(tsFirst.signals[*idQ].kind == SignalKind::State);
+    CHECK(tsFirst.signals[*idQ].init == nullptr);
+
+    // Active-high explicit reset only matches `if (rst)`, not `if (!rst)`.
+    const std::string activeHighSv = R"(
+        module act_hi_m (
+            input  logic       clk,
+            input  logic       rst,
+            input  logic [3:0] d,
+            output logic [3:0] q
+        );
+          always_ff @(posedge clk) begin
+            if (rst) q <= 4'd7;
+            else q <= d;
+          end
+        endmodule
+    )";
+    auto tsWrongPol = convertInline(activeHighSv, {}, {.reset = ResetConfig{"rst", true}});
+    CHECK(tsWrongPol.signals[*tsWrongPol.find("q")].init == nullptr);
+
+    auto tsRightPol = convertInline(activeHighSv, {}, {.reset = ResetConfig{"rst", false}});
+    REQUIRE(tsRightPol.signals[*tsRightPol.find("q")].init != nullptr);
+
+    // Structural async reset is auto-inferred regardless of signal name (`por_b`, `arst`,
+    // reversed `@(negedge por_b or posedge clk)`, or `por_b == 1'b0`), and disabled via
+    // `autoAsyncReset = false`.
+    const std::string asyncPorSv = R"(
+        module async_por_m (
+            input  logic       clk,
+            input  logic       por_b,
+            input  logic [3:0] d,
+            output logic [3:0] q
+        );
+          always_ff @(negedge por_b or posedge clk) begin
+            if (por_b == 1'b0) q <= 4'd6;
+            else q <= d;
+          end
+        endmodule
+    )";
+    auto tsAsyncAuto = convertInline(asyncPorSv);
+    REQUIRE(tsAsyncAuto.signals[*tsAsyncAuto.find("q")].init != nullptr);
+
+    auto tsAsyncDisabled = convertInline(asyncPorSv, {}, {.autoAsyncReset = false});
+    CHECK(tsAsyncDisabled.signals[*tsAsyncDisabled.find("q")].init == nullptr);
+
+    const std::string asyncHiSv = R"(
+        module async_hi_m (
+            input  logic       clk,
+            input  logic       arst,
+            input  logic [3:0] d,
+            output logic [3:0] q
+        );
+          always_ff @(posedge clk or posedge arst) begin
+            if (arst) q <= 4'd3;
+            else q <= d;
+          end
+        endmodule
+    )";
+    auto tsAsyncHi = convertInline(asyncHiSv);
+    REQUIRE(tsAsyncHi.signals[*tsAsyncHi.find("q")].init != nullptr);
+
+    // Invalid reset configuration (missing signal or multi-bit signal) throws ConvertError.
+    CHECK_THROWS_AS(convertInline(activeHighSv, {}, {.reset = ResetConfig{"missing_rst", true}}),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(activeHighSv, {}, {.reset = ResetConfig{"d", true}}),
+                    ConvertError);
+
+    // Module-level variable declaration initializer populates State::init cleanly.
+    const std::string varInitSv = R"(
+        module var_init_m (
+            input  logic       clk,
+            output logic [3:0] cnt
+        );
+          logic [3:0] r = 4'd9;
+          always_ff @(posedge clk)
+            r <= r + 4'd1;
+          assign cnt = r;
+        endmodule
+    )";
+    auto tsVarInit = convertInline(varInitSv);
+    REQUIRE(tsVarInit.find("r").has_value());
+    CHECK(tsVarInit.signals[*tsVarInit.find("r")].kind == SignalKind::State);
+    CHECK(tsVarInit.signals[*tsVarInit.find("r")].init != nullptr);
+    CHECK(tsVarInit.signals[*tsVarInit.find("r")].next != nullptr);
+}
+
+TEST_CASE("convert strictly rejects always_latch, event-driven always, delays, negedge/multi-clock, blocking in always_ff, multi-driver, and comb loops",
+          "[convert][soundness][error]") {
+    // 1. always_latch (§3.2)
+    CHECK_THROWS_AS(convertInline(R"(
+        module latch_m (input logic en, input logic [3:0] d, output logic [3:0] l);
+          always_latch begin
+            if (en) l = d;
+          end
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 2. Event-driven / level-sensitive always @(vin) (§3.3)
+    CHECK_THROWS_AS(convertInline(R"(
+        module ev_rnm (input real vin, output real vout);
+          always @(vin) vout = 2.0 * vin;
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 3. Blocking assignment (=) to module-level variable inside clocked always_ff (§3.3)
+    CHECK_THROWS_AS(convertInline(R"(
+        module blk_in_ff (input logic clk, input logic [3:0] d, output logic [3:0] t, output logic [3:0] q);
+          always_ff @(posedge clk) begin
+            t = d + 4'd1;
+            q <= t;
+          end
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 4. Non-blocking assignment (<=) inside always_comb
+    CHECK_THROWS_AS(convertInline(R"(
+        module nba_in_comb (input logic a, output logic y);
+          always_comb y <= a;
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 5. #delay in always, initial, always_comb, and intra-assignment <= #1 (§2.1)
+    CHECK_THROWS_AS(convertInline(R"(
+        module dly_always (output logic clk);
+          always #5 clk = ~clk;
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module dly_init (output logic rst_n);
+          initial begin
+            #5 rst_n = 1'b1;
+          end
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module dly_intra (input logic clk, input logic d, output logic q);
+          always_ff @(posedge clk) q <= #1 d;
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 6. negedge clock and multiple clocks in always_ff and concurrent assertions (§2.1)
+    CHECK_THROWS_AS(convertInline(R"(
+        module neg_clk (input logic clk, input logic d, output logic q);
+          always_ff @(negedge clk) q <= d;
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module dual_clk (input logic clk1, input logic clk2, input logic d, output logic q1, output logic q2);
+          always_ff @(posedge clk1) q1 <= d;
+          always_ff @(posedge clk2) q2 <= d;
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module sva_neg_clk (input logic clk, input logic a);
+          p_neg: assert property (@(negedge clk) a);
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module sva_dual_clk (input logic clk1, input logic clk2, input logic d, output logic q);
+          always_ff @(posedge clk1) q <= d;
+          p_other: assert property (@(posedge clk2) q == d);
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 7. Multiple sequential / combinational drivers (§2.4)
+    CHECK_THROWS_AS(convertInline(R"(
+        module multi_ff (input logic clk, input logic d, input logic e, output logic q);
+          always_ff @(posedge clk) q <= d;
+          always_ff @(posedge clk) q <= e;
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module multi_comb (input logic a, input logic b, output logic y);
+          always_comb y = a;
+          always_comb y = b;
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 8. Combinational loop and incomplete partial-bit self-loop in always_comb (§2.4)
+    CHECK_THROWS_AS(convertInline(R"(
+        module comb_loop (output logic a, output logic b);
+          assign a = ~b;
+          assign b = a;
+        endmodule
+    )"),
+                    ConvertError);
+    CHECK_THROWS_AS(convertInline(R"(
+        module partial_latch_loop (input logic [3:0] x, output logic [3:0] y);
+          always_comb begin
+            // Bit 3 is never assigned -> combinational self-loop / inferred latch!
+            y[0] = x[0];
+            y[1] = x[1];
+            y[2] = x[2];
+          end
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 9. Combinational loop multiplied by 0 is STILL caught before IR simplification!
+    CHECK_THROWS_AS(convertInline(R"(
+        module zero_masked_loop (output logic [3:0] a, output logic [3:0] b);
+          assign a = b * 4'd0;
+          assign b = a;
+        endmodule
+    )"),
+                    ConvertError);
+}
+
+TEST_CASE("convert simplifies slang 32-bit literal width noise and honors configurable loop/inline limits",
+          "[convert][simplify]") {
+    // 1. `cnt <= cnt + 1` should simplify cleanly to 4-bit Add without zext<32> noise.
+    auto tsCnt = convertInline(R"(
+        module clean_cnt (input logic clk, input logic rst_n, output logic [3:0] cnt);
+          always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) cnt <= 4'd0;
+            else cnt <= cnt + 1;
+          end
+        endmodule
+    )",
+                               {}, {.reset = ResetConfig{"rst_n", true}});
+    std::string dumped = ir::dump(tsCnt);
+    CHECK(dumped.find("zext<32>") == std::string::npos);
+
+    // 2. Configurable maxLoopIterations: 10-iteration loop fails at cap=8, succeeds at cap=12.
+    const std::string loopSv = R"(
+        module loop_cap_m (input logic [7:0] x, output logic [7:0] y);
+          always_comb begin
+            y = 8'd0;
+            for (int i = 0; i < 10; i++)
+              y = y + x;
+          end
+        endmodule
+    )";
+    try {
+        (void)convertInline(loopSv, {}, {.maxLoopIterations = 8});
+        FAIL("expected ConvertError for loop exceeding maxLoopIterations=8");
+    } catch (const ConvertError& err) {
+        CHECK(std::string(err.what()).find("8 iterations") != std::string::npos);
+    }
+    auto tsLoopOk = convertInline(loopSv, {}, {.maxLoopIterations = 12});
+    CHECK(tsLoopOk.find("y").has_value());
+
+    // 3. Configurable maxInlineDepth: 4-deep recursion fails at cap=3, succeeds at cap=6.
+    const std::string recSv = R"(
+        module rec_cap_m (input logic [7:0] x, output logic [7:0] y);
+          function automatic logic [7:0] add_n(input int n, input logic [7:0] v);
+            if (n <= 0) return v;
+            else return add_n(n - 1, v + 8'd1);
+          endfunction
+          assign y = add_n(4, x);
+        endmodule
+    )";
+    try {
+        (void)convertInline(recSv, {}, {.maxInlineDepth = 3});
+        FAIL("expected ConvertError for recursion exceeding maxInlineDepth=3");
+    } catch (const ConvertError& err) {
+        CHECK(std::string(err.what()).find("(3;") != std::string::npos);
+    }
+    auto tsRecOk = convertInline(recSv, {}, {.maxInlineDepth = 6});
+    CHECK(tsRecOk.find("y").has_value());
+}
+
+TEST_CASE("convert __mon_has_past clears history when disable iff reset re-asserts mid-trace",
+          "[convert][sva][reset]") {
+    auto ts = convertInline(R"(
+        module mid_reset_past (input logic clk, input logic rst_n, input logic a, input logic b);
+          p_rose_guard: assert property (
+            @(posedge clk) disable iff (!rst_n)
+            $rose(a) |-> b
+          );
+        endmodule
+    )");
+
+    // Find the synthesized has_past monitor and confirm its next-state clears when !rst_n.
+    const Signal* hasPast = nullptr;
+    for (const auto& s : ts.signals) {
+        if (s.isMonitor && s.name.find("__mon_has_past_") == 0) {
+            hasPast = &s;
+            break;
+        }
+    }
+    REQUIRE(hasPast != nullptr);
+    REQUIRE(hasPast->init != nullptr);
+    CHECK(hasPast->init->constBool() == false);
+    REQUIRE(hasPast->next != nullptr);
+    // Non-sticky: next depends directly on rst_n (not `rst_n || has_past`), so re-asserting
+    // `!rst_n` mid-trace clears has_past back to 0 on the next tick.
+    auto idRst = ts.find("rst_n");
+    REQUIRE(idRst.has_value());
+    CHECK(hasPast->next->op == Op::Var);
+    CHECK(hasPast->next->var() == *idRst);
+}
+
+TEST_CASE("convert stress: reset condition syntax matrix, polarity mismatches, and conflicting initializers",
+          "[convert][reset][stress]") {
+    // 1. Active-low condition syntax variants with structural `negedge r`.
+    const std::vector<std::string> activeLowConds = {
+        "!r", "~r", "r == 1'b0", "1'b0 == r", "r != 1'b1", "1'b1 != r", "!(r == 1'b1)",
+    };
+    for (const auto& cond : activeLowConds) {
+        DYNAMIC_SECTION("active_low_cond=" << cond) {
+            std::string sv = "module m (input logic clk, input logic r, input logic [3:0] d, "
+                             "output logic [3:0] q); "
+                             "always_ff @(posedge clk or negedge r) begin "
+                             "if (" + cond + ") q <= 4'd9; else q <= d; end endmodule";
+            auto ts = convertInline(sv);
+            auto idQ = ts.find("q");
+            REQUIRE(idQ.has_value());
+            CHECK(ts.signals[*idQ].init != nullptr);
+
+            // Same syntax must stay unconstrained when autoAsyncReset is disabled.
+            auto tsOff = convertInline(sv, {}, {.autoAsyncReset = false});
+            CHECK(tsOff.signals[*tsOff.find("q")].init == nullptr);
+        }
+    }
+
+    // 2. Active-high condition syntax variants with structural `posedge r` (both event orders).
+    const std::vector<std::string> activeHighConds = {
+        "r", "!(!r)", "r == 1'b1", "1'b1 == r", "r != 1'b0", "1'b0 != r", "!(r == 1'b0)",
+    };
+    for (const auto& cond : activeHighConds) {
+        DYNAMIC_SECTION("active_high_cond=" << cond) {
+            std::string sv = "module m (input logic clk, input logic r, input logic [3:0] d, "
+                             "output logic [3:0] q); "
+                             "always_ff @(posedge r or posedge clk) begin "
+                             "if (" + cond + ") q <= 4'd5; else q <= d; end endmodule";
+            auto ts = convertInline(sv);
+            auto idQ = ts.find("q");
+            REQUIRE(idQ.has_value());
+            CHECK(ts.signals[*idQ].init != nullptr);
+        }
+    }
+
+    // 3. Adversarial mismatched polarity / wrong signal / compound condition MUST NOT infer init.
+    const std::vector<std::string> nonResetCases = {
+        // negedge r with active-high `if (r)` (polarity mismatch)
+        "module m (input logic clk, input logic r, input logic [3:0] d, output logic [3:0] q); "
+        "always_ff @(posedge clk or negedge r) begin if (r) q <= 4'd1; else q <= d; end endmodule",
+        // posedge r with active-low `if (!r)` (polarity mismatch)
+        "module m (input logic clk, input logic r, input logic [3:0] d, output logic [3:0] q); "
+        "always_ff @(posedge clk or posedge r) begin if (!r) q <= 4'd1; else q <= d; end endmodule",
+        // negedge r with `if (!other)` (signal mismatch)
+        "module m (input logic clk, input logic r, input logic other, input logic [3:0] d, "
+        "output logic [3:0] q); "
+        "always_ff @(posedge clk or negedge r) begin if (!other) q <= 4'd1; else q <= d; end "
+        "endmodule",
+        // compound condition `if (!r && en)` (not an unconditional reset branch)
+        "module m (input logic clk, input logic r, input logic en, input logic [3:0] d, "
+        "output logic [3:0] q); "
+        "always_ff @(posedge clk or negedge r) begin if (!r && en) q <= 4'd1; else q <= d; end "
+        "endmodule",
+    };
+    for (size_t i = 0; i < nonResetCases.size(); ++i) {
+        DYNAMIC_SECTION("adversarial_mismatch_" << i) {
+            auto ts = convertInline(nonResetCases[i]);
+            auto idQ = ts.find("q");
+            REQUIRE(idQ.has_value());
+            CHECK(ts.signals[*idQ].init == nullptr);
+        }
+    }
+
+    // 4. Conflicting `initial` block + async reset on the same register raises ConvertError.
+    CHECK_THROWS_AS(convertInline(R"(
+        module conflict_init (input logic clk, input logic rst_n, input logic [3:0] d,
+                              output logic [3:0] q);
+          initial q = 4'd1;
+          always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) q <= 4'd2;
+            else q <= d;
+          end
+        endmodule
+    )"),
+                    ConvertError);
+}
+
+TEST_CASE("convert stress: hierarchical soundness rejections, slice overlap vs disjoint, and loop caps",
+          "[convert][soundness][stress]") {
+    // 1. Dual clock hidden inside a child instance.
+    CHECK_THROWS_AS(convertInline(R"(
+        module child_clk2 (input logic c, input logic d, output logic q);
+          always_ff @(posedge c) q <= d;
+        endmodule
+        module top_dual_hier (input logic clk1, input logic clk2, input logic d,
+                              output logic q1, output logic q2);
+          always_ff @(posedge clk1) q1 <= d;
+          child_clk2 u_sub (.c(clk2), .d(d), .q(q2));
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 2. negedge clock hidden inside a child instance.
+    CHECK_THROWS_AS(convertInline(R"(
+        module child_neg (input logic c, input logic d, output logic q);
+          always_ff @(negedge c) q <= d;
+        endmodule
+        module top_neg_hier (input logic clk, input logic d, output logic q);
+          child_neg u_sub (.c(clk), .d(d), .q(q));
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 3. always_latch hidden inside a generate block.
+    CHECK_THROWS_AS(convertInline(R"(
+        module gen_latch (input logic en, input logic d, output logic q);
+          generate
+            if (1) begin : g_bad
+              always_latch if (en) q = d;
+            end
+          endgenerate
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 4. Intra-assignment delay hidden inside nested branch in always_ff.
+    CHECK_THROWS_AS(convertInline(R"(
+        module nested_delay (input logic clk, input logic en, input logic d, output logic q);
+          always_ff @(posedge clk) begin
+            if (en) q <= #1 d;
+          end
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 5. Overlapping packed slice continuous drivers rejected; disjoint slices succeed!
+    CHECK_THROWS_AS(convertInline(R"(
+        module overlap_slices (input logic [2:0] a, input logic [2:0] b, output logic [3:0] y);
+          assign y[3:1] = a;
+          assign y[2:0] = b;
+        endmodule
+    )"),
+                    ConvertError);
+    auto tsDisjoint = convertInline(R"(
+        module disjoint_slices (input logic [3:0] hi, input logic [3:0] lo, output logic [7:0] y);
+          assign y[7:4] = hi;
+          assign y[3:0] = lo;
+        endmodule
+    )");
+    REQUIRE(tsDisjoint.find("y").has_value());
+    CHECK(tsDisjoint.signals[*tsDisjoint.find("y")].kind == SignalKind::Wire);
+
+    // 6. Deep 10-distinct-wire combinational cycle caught by IrValidator.
+    CHECK_THROWS_AS(convertInline(R"(
+        module deep_comb_cycle (output logic w0, output logic w9);
+          logic w1, w2, w3, w4, w5, w6, w7, w8;
+          assign w0 = ~w9;
+          assign w1 = w0;
+          assign w2 = w1;
+          assign w3 = w2;
+          assign w4 = w3;
+          assign w5 = w4;
+          assign w6 = w5;
+          assign w7 = w6;
+          assign w8 = w7;
+          assign w9 = w8;
+        endmodule
+    )"),
+                    ConvertError);
+
+    // 7. Configurable maxLoopIterations enforced on `foreach` and `repeat` loops too.
+    const std::string foreachSv = R"(
+        module foreach_cap (input logic [3:0] arr [0:9], output logic [7:0] sum);
+          always_comb begin
+            sum = 8'd0;
+            foreach (arr[i])
+              sum = sum + {4'd0, arr[i]};
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(foreachSv, {}, {.maxLoopIterations = 6}), ConvertError);
+    CHECK(convertInline(foreachSv, {}, {.maxLoopIterations = 10}).find("sum").has_value());
+
+    const std::string repeatSv = R"(
+        module repeat_cap (input logic [7:0] x, output logic [7:0] y);
+          always_comb begin
+            y = 8'd0;
+            repeat (9) y = y + x;
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(repeatSv, {}, {.maxLoopIterations = 8}), ConvertError);
+    CHECK(convertInline(repeatSv, {}, {.maxLoopIterations = 9}).find("y").has_value());
 }

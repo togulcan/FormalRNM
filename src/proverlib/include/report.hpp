@@ -6,6 +6,7 @@
 #include "ir.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -26,7 +27,7 @@ inline const char* toString(Engine e) {
     return "?";
 }
 
-struct BmcOptions {
+struct CheckOptions {
     uint32_t depth = 10;                 ///< Maximum unrolling depth (BMC) or max k (k-Induction).
     std::optional<std::string> property; ///< If set, check only the named assert/cover property.
     bool showMonitors = false;           ///< Include internal monitor signals in traces.
@@ -34,6 +35,10 @@ struct BmcOptions {
     bool enableCoi = true;               ///< Prune signals outside Cone of Influence before solving.
     bool checkVacuity = true;            ///< Check assumption consistency and assertion trigger reachability.
     bool strictVacuity = false;          ///< Treat inconsistent assumptions / vacuous assertions as failures.
+    bool simplePath = true;              ///< Add state-distinctness (simple-path) constraints in k-Induction.
+    uint32_t timeoutMs = 0;              ///< Per-solver-call timeout in milliseconds (0 = unlimited).
+    uint64_t rlimit = 0;                 ///< Per-solver-call Z3 resource limit (0 = unlimited).
+    uint32_t jobs = 1;                   ///< Parallel worker threads across properties (0 = auto, 1 = serial).
 };
 
 enum class CheckStatus : uint8_t {
@@ -63,9 +68,10 @@ inline const char* toString(CheckStatus s) {
 /// re-parse formatted text.
 struct TraceValue {
     ir::Sort::Kind kind = ir::Sort::Kind::BitVec;
-    std::string bits;     ///< MSB-first binary digits for BitVec (e.g. "1010").
-    std::string rational; ///< Exact Z3 rational or decimal text for Real (e.g. "121/50", "2.42").
-    double approx = 0.0;  ///< Floating-point approximation for Real (plotting / VCD).
+    bool unknown = false; ///< True when signal could not be reconstructed (rendered as '?' / 'x').
+    std::string bits;     ///< MSB-first binary digits for BitVec (e.g. "1010", or "xxxx").
+    std::string rational; ///< Exact Z3 rational or decimal text for Real (e.g. "121/50", "?").
+    double approx = 0.0;  ///< Floating-point approximation for Real (NaN when unknown).
 
     static TraceValue bv(std::string msbFirstBits) {
         TraceValue v;
@@ -82,19 +88,39 @@ struct TraceValue {
         return v;
     }
 
+    static TraceValue unknownBV(uint32_t width) {
+        TraceValue v;
+        v.kind = ir::Sort::Kind::BitVec;
+        v.unknown = true;
+        v.bits.assign(width, 'x');
+        return v;
+    }
+
+    static TraceValue unknownReal() {
+        TraceValue v;
+        v.kind = ir::Sort::Kind::Real;
+        v.unknown = true;
+        v.rational = "?";
+        v.approx = std::numeric_limits<double>::quiet_NaN();
+        return v;
+    }
+
     bool isReal() const { return kind == ir::Sort::Kind::Real; }
     bool isBV() const { return kind == ir::Sort::Kind::BitVec; }
+    bool isUnknown() const { return unknown; }
 
-    /// Human-readable representation (e.g. "4'b1010" or "2.42").
+    /// Human-readable representation (e.g. "4'b1010", "2.42", or "?" when unknown).
     std::string str() const {
+        if (unknown)
+            return "?";
         if (isReal())
             return rational;
         return std::to_string(bits.size()) + "'b" + bits;
     }
 
-    /// Parses bit-vector value into uint64_t (returns nullopt for Real or width > 64).
+    /// Parses bit-vector value into uint64_t (returns nullopt for Real, unknown, or width > 64).
     std::optional<uint64_t> asUint64() const {
-        if (!isBV() || bits.empty() || bits.size() > 64)
+        if (unknown || !isBV() || bits.empty() || bits.size() > 64)
             return std::nullopt;
         uint64_t out = 0;
         for (char c : bits) {
@@ -116,6 +142,8 @@ struct TraceCycle {
 struct Counterexample {
     uint32_t failCycle = 0;
     std::vector<TraceCycle> cycles;
+    bool hasUnknownSignals = false; ///< True if COI witness lifting could not reconstruct pruned signals.
+    std::string warning;            ///< Diagnostic explaining why pruned signals are marked '?'.
 };
 
 struct PropertyResult {
@@ -137,7 +165,7 @@ struct PropertyResult {
     bool proven() const { return status == CheckStatus::Proven; }
 };
 
-struct BmcReport {
+struct CheckReport {
     uint32_t depth = 0;
     Engine engine = Engine::Bmc;
     std::vector<PropertyResult> results;
@@ -149,6 +177,14 @@ struct BmcReport {
     bool hasVacuousProperties() const {
         for (const auto& r : results) {
             if (!r.isCover() && r.vacuous)
+                return true;
+        }
+        return false;
+    }
+
+    bool hasUnknown() const {
+        for (const auto& r : results) {
+            if (r.status == CheckStatus::Unknown)
                 return true;
         }
         return false;

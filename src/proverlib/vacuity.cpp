@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "vacuity.hpp"
 
-#include "cex_extractor.hpp"
 #include "coi.hpp"
-#include "z3_encoder.hpp"
+#include "unrolling_session.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -14,7 +13,9 @@ namespace formalrnm {
 
 VacuityChecker::VacuityChecker(const ir::TransitionSystem& ts) : ts_(ts) {}
 
-std::optional<uint32_t> VacuityChecker::checkAssumptions(uint32_t depth, bool enableCoi) const {
+std::optional<uint32_t> VacuityChecker::checkAssumptions(uint32_t depth, bool enableCoi,
+                                                         uint32_t timeoutMs,
+                                                         uint64_t rlimit) const {
     if (depth == 0 || ts_.assumes().empty())
         return std::nullopt;
 
@@ -25,29 +26,18 @@ std::optional<uint32_t> VacuityChecker::checkAssumptions(uint32_t depth, bool en
         workTs = &coi->pruned;
     }
 
-    // Purely combinational assumption cones repeat identically each cycle.
-    bool hasState = false;
-    for (const auto& sig : workTs->signals) {
-        if (sig.kind == ir::SignalKind::State) {
-            hasState = true;
-            break;
-        }
-    }
-    const uint32_t effectiveDepth = hasState ? depth : std::min(depth, 1u);
-
-    z3::context ctx;
-    z3::solver solver(ctx, z3::solver::simple{});
-    prover::Z3TsEncoder encoder(*workTs, ctx, "a");
+    prover::UnrollingSession session(*workTs, timeoutMs, rlimit, "a");
+    const uint32_t effectiveDepth = session.effectiveDepth(depth);
 
     for (uint32_t t = 0; t < effectiveDepth; ++t) {
-        encoder.assertCycleConstraints(solver, t, /*constrainInit=*/true);
-        if (solver.check() == z3::unsat)
+        session.step(t, /*constrainInit=*/true);
+        if (session.checkConsistent() == z3::unsat)
             return t;
     }
     return std::nullopt;
 }
 
-VacuityReport VacuityChecker::check(const BmcOptions& options) const {
+VacuityReport VacuityChecker::check(const CheckOptions& options) const {
     VacuityReport report;
     report.depth = options.depth;
 
@@ -68,9 +58,10 @@ VacuityReport VacuityChecker::check(const BmcOptions& options) const {
     }
 
     // With COI enabled, check assumptions once and isolate each assertion's trigger
-    // search to its own minimal cone-of-influence so unrelated subsystems stay pruned.
+    // search to its own minimal cone-of-influence (parallelizable via `options.jobs`).
     if (options.enableCoi) {
-        if (auto conflict = checkAssumptions(options.depth, /*enableCoi=*/true)) {
+        if (auto conflict = checkAssumptions(options.depth, /*enableCoi=*/true, options.timeoutMs,
+                                             options.rlimit)) {
             report.assumptionsConsistent = false;
             report.assumeConflictCycle = *conflict;
         }
@@ -78,57 +69,32 @@ VacuityReport VacuityChecker::check(const BmcOptions& options) const {
                                             ? std::min(options.depth, *report.assumeConflictCycle)
                                             : options.depth;
 
-        report.properties.reserve(targets.size());
-        for (const auto* origProp : targets) {
+        report.properties.resize(targets.size());
+        prover::UnrollingSession::runParallel(targets.size(), options.jobs, [&](size_t i) {
+            const auto* origProp = targets[i];
             PropertyVacuity pv;
             pv.name = origProp->name;
             pv.location = origProp->location;
 
-            CoiResult coi = CoiPruner(ts_).prune({origProp->name});
-            const ir::Property* workProp = nullptr;
-            for (const auto* p : coi.pruned.asserts()) {
-                if (p->name == origProp->name) {
-                    workProp = p;
-                    break;
-                }
-            }
-            if (!workProp)
-                throw std::logic_error("COI pruning dropped target assertion: " + origProp->name);
-
-            bool hasState = false;
-            for (const auto& sig : coi.pruned.signals) {
-                if (sig.kind == ir::SignalKind::State) {
-                    hasState = true;
-                    break;
-                }
-            }
-            const uint32_t propDepth = hasState ? effectiveDepth : std::min(effectiveDepth, 1u);
-
-            z3::context ctx;
-            z3::solver solver(ctx, z3::solver::simple{});
-            prover::Z3TsEncoder encoder(coi.pruned, ctx, "v");
-            prover::CounterexampleExtractor extractor(encoder);
+            prover::ScopedPropertyTarget target(ts_, *origProp, /*enableCoi=*/true);
+            prover::UnrollingSession session(*target.ts, options.timeoutMs, options.rlimit, "v");
+            const uint32_t propDepth = session.effectiveDepth(effectiveDepth);
 
             for (uint32_t t = 0; t < propDepth; ++t) {
-                encoder.assertCycleConstraints(solver, t, /*constrainInit=*/true);
-                z3::expr trig = encoder.encodePropertyTrigger(t, *workProp);
-                encoder.flushAux(solver);
-
-                solver.push();
-                solver.add(trig);
-                if (solver.check() == z3::sat) {
-                    Counterexample raw = extractor.extract(solver.get_model(), t);
+                session.step(t, /*constrainInit=*/true);
+                z3::expr trig = session.encoder().encodePropertyTrigger(t, *target.prop);
+                prover::GoalCheckResult chk = session.checkGoal(trig, t, /*extractTrace=*/true);
+                if (chk.status == z3::sat) {
                     pv.triggered = true;
                     pv.firstTriggerCycle = t;
-                    pv.witness = prover::CounterexampleExtractor::lift(raw, ts_, coi);
-                    solver.pop();
+                    pv.witness = target.maybeLift(std::move(*chk.trace), ts_);
                     break;
                 }
-                solver.pop();
+                if (chk.status == z3::unknown)
+                    break;
             }
-
-            report.properties.push_back(std::move(pv));
-        }
+            report.properties[i] = std::move(pv);
+        });
         return report;
     }
 
@@ -142,24 +108,13 @@ VacuityReport VacuityChecker::check(const BmcOptions& options) const {
         pending.push_back(i);
     }
 
-    bool hasState = false;
-    for (const auto& sig : ts_.signals) {
-        if (sig.kind == ir::SignalKind::State) {
-            hasState = true;
-            break;
-        }
-    }
-    const uint32_t effectiveDepth = hasState ? options.depth : std::min(options.depth, 1u);
-
-    z3::context ctx;
-    z3::solver solver(ctx, z3::solver::simple{});
-    prover::Z3TsEncoder encoder(ts_, ctx, "v");
-    prover::CounterexampleExtractor extractor(encoder);
+    prover::UnrollingSession session(ts_, options.timeoutMs, options.rlimit, "v");
+    const uint32_t effectiveDepth = session.effectiveDepth(options.depth);
 
     for (uint32_t t = 0; t < effectiveDepth; ++t) {
-        encoder.assertCycleConstraints(solver, t, /*constrainInit=*/true);
+        session.step(t, /*constrainInit=*/true);
 
-        if (solver.check() == z3::unsat) {
+        if (session.checkConsistent() == z3::unsat) {
             report.assumptionsConsistent = false;
             report.assumeConflictCycle = t;
             break;
@@ -171,19 +126,15 @@ VacuityReport VacuityChecker::check(const BmcOptions& options) const {
         std::vector<size_t> stillPending;
         stillPending.reserve(pending.size());
         for (size_t idx : pending) {
-            z3::expr trig = encoder.encodePropertyTrigger(t, *targets[idx]);
-            encoder.flushAux(solver);
-
-            solver.push();
-            solver.add(trig);
-            if (solver.check() == z3::sat) {
+            z3::expr trig = session.encoder().encodePropertyTrigger(t, *targets[idx]);
+            prover::GoalCheckResult chk = session.checkGoal(trig, t, /*extractTrace=*/true);
+            if (chk.status == z3::sat) {
                 report.properties[idx].triggered = true;
                 report.properties[idx].firstTriggerCycle = t;
-                report.properties[idx].witness = extractor.extract(solver.get_model(), t);
-            } else {
+                report.properties[idx].witness = std::move(chk.trace);
+            } else if (chk.status != z3::unknown) {
                 stillPending.push_back(idx);
             }
-            solver.pop();
         }
         pending = std::move(stillPending);
     }

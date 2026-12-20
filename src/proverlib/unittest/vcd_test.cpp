@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 using namespace formalrnm;
@@ -101,4 +102,106 @@ TEST_CASE("writeVcdFile writes to disk and throws on invalid path", "[vcd]") {
     std::filesystem::remove(outPath, ec);
 
     CHECK_THROWS(writeVcdFile("/nonexistent_dir_formalrnm/out.vcd", ts, cex));
+}
+
+TEST_CASE("writeVcd marks unknown BV as x, omits unknown Real, and emits $comment warning",
+          "[vcd]") {
+    auto ts = makeSampleTs();
+    Counterexample cex;
+    cex.failCycle = 0;
+    cex.hasUnknownSignals = true;
+    cex.warning = "COI counterexample reconstruction failed; pruned signals marked '?'";
+    cex.cycles = {
+        {.cycle = 0,
+         .values = {TraceValue::unknownBV(1), TraceValue::unknownBV(4), TraceValue::unknownReal(),
+                    TraceValue::bv("0")}},
+    };
+
+    std::ostringstream os;
+    writeVcd(os, ts, cex, /*includeMonitors=*/false);
+    const std::string out = os.str();
+
+    CHECK(out.find("$comment COI counterexample reconstruction failed") != std::string::npos);
+    CHECK(out.find("x!\n") != std::string::npos);
+    CHECK(out.find("bxxxx \"\n") != std::string::npos);
+    // Unknown real must NOT fabricate r0 or rnan.
+    CHECK(out.find("r0 ") == std::string::npos);
+    CHECK(out.find("rnan ") == std::string::npos);
+}
+
+TEST_CASE("VcdWriter stress: 200+ signals unique IDs, deep hierarchy scopes, wide 128-bit BV, and delta compression",
+          "[vcd][stress]") {
+    TransitionSystem ts;
+    ts.top = "vcd_stress_top";
+
+    constexpr size_t kNumSigs = 210; // Forces multi-character base-94 VCD IDs (> 94)
+    for (size_t i = 0; i < kNumSigs; ++i) {
+        std::string name = "u_grp" + std::to_string(i / 50) + ".u_leaf" + std::to_string(i % 10) +
+                           ".sig_" + std::to_string(i);
+        Sort s = (i == 0) ? Sort::bv(128) : ((i % 3 == 0) ? Sort::real() : Sort::bv(4));
+        ts.addSignal({.name = name, .sort = s, .kind = SignalKind::Input});
+    }
+
+    Counterexample cex;
+    cex.failCycle = 2;
+    for (uint32_t c = 0; c <= 2; ++c) {
+        TraceCycle row;
+        row.cycle = c;
+        row.values.reserve(kNumSigs);
+        for (size_t i = 0; i < kNumSigs; ++i) {
+            if (i == 0) {
+                std::string bits128(128, (c == 2) ? '1' : '0');
+                row.values.push_back(TraceValue::bv(bits128));
+            } else if (i % 3 == 0) {
+                // Only signal 3 changes across cycles; others stay constant (delta compressed).
+                double v = (i == 3) ? (1.25 * static_cast<double>(c)) : 2.5;
+                row.values.push_back(TraceValue::real(std::to_string(v), v));
+            } else {
+                row.values.push_back(TraceValue::bv("0101"));
+            }
+        }
+        cex.cycles.push_back(std::move(row));
+    }
+
+    std::ostringstream os;
+    writeVcd(os, ts, cex, /*includeMonitors=*/false);
+    const std::string out = os.str();
+
+    // Parse all `$var` declarations: verify 210 unique printable ASCII (33..126) IDs and balanced scopes.
+    std::istringstream is(out);
+    std::string line;
+    std::set<std::string> ids;
+    int scopeDepth = 0;
+    size_t cycle1Changes = 0;
+    bool inCycle1 = false;
+    while (std::getline(is, line)) {
+        if (line.starts_with("$scope "))
+            ++scopeDepth;
+        else if (line.starts_with("$upscope "))
+            --scopeDepth;
+        else if (line.starts_with("$var ")) {
+            std::istringstream ls(line);
+            std::string kw, ty, width, id;
+            ls >> kw >> ty >> width >> id;
+            REQUIRE_FALSE(id.empty());
+            for (unsigned char ch : id) {
+                CHECK(ch >= 33);
+                CHECK(ch <= 126);
+            }
+            CHECK(ids.insert(id).second);
+        } else if (line == "#1") {
+            inCycle1 = true;
+        } else if (line == "#2") {
+            inCycle1 = false;
+        } else if (inCycle1 && !line.empty()) {
+            ++cycle1Changes;
+        }
+    }
+
+    CHECK(scopeDepth == 0);
+    CHECK(ids.size() == kNumSigs);
+    // At cycle 1, ONLY signal 3 changed — all other 209 unchanged signals were delta-compressed!
+    CHECK(cycle1Changes == 1);
+    // 128-bit wide BV change at cycle 2 emitted cleanly.
+    CHECK(out.find("b" + std::string(128, '1') + " !") != std::string::npos);
 }

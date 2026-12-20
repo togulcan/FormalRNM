@@ -4,90 +4,95 @@
 
 #ifdef FORMALRNM_HAS_TCL
 
+#include "session_options.hpp"
+
+#include <charconv>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace formalrnm::tcl {
 
 namespace {
 
-class SetDepthCommand final : public TclCommand {
+uint32_t parseNonNegUint32(std::string_view s, const char* name) {
+    uint64_t val = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || val > 86400000) {
+        throw std::invalid_argument(std::string("invalid value for ") + name + ": '" +
+                                    std::string(s) + "'");
+    }
+    return static_cast<uint32_t>(val);
+}
+
+uint64_t parseNonNegUint64(std::string_view s, const char* name) {
+    uint64_t val = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        throw std::invalid_argument(std::string("invalid value for ") + name + ": '" +
+                                    std::string(s) + "'");
+    }
+    return val;
+}
+
+/// Generic Tcl setter generated directly from `SessionOptionSpec`, preventing
+/// command drift between Tcl, Session, and Python.
+class SessionOptionCommand final : public TclCommand {
 public:
-    std::vector<std::string_view> names() const override { return {"set_depth"}; }
+    explicit SessionOptionCommand(const SessionOptionSpec& spec) : spec_(spec) {}
+
+    std::vector<std::string_view> names() const override {
+        if (spec_.tclAlias.empty())
+            return {spec_.tclCommand};
+        return {spec_.tclCommand, spec_.tclAlias};
+    }
 
     int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
                 TclCommandContext& ctx) override {
-        if (objc != 2)
-            return setError(ip, "usage: set_depth <N>");
-        uint32_t d = parsePositiveUint(objView(objv[1]), "depth");
-        ctx.session.setDepth(d);
-        Tcl_SetObjResult(ip, Tcl_NewIntObj(static_cast<int>(d)));
-        return TCL_OK;
+        if (objc != 2) {
+            return setError(ip, "usage: " + std::string(spec_.tclCommand) + " " +
+                                    std::string(spec_.valueSyntax));
+        }
+        if (spec_.kind == OptionValueKind::Bool) {
+            int flag = 0;
+            if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
+                return TCL_ERROR;
+            spec_.set(ctx.session, flag != 0 ? "1" : "0");
+            Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
+            return TCL_OK;
+        }
+        spec_.set(ctx.session, objView(objv[1]));
+        return setStringResult(ip, spec_.get(ctx.session));
+    }
+
+private:
+    const SessionOptionSpec& spec_;
+};
+
+class SetOptionCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"set_option"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        if (objc != 3)
+            return setError(ip, "usage: set_option <name> <value>");
+        auto name = objView(objv[1]);
+        ctx.session.setOption(name, objView(objv[2]));
+        return setStringResult(ip, ctx.session.getOption(name));
     }
 };
 
-class SetEngineCommand final : public TclCommand {
+class GetOptionCommand final : public TclCommand {
 public:
-    std::vector<std::string_view> names() const override { return {"set_engine"}; }
+    std::vector<std::string_view> names() const override { return {"get_option"}; }
 
     int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
                 TclCommandContext& ctx) override {
         if (objc != 2)
-            return setError(ip, "usage: set_engine <bmc|kinduction>");
-        Engine eng = parseEngineName(objView(objv[1]));
-        ctx.session.setEngine(eng);
-        return setStringResult(ip, toString(eng));
-    }
-};
-
-class SetCoiCommand final : public TclCommand {
-public:
-    std::vector<std::string_view> names() const override { return {"set_coi"}; }
-
-    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
-                TclCommandContext& ctx) override {
-        if (objc != 2)
-            return setError(ip, "usage: set_coi <bool>");
-        int flag = 0;
-        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
-            return TCL_ERROR;
-        ctx.session.setEnableCoi(flag != 0);
-        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
-        return TCL_OK;
-    }
-};
-
-class SetVacuityCommand final : public TclCommand {
-public:
-    std::vector<std::string_view> names() const override { return {"set_vacuity"}; }
-
-    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
-                TclCommandContext& ctx) override {
-        if (objc != 2)
-            return setError(ip, "usage: set_vacuity <bool>");
-        int flag = 0;
-        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
-            return TCL_ERROR;
-        ctx.session.setCheckVacuity(flag != 0);
-        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
-        return TCL_OK;
-    }
-};
-
-class SetStrictVacuityCommand final : public TclCommand {
-public:
-    std::vector<std::string_view> names() const override { return {"set_strict_vacuity"}; }
-
-    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
-                TclCommandContext& ctx) override {
-        if (objc != 2)
-            return setError(ip, "usage: set_strict_vacuity <bool>");
-        int flag = 0;
-        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
-            return TCL_ERROR;
-        ctx.session.setStrictVacuity(flag != 0);
-        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
-        return TCL_OK;
+            return setError(ip, "usage: get_option <name>");
+        return setStringResult(ip, ctx.session.getOption(objView(objv[1])));
     }
 };
 
@@ -118,23 +123,6 @@ public:
     }
 };
 
-class SetShowMonitorsCommand final : public TclCommand {
-public:
-    std::vector<std::string_view> names() const override { return {"set_show_monitors"}; }
-
-    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
-                TclCommandContext& ctx) override {
-        if (objc != 2)
-            return setError(ip, "usage: set_show_monitors <bool>");
-        int flag = 0;
-        if (Tcl_GetBooleanFromObj(ip, objv[1], &flag) != TCL_OK)
-            return TCL_ERROR;
-        ctx.session.setShowMonitors(flag != 0);
-        Tcl_SetObjResult(ip, Tcl_NewBooleanObj(flag));
-        return TCL_OK;
-    }
-};
-
 class ConvertCommand final : public TclCommand {
 public:
     std::vector<std::string_view> names() const override { return {"convert"}; }
@@ -153,13 +141,20 @@ class DumpIrCommand final : public TclCommand {
 public:
     std::vector<std::string_view> names() const override { return {"dump_ir"}; }
 
-    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const /*objv*/[],
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
                 TclCommandContext& ctx) override {
-        if (objc != 1)
-            return setError(ip, "usage: dump_ir");
+        bool doPrint = false;
+        for (int i = 1; i < objc; ++i) {
+            auto arg = objView(objv[i]);
+            if (arg == "-print")
+                doPrint = true;
+            else
+                return setError(ip, "usage: dump_ir [-print]");
+        }
         const auto& ts = ctx.session.convert();
         std::string text = ir::dump(ts);
-        ctx.out << text;
+        if (doPrint)
+            ctx.out << text;
         return setStringResult(ip, text);
     }
 };
@@ -186,7 +181,7 @@ public:
             ctx.out << "[UNSAT] Assumptions conflict at cycle " << *conflict << '\n';
             return setStringResult(ip, "UNSAT");
         }
-        ctx.out << "[OK] Assumptions consistent up to depth " << ctx.session.bmcOptions().depth
+        ctx.out << "[OK] Assumptions consistent up to depth " << ctx.session.checkOptions().depth
                 << '\n';
         return setStringResult(ip, "OK");
     }
@@ -215,7 +210,7 @@ public:
 
         auto report = ctx.session.checkVacuity();
         if (const auto* ts = ctx.session.transitionSystem())
-            ctx.out << formatVacuityReport(*ts, report, ctx.session.bmcOptions().showMonitors);
+            ctx.out << formatVacuityReport(*ts, report, ctx.session.checkOptions().showMonitors);
 
         return setStringResult(ip, report.ok() ? "OK" : "VACUOUS");
     }
@@ -248,6 +243,20 @@ public:
                 ctx.session.setCheckVacuity(false);
             } else if (arg == "-strict_vacuity") {
                 ctx.session.setStrictVacuity(true);
+            } else if (arg == "-no_simple_path") {
+                ctx.session.setSimplePath(false);
+            } else if (arg == "-timeout" || arg == "-timeout_ms") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for " + std::string(arg));
+                ctx.session.setTimeoutMs(parseNonNegUint32(objView(objv[i]), "timeout"));
+            } else if (arg == "-rlimit") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -rlimit");
+                ctx.session.setRlimit(parseNonNegUint64(objView(objv[i]), "rlimit"));
+            } else if (arg == "-jobs") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -jobs");
+                ctx.session.setJobs(parseNonNegUint32(objView(objv[i]), "jobs"));
             } else if (arg == "-vcd") {
                 if (++i >= objc)
                     return setError(ip, "missing value for -vcd");
@@ -255,16 +264,17 @@ public:
             } else if (arg == "-show_monitors") {
                 ctx.session.setShowMonitors(true);
             } else {
-                return setError(ip, "unknown option '" + std::string(arg) +
-                                        "' for prove (expected -depth, -property, -engine, "
-                                        "-no_coi, -no_vacuity, -strict_vacuity, -vcd, "
-                                        "-show_monitors)");
+                return setError(
+                    ip, "unknown option '" + std::string(arg) +
+                            "' for prove (expected -depth, -property, -engine, -no_coi, "
+                            "-no_vacuity, -strict_vacuity, -no_simple_path, -timeout, -rlimit, "
+                            "-jobs, -vcd, -show_monitors)");
             }
         }
 
         const auto& report = ctx.session.prove();
         if (const auto* ts = ctx.session.transitionSystem())
-            ctx.out << formatReport(*ts, report, ctx.session.bmcOptions().showMonitors);
+            ctx.out << formatReport(*ts, report, ctx.session.checkOptions().showMonitors);
 
         if (vcdPath) {
             if (ctx.session.writeVcd(*vcdPath))
@@ -272,15 +282,23 @@ public:
         }
 
         bool onlyCovers = !report.results.empty();
+        bool anyFail = false;
         for (const auto& r : report.results) {
-            if (!r.isCover()) {
+            if (!r.isCover())
                 onlyCovers = false;
-                break;
-            }
+            if (r.status == CheckStatus::Fail)
+                anyFail = true;
         }
-        if (onlyCovers)
+        if (onlyCovers) {
+            if (report.hasUnknown())
+                return setStringResult(ip, "UNKNOWN");
             return setStringResult(ip, report.allPassed() ? "COVERED" : "UNREACHABLE");
+        }
 
+        if (anyFail)
+            return setStringResult(ip, "FAIL");
+        if (report.hasUnknown())
+            return setStringResult(ip, "UNKNOWN");
         if (!report.allPassed())
             return setStringResult(ip, "FAIL");
         if (!report.results.empty() && report.allProven())
@@ -319,14 +337,12 @@ public:
 } // namespace
 
 void registerProverCommands(TclCommandList& cmds) {
-    cmds.push_back(std::make_unique<SetDepthCommand>());
-    cmds.push_back(std::make_unique<SetEngineCommand>());
-    cmds.push_back(std::make_unique<SetCoiCommand>());
-    cmds.push_back(std::make_unique<SetVacuityCommand>());
-    cmds.push_back(std::make_unique<SetStrictVacuityCommand>());
+    for (const auto& spec : sessionOptionSpecs())
+        cmds.push_back(std::make_unique<SessionOptionCommand>(spec));
+    cmds.push_back(std::make_unique<SetOptionCommand>());
+    cmds.push_back(std::make_unique<GetOptionCommand>());
     cmds.push_back(std::make_unique<SelectPropertyCommand>());
     cmds.push_back(std::make_unique<ClearPropertyCommand>());
-    cmds.push_back(std::make_unique<SetShowMonitorsCommand>());
     cmds.push_back(std::make_unique<ConvertCommand>());
     cmds.push_back(std::make_unique<DumpIrCommand>());
     cmds.push_back(std::make_unique<CheckAssumesCommand>());

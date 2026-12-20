@@ -5,20 +5,22 @@
 #include "ast_converter_base.hpp"
 #include "ir.hpp"
 
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace slang::ast {
 class Expression;
 class InstanceSymbol;
 class ProceduralBlockSymbol;
 class Scope;
+class SignalEventControl;
 class Statement;
 class Symbol;
-class TimingControl;
 class Type;
+class VariableSymbol;
 } // namespace slang::ast
 
 namespace formalrnm::frontend {
@@ -36,13 +38,9 @@ public:
     void collectHierarchy(const slang::ast::InstanceSymbol& top);
     void convertHierarchy(const slang::ast::InstanceSymbol& top);
     void resolveNets();
+    void applyVariableInitializers();
 
 private:
-    struct ResetInfo {
-        const slang::ast::Symbol* sym = nullptr;
-        bool activeLow = false;
-    };
-
     void collectInstance(const slang::ast::InstanceSymbol& inst, const std::string& prefix,
                          bool isTop);
     void collectScope(const slang::ast::Scope& scope, const std::string& prefix,
@@ -56,23 +54,24 @@ private:
     void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs);
     void assignContinuousAggregateLhs(const slang::ast::Expression& lhs,
                                       const ConvertContext::LeafValueList& values);
-    void recordContinuousDriver(const slang::ast::Symbol* rootSym, const std::string& basePath,
+    void recordContinuousDriver(const slang::ast::Symbol* rootSym, const AggregatePath& basePath,
                                 const slang::ast::Type& lhsType,
                                 const ConvertContext::LeafValueList& values);
 
     void convertProceduralBlock(const slang::ast::ProceduralBlockSymbol& proc);
     void convertCombinationalBlock(const slang::ast::Statement& body);
-    void convertSequentialBlock(const slang::ast::Statement& body, bool initiallyClocked);
+    void convertSequentialBlock(const slang::ast::Statement& body, bool isAlwaysFF);
     void convertInitialBlock(const slang::ast::Statement& body);
 
-    static std::optional<ResetInfo> detectAsyncReset(const slang::ast::TimingControl& timing);
-    static bool matchesResetCond(const slang::ast::Expression& condExpr,
-                                 const std::optional<ResetInfo>& rstInfo);
-    static const slang::ast::Statement* findResetBranch(const slang::ast::Statement& stmt,
-                                                        const std::optional<ResetInfo>& rstInfo);
+    bool isConfiguredResetEvent(const slang::ast::SignalEventControl& ev) const;
+    bool matchesResetCond(const slang::ast::Expression& condExpr, ir::SignalId targetSigId,
+                          bool activeLow) const;
+    const slang::ast::Statement* findResetBranch(const slang::ast::Statement& stmt,
+                                                 ir::SignalId targetSigId, bool activeLow) const;
 
     ExprConverter& exprConverter_;
     StmtConverter& stmtConverter_;
+    std::vector<const slang::ast::VariableSymbol*> deferredVarInits_;
 };
 
 } // namespace formalrnm::frontend

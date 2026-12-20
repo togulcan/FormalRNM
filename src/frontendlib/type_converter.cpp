@@ -103,7 +103,7 @@ std::optional<ir::Sort> TypeConverter::typeToSort(const slang::ast::Type& ty) {
 
 namespace {
 
-void flattenLeavesImpl(const slang::ast::Type& ty, const std::string& prefix,
+void flattenLeavesImpl(const slang::ast::Type& ty, const AggregatePath& prefix,
                        std::vector<TypeConverter::LeafSpec>& out) {
     const auto& canon = ty.getCanonicalType();
     if (auto sort = TypeConverter::typeToSort(canon)) {
@@ -116,7 +116,7 @@ void flattenLeavesImpl(const slang::ast::Type& ty, const std::string& prefix,
         for (const auto* field : st.fields) {
             if (!field)
                 continue;
-            flattenLeavesImpl(field->getType(), prefix + "." + std::string(field->name), out);
+            flattenLeavesImpl(field->getType(), prefix.withField(std::string(field->name)), out);
         }
         return;
     }
@@ -127,7 +127,7 @@ void flattenLeavesImpl(const slang::ast::Type& ty, const std::string& prefix,
         const int32_t step = range.isDescending() ? -1 : 1;
         int32_t idx = range.left;
         for (uint32_t count = range.width(); count > 0; --count, idx += step) {
-            flattenLeavesImpl(arr.elementType, prefix + "[" + std::to_string(idx) + "]", out);
+            flattenLeavesImpl(arr.elementType, prefix.withIndex(idx), out);
         }
         return;
     }
@@ -158,9 +158,10 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
     const uint32_t w = e->sort.width;
     switch (e->op) {
         case ir::Op::ConstBV: {
+            const auto& b = e->bits();
             uint64_t v = 0;
-            for (size_t i = 0; i < e->bits.size() && i < 64; ++i) {
-                if (e->bits[i])
+            for (size_t i = 0; i < b.size() && i < 64; ++i) {
+                if (b[i])
                     v |= (uint64_t{1} << i);
             }
             return maskWidth(v, w);
@@ -347,9 +348,9 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
         }
         case ir::Op::Extract: {
             auto a = evalConstBits(e->args[0]);
-            if (!a || e->lo >= 64)
+            if (!a || e->lo() >= 64)
                 return std::nullopt;
-            return maskWidth(*a >> e->lo, e->hi - e->lo + 1);
+            return maskWidth(*a >> e->lo(), e->hi() - e->lo() + 1);
         }
         case ir::Op::Concat: {
             uint64_t res = 0;
@@ -374,15 +375,15 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
 
 std::vector<TypeConverter::LeafSpec> TypeConverter::flattenLeaves(const slang::ast::Type& ty) {
     std::vector<LeafSpec> out;
-    flattenLeavesImpl(ty, "", out);
+    flattenLeavesImpl(ty, {}, out);
     return out;
 }
 
 namespace {
 
 void flattenConstantImpl(const slang::ast::Type& ty, const slang::ConstantValue& cv,
-                         const std::string& prefix,
-                         std::vector<std::pair<std::string, ir::ExprPtr>>& out) {
+                         const AggregatePath& prefix,
+                         std::vector<std::pair<AggregatePath, ir::ExprPtr>>& out) {
     const auto& canon = ty.getCanonicalType();
     if (auto sort = TypeConverter::typeToSort(canon)) {
         out.emplace_back(prefix,
@@ -402,7 +403,7 @@ void flattenConstantImpl(const slang::ast::Type& ty, const slang::ConstantValue&
             if (!st.fields[i])
                 continue;
             flattenConstantImpl(st.fields[i]->getType(), elems[i],
-                                prefix + "." + std::string(st.fields[i]->name), out);
+                                prefix.withField(std::string(st.fields[i]->name)), out);
         }
         return;
     }
@@ -415,8 +416,7 @@ void flattenConstantImpl(const slang::ast::Type& ty, const slang::ConstantValue&
         const int32_t step = range.isDescending() ? -1 : 1;
         int32_t idx = range.left;
         for (size_t i = 0; i < elems.size(); ++i, idx += step) {
-            flattenConstantImpl(arr.elementType, elems[i], prefix + "[" + std::to_string(idx) + "]",
-                                out);
+            flattenConstantImpl(arr.elementType, elems[i], prefix.withIndex(idx), out);
         }
         return;
     }
@@ -426,10 +426,10 @@ void flattenConstantImpl(const slang::ast::Type& ty, const slang::ConstantValue&
 
 } // namespace
 
-std::vector<std::pair<std::string, ir::ExprPtr>> TypeConverter::flattenConstant(
+std::vector<std::pair<AggregatePath, ir::ExprPtr>> TypeConverter::flattenConstant(
     const slang::ast::Type& ty, const slang::ConstantValue& cv) {
-    std::vector<std::pair<std::string, ir::ExprPtr>> out;
-    flattenConstantImpl(ty, cv, "", out);
+    std::vector<std::pair<AggregatePath, ir::ExprPtr>> out;
+    flattenConstantImpl(ty, cv, {}, out);
     return out;
 }
 
@@ -486,11 +486,19 @@ ir::ExprPtr TypeConverter::replaceSlice(const ir::ExprPtr& base, uint32_t totalW
         return coerceSort(val, base->sort);
 
     std::vector<ir::ExprPtr> parts;
+    auto pushFlat = [&](const ir::ExprPtr& part) {
+        if (part->op == ir::Op::Concat) {
+            for (const auto& sub : part->args)
+                parts.push_back(sub);
+        } else {
+            parts.push_back(part);
+        }
+    };
     if (hi + 1 < totalW)
-        parts.push_back(ir::mkExtract(base, totalW - 1, hi + 1));
-    parts.push_back(val);
+        pushFlat(ir::mkExtract(base, totalW - 1, hi + 1));
+    pushFlat(val);
     if (lo > 0)
-        parts.push_back(ir::mkExtract(base, lo - 1, 0));
+        pushFlat(ir::mkExtract(base, lo - 1, 0));
 
     return ir::mkExpr(ir::Op::Concat, ir::Sort::bv(totalW, base->sort.isSigned), std::move(parts));
 }

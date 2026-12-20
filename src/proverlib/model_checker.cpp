@@ -17,12 +17,12 @@ std::unique_ptr<ModelChecker> ModelChecker::create(Engine engine) {
     throw std::invalid_argument("unknown verification engine");
 }
 
-BmcReport check(const ir::TransitionSystem& ts, const BmcOptions& options) {
+CheckReport check(const ir::TransitionSystem& ts, const CheckOptions& options) {
     return ModelChecker::create(options.engine)->check(ts, options);
 }
 
-BmcReport proveKInduction(const ir::TransitionSystem& ts, const BmcOptions& options) {
-    BmcOptions opts = options;
+CheckReport proveKInduction(const ir::TransitionSystem& ts, const CheckOptions& options) {
+    CheckOptions opts = options;
     opts.engine = Engine::KInduction;
     return check(ts, opts);
 }

@@ -31,11 +31,14 @@ void bindProverTypes(nb::module_& m) {
     nb::class_<TraceValue>(m, "TraceValue")
         .def_static("bv", &TraceValue::bv, nb::arg("bits"))
         .def_static("real", &TraceValue::real, nb::arg("rational"), nb::arg("approx"))
+        .def_static("unknown_bv", &TraceValue::unknownBV, nb::arg("width"))
+        .def_static("unknown_real", &TraceValue::unknownReal)
         .def_ro("bits", &TraceValue::bits)
         .def_ro("rational", &TraceValue::rational)
         .def_ro("approx", &TraceValue::approx)
         .def_prop_ro("is_real", &TraceValue::isReal)
         .def_prop_ro("is_bv", &TraceValue::isBV)
+        .def_prop_ro("is_unknown", &TraceValue::isUnknown)
         .def("as_uint", &TraceValue::asUint64)
         .def("__str__", &TraceValue::str)
         .def("__repr__", [](const TraceValue& v) { return "TraceValue(" + v.str() + ")"; });
@@ -56,6 +59,8 @@ void bindProverTypes(nb::module_& m) {
              nb::arg("cycles"))
         .def_rw("fail_cycle", &Counterexample::failCycle)
         .def_rw("cycles", &Counterexample::cycles)
+        .def_ro("has_unknown_signals", &Counterexample::hasUnknownSignals)
+        .def_ro("warning", &Counterexample::warning)
         .def("__len__", [](const Counterexample& c) { return c.cycles.size(); })
         .def("__repr__", [](const Counterexample& c) {
             return "Counterexample(fail_cycle=" + std::to_string(c.failCycle) + ", len=" +
@@ -94,20 +99,21 @@ void bindProverTypes(nb::module_& m) {
         .def_prop_ro("has_vacuous_properties", &VacuityReport::hasVacuousProperties)
         .def_prop_ro("ok", &VacuityReport::ok);
 
-    nb::class_<BmcReport>(m, "BmcReport")
-        .def_ro("depth", &BmcReport::depth)
-        .def_ro("engine", &BmcReport::engine)
-        .def_ro("results", &BmcReport::results)
-        .def_ro("assumptions_consistent", &BmcReport::assumptionsConsistent)
-        .def_ro("assume_conflict_cycle", &BmcReport::assumeConflictCycle)
-        .def_ro("strict_vacuity", &BmcReport::strictVacuity)
-        .def_ro("warnings", &BmcReport::warnings)
-        .def_prop_ro("has_vacuous_properties", &BmcReport::hasVacuousProperties)
-        .def_prop_ro("all_passed", &BmcReport::allPassed)
-        .def_prop_ro("all_proven", &BmcReport::allProven)
-        .def("__len__", [](const BmcReport& r) { return r.results.size(); })
+    nb::class_<CheckReport>(m, "CheckReport")
+        .def_ro("depth", &CheckReport::depth)
+        .def_ro("engine", &CheckReport::engine)
+        .def_ro("results", &CheckReport::results)
+        .def_ro("assumptions_consistent", &CheckReport::assumptionsConsistent)
+        .def_ro("assume_conflict_cycle", &CheckReport::assumeConflictCycle)
+        .def_ro("strict_vacuity", &CheckReport::strictVacuity)
+        .def_ro("warnings", &CheckReport::warnings)
+        .def_prop_ro("has_vacuous_properties", &CheckReport::hasVacuousProperties)
+        .def_prop_ro("has_unknown", &CheckReport::hasUnknown)
+        .def_prop_ro("all_passed", &CheckReport::allPassed)
+        .def_prop_ro("all_proven", &CheckReport::allProven)
+        .def("__len__", [](const CheckReport& r) { return r.results.size(); })
         .def("__getitem__",
-             [](const BmcReport& r, const std::string& name) -> const PropertyResult& {
+             [](const CheckReport& r, const std::string& name) -> const PropertyResult& {
                  for (const auto& res : r.results) {
                      if (res.name == name)
                          return res;
@@ -116,15 +122,15 @@ void bindProverTypes(nb::module_& m) {
              },
              nb::rv_policy::reference_internal)
         .def("__contains__",
-             [](const BmcReport& r, const std::string& name) {
+             [](const CheckReport& r, const std::string& name) {
                  for (const auto& res : r.results) {
                      if (res.name == name)
                          return true;
                  }
                  return false;
              })
-        .def("__repr__", [](const BmcReport& r) {
-            return "BmcReport(depth=" + std::to_string(r.depth) + ", properties=" +
+        .def("__repr__", [](const CheckReport& r) {
+            return "CheckReport(depth=" + std::to_string(r.depth) + ", properties=" +
                    std::to_string(r.results.size()) +
                    ", all_passed=" + (r.allPassed() ? "True" : "False") + ")";
         });

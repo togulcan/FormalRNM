@@ -4,8 +4,11 @@
 
 #ifdef FORMALRNM_HAS_TCL
 
+#include "session_options.hpp"
+
 #include <slang/ast/symbols/InstanceSymbols.h>
 
+#include <iomanip>
 #include <string>
 
 namespace formalrnm::tcl {
@@ -14,8 +17,10 @@ namespace {
 
 void printTclHelp(std::ostream& out) {
     out << "FormalRNM Tcl commands:\n"
-        << "  read [-define M[=V]]... [-incdir DIR]... <file.sv>...\n"
-        << "      Stage SystemVerilog sources (aliases: read_sv, analyze)\n"
+        << "  (all commands are also available under ::frnm::*)\n"
+        << "  read_sv [-define M[=V]]... [-incdir DIR]... <file.sv>...\n"
+        << "      Stage SystemVerilog sources (aliases: analyze, frnm::read; bare `read`\n"
+        << "      forwards open Tcl channels and `-nonewline` to `::tcl::read`)\n"
         << "  elaborate [-top MODULE] [-param NAME=VALUE]...\n"
         << "      Elaborate staged sources with -DFORMAL (returns top module name)\n"
         << "  set_top <module>          Select top-level module\n"
@@ -23,22 +28,26 @@ void printTclHelp(std::ostream& out) {
         << "  clear_params              Clear parameter overrides\n"
         << "  add_define <M[=V]>        Add preprocessor macro\n"
         << "  add_include <dir>         Add include search directory\n"
-        << "  set_depth <N>             Set BMC unrolling depth / max k (preserves elaboration)\n"
-        << "  set_engine <bmc|kinduction> Select verification engine\n"
-        << "  set_coi <bool>            Enable/disable Cone-of-Influence pruning\n"
-        << "  set_vacuity <bool>        Enable/disable vacuity & assume sanity checks\n"
-        << "  set_strict_vacuity <bool> Fail prove on inconsistent assumes / vacuous asserts\n"
+        << "  set_reset <sig> [-active_low|-active_high] | -none\n"
+        << "      Override reset signal (or -none to disable async-reset auto-inference)\n"
+        << "  clear_reset               Restore default structural async-reset auto-inference\n";
+    for (const auto& spec : sessionOptionSpecs()) {
+        std::string lhs = "  " + std::string(spec.tclCommand) + " " + std::string(spec.valueSyntax);
+        out << std::left << std::setw(28) << lhs << spec.description << '\n';
+    }
+    out << "  set_option <name> <val>   Set a named session option\n"
+        << "  get_option <name>         Query a named session option\n"
         << "  select_property <name>    Restrict prove to one assert/cover property\n"
         << "  clear_property            Prove all assert/cover properties\n"
-        << "  set_show_monitors <bool>  Include internal monitors in traces/VCD\n"
         << "  convert                   Convert elaborated AST into IR (returns signal count)\n"
-        << "  dump_ir                   Print and return the converted IR\n"
+        << "  dump_ir [-print]          Return the converted IR string (-print also writes stdout)\n"
         << "  check_assumes [-depth N]  Check assumption consistency (returns OK or UNSAT)\n"
         << "  check_vacuity [-depth N] [-property P]\n"
         << "      Check assumption consistency and assertion trigger reachability\n"
         << "  prove [-depth N] [-property P] [-engine E] [-no_coi] [-no_vacuity]\n"
-        << "        [-strict_vacuity] [-vcd FILE] [-show_monitors]\n"
-        << "      Run verification (returns PROVEN, PASS, FAIL, COVERED, or UNREACHABLE)\n"
+        << "        [-strict_vacuity] [-no_simple_path] [-timeout MS] [-rlimit N]\n"
+        << "        [-jobs N] [-vcd FILE] [-show_monitors]\n"
+        << "      Run verification (returns PROVEN, PASS, FAIL, COVERED, UNREACHABLE, or UNKNOWN)\n"
         << "  write_vcd <path> [-property P]\n"
         << "      Write counterexample trace to VCD (returns 1 if written, 0 otherwise)\n"
         << "  get_state                 Return session state (empty|elaborated|converted|proved)\n"

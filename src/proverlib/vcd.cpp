@@ -54,6 +54,13 @@ void VcdWriter::emitScope(std::ostream& os, const std::string& name, const Scope
 
 std::string VcdWriter::formatValue(const TraceValue& val, const ir::Sort& sort,
                                    const std::string& idCode) {
+    if (val.isUnknown()) {
+        if (sort.isReal() || val.isReal())
+            return {}; // IEEE 1364 VCD has no unknown literal for real; omit rather than lie.
+        if (sort.width == 1)
+            return "x" + idCode;
+        return "b" + std::string(sort.width, 'x') + " " + idCode;
+    }
     if (sort.isReal() || val.isReal()) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.16g", val.approx);
@@ -68,6 +75,13 @@ std::string VcdWriter::formatValue(const TraceValue& val, const ir::Sort& sort,
 void VcdWriter::write(std::ostream& os, const Counterexample& cex) const {
     os << "$version FormalRNM $end\n";
     os << "$timescale 1ns $end\n";
+    if (cex.hasUnknownSignals) {
+        os << "$comment "
+           << (cex.warning.empty()
+                   ? "Some COI-pruned signals could not be reconstructed and are marked unknown"
+                   : cex.warning)
+           << " $end\n";
+    }
 
     ScopeNode root;
     std::vector<VcdVarEntry> active;
@@ -98,6 +112,8 @@ void VcdWriter::write(std::ostream& os, const Counterexample& cex) const {
             if (v.sigId >= row.values.size())
                 continue;
             std::string formatted = formatValue(row.values[v.sigId], v.sort, v.idCode);
+            if (formatted.empty())
+                continue;
             if (ci == 0 || formatted != prevFormatted[i]) {
                 os << formatted << '\n';
                 prevFormatted[i] = std::move(formatted);

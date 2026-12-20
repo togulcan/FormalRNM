@@ -31,14 +31,14 @@ TEST_CASE("Session staged read -> elaborate lifecycle and cache invalidation", "
         .setShowMonitors(true);
     CHECK(s.state() == Session::State::Elaborated);
     CHECK(s.design() != nullptr);
-    CHECK(s.bmcOptions().depth == 20);
-    CHECK(s.bmcOptions().engine == Engine::KInduction);
-    CHECK(s.bmcOptions().enableCoi == false);
-    CHECK(s.bmcOptions().property == "p_reset_when_low");
-    CHECK(s.bmcOptions().showMonitors == true);
+    CHECK(s.checkOptions().depth == 20);
+    CHECK(s.checkOptions().engine == Engine::KInduction);
+    CHECK(s.checkOptions().enableCoi == false);
+    CHECK(s.checkOptions().property == "p_reset_when_low");
+    CHECK(s.checkOptions().showMonitors == true);
 
     s.clearPropertySelection();
-    CHECK_FALSE(s.bmcOptions().property.has_value());
+    CHECK_FALSE(s.checkOptions().property.has_value());
     CHECK(s.state() == Session::State::Elaborated);
 
     // Modifying frontend inputs must invalidate elaboration.
@@ -61,7 +61,7 @@ TEST_CASE("Session staged read -> elaborate lifecycle and cache invalidation", "
     s.reset();
     CHECK(s.state() == Session::State::Empty);
     CHECK(s.frontendOptions().files.empty());
-    CHECK(s.bmcOptions().depth == 10);
+    CHECK(s.checkOptions().depth == 10);
 }
 
 TEST_CASE("Session::elaborate reports diagnostics on failure", "[session]") {
@@ -114,11 +114,11 @@ TEST_CASE("parseJobToml parses full and minimal configs with path resolution", "
         CHECK(job.frontend.params.at("V_OFFSET") == "0.03");
         CHECK(job.frontend.params.at("WIDTH") == "8");
 
-        CHECK(job.bmc.depth == 25);
-        CHECK(job.bmc.engine == Engine::KInduction);
-        CHECK(job.bmc.enableCoi == false);
-        CHECK(job.bmc.property == "p_safe");
-        CHECK(job.bmc.showMonitors == true);
+        CHECK(job.check.depth == 25);
+        CHECK(job.check.engine == Engine::KInduction);
+        CHECK(job.check.enableCoi == false);
+        CHECK(job.check.property == "p_safe");
+        CHECK(job.check.showMonitors == true);
 
         CHECK(job.vcdPath == "/proj/jobs/waves/cex.vcd");
         CHECK(job.dumpIr == true);
@@ -132,9 +132,9 @@ TEST_CASE("parseJobToml parses full and minimal configs with path resolution", "
         auto job = parseJobToml(toml);
         CHECK(job.frontend.files == std::vector<std::string>{"only.sv"});
         CHECK_FALSE(job.frontend.top.has_value());
-        CHECK(job.bmc.depth == 10);
-        CHECK_FALSE(job.bmc.property.has_value());
-        CHECK(job.bmc.showMonitors == false);
+        CHECK(job.check.depth == 10);
+        CHECK_FALSE(job.check.property.has_value());
+        CHECK(job.check.showMonitors == false);
         CHECK_FALSE(job.vcdPath.has_value());
         CHECK(job.dumpIr == false);
     }
@@ -203,8 +203,8 @@ engine = "kinduction"
 depth = 4
 )",
                                           FORMALRNM_EXAMPLES_DIR);
-    CHECK(job.bmc.engine == Engine::KInduction);
-    CHECK(job.bmc.depth == 4);
+    CHECK(job.check.engine == Engine::KInduction);
+    CHECK(job.check.depth == 4);
 
     auto elabRes = FrontendDriver(job.frontend).elaborate();
     REQUIRE(elabRes.ok());
@@ -221,8 +221,8 @@ vacuity = false
 strict_vacuity = true
 )",
                                              FORMALRNM_EXAMPLES_DIR);
-    CHECK_FALSE(vacJob.bmc.checkVacuity);
-    CHECK(vacJob.bmc.strictVacuity);
+    CHECK_FALSE(vacJob.check.checkVacuity);
+    CHECK(vacJob.check.strictVacuity);
 
     Session vs;
     vs.read(FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv").setTop("uvlo_monitor").setDepth(8);
@@ -289,4 +289,122 @@ TEST_CASE("Session cover witness VCD export and contradictory assume checks", "[
     CHECK(s.writeVcd(vcdPath.string(), "c_uvlo_trips"));
     CHECK(std::filesystem::exists(vcdPath));
     std::filesystem::remove(vcdPath, ec);
+}
+
+TEST_CASE("Session and TOML support explicit reset configuration without re-elaborating",
+          "[session][toml][reset]") {
+    auto job = JobConfigLoader::parseToml(R"(
+[design]
+files = ["ldo_regulator.sv"]
+top = "ldo_regulator"
+reset = "rst_n"
+reset_active_low = true
+[bmc]
+engine = "kinduction"
+depth = 5
+property = "p_vout_bounded_high"
+)",
+                                          FORMALRNM_EXAMPLES_DIR);
+    REQUIRE(job.convert.reset.has_value());
+    CHECK(job.convert.reset->signal == "rst_n");
+    CHECK(job.convert.reset->activeLow == true);
+
+    // reset_active_low without reset must fail validation.
+    CHECK_THROWS(JobConfigLoader::parseToml(R"(
+[design]
+files = ["ldo_regulator.sv"]
+reset_active_low = false
+)",
+                                            FORMALRNM_EXAMPLES_DIR));
+
+    Session s;
+    s.applyJob(job);
+    REQUIRE(s.elaborate());
+    const Design* designPtr = s.design();
+    CHECK(s.prove().allProven());
+
+    // disableReset() preserves elaboration, invalidates conversion, and leaves vout unconstrained.
+    s.disableReset();
+    CHECK(s.state() == Session::State::Elaborated);
+    CHECK(s.design() == designPtr);
+    CHECK_FALSE(s.convertOptions().autoAsyncReset);
+    CHECK_FALSE(s.prove().allPassed());
+
+    // clearReset() restores structural async-reset auto-inference without re-elaborating.
+    s.clearReset();
+    CHECK(s.state() == Session::State::Elaborated);
+    CHECK(s.design() == designPtr);
+    CHECK(s.convertOptions().autoAsyncReset);
+    CHECK(s.prove().allProven());
+
+    // TOML `reset = "none"` disables auto-inference cleanly.
+    auto noRstJob = JobConfigLoader::parseToml(R"(
+[design]
+files = ["ldo_regulator.sv"]
+reset = "none"
+)",
+                                               FORMALRNM_EXAMPLES_DIR);
+    CHECK_FALSE(noRstJob.convert.reset.has_value());
+    CHECK_FALSE(noRstJob.convert.autoAsyncReset);
+}
+
+TEST_CASE("Unified SessionOptionRegistry and [check] TOML section handle Wave 2 options",
+          "[session][toml][options]") {
+    auto job = JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+top = "uvlo_monitor"
+reset = "rst_n"
+max_loop_iterations = 512
+max_inline_depth = 32
+
+[check]
+depth = 12
+engine = "kinduction"
+simple_path = false
+timeout_ms = 5000
+rlimit = 250000
+jobs = 4
+)",
+                                          FORMALRNM_EXAMPLES_DIR);
+
+    CHECK(job.convert.maxLoopIterations == 512);
+    CHECK(job.convert.maxInlineDepth == 32);
+    CHECK(job.check.depth == 12);
+    CHECK(job.check.engine == Engine::KInduction);
+    CHECK(job.check.simplePath == false);
+    CHECK(job.check.timeoutMs == 5000);
+    CHECK(job.check.rlimit == 250000);
+    CHECK(job.check.jobs == 4);
+
+    // Defining both [check] and [bmc] must be rejected.
+    CHECK_THROWS(JobConfigLoader::parseToml(R"(
+[design]
+files = ["uvlo_monitor.sv"]
+[check]
+depth = 5
+[bmc]
+depth = 10
+)",
+                                            FORMALRNM_EXAMPLES_DIR));
+
+    Session s;
+    s.applyJob(job);
+    CHECK(s.getOption("depth") == "12");
+    CHECK(s.getOption("engine") == "kinduction");
+    CHECK(s.getOption("simple_path") == "0");
+    CHECK(s.getOption("timeout_ms") == "5000");
+    CHECK(s.getOption("rlimit") == "250000");
+    CHECK(s.getOption("jobs") == "4");
+    CHECK(s.getOption("max_loop_iterations") == "512");
+    CHECK(s.getOption("max_inline_depth") == "32");
+
+    s.setOption("timeout_ms", "1000").setOption("jobs", "2").setOption("simple_path", "true");
+    CHECK(s.checkOptions().timeoutMs == 1000);
+    CHECK(s.checkOptions().jobs == 2);
+    CHECK(s.checkOptions().simplePath == true);
+
+    CHECK_THROWS_AS(s.setOption("nonexistent_opt", "1"), std::invalid_argument);
+    CHECK_THROWS_AS(s.getOption("nonexistent_opt"), std::invalid_argument);
+    CHECK(sessionOptionSpecs().size() >= 12);
 }

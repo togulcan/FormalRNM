@@ -2,6 +2,7 @@
 // Internal helpers converting slang values/types into FormalRNM IR primitives.
 #pragma once
 
+#include "aggregate_path.hpp"
 #include "ir.hpp"
 
 #include <cstdint>
@@ -22,7 +23,7 @@ namespace formalrnm::frontend {
 class TypeConverter {
 public:
     struct LeafSpec {
-        std::string suffix; ///< "" for scalars; ".V", "[0]", "[0].V", etc. for aggregates.
+        AggregatePath suffix; ///< Empty for scalars; structured field/index steps for aggregates.
         ir::Sort sort;
     };
 
@@ -39,7 +40,7 @@ public:
 
     /// Flattens a compile-time constant value (scalar, unpacked struct, or fixed-size unpacked
     /// array) into `(suffix, ir::ExprPtr)` leaves matching `flattenLeaves(ty)`.
-    static std::vector<std::pair<std::string, ir::ExprPtr>> flattenConstant(
+    static std::vector<std::pair<AggregatePath, ir::ExprPtr>> flattenConstant(
         const slang::ast::Type& ty, const slang::ConstantValue& cv);
 
     /// Attempts to constant-fold a pure bit-vector / boolean IR expression into a 64-bit integer.

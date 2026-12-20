@@ -33,10 +33,21 @@ struct CliCommand {
     std::optional<bool> overrideEnableCoi;
     std::optional<bool> overrideCheckVacuity;
     std::optional<bool> overrideStrictVacuity;
+    std::optional<bool> overrideSimplePath;
+    std::optional<uint32_t> overrideTimeoutMs;
+    std::optional<uint64_t> overrideRlimit;
+    std::optional<uint32_t> overrideJobs;
+    std::optional<uint32_t> overrideMaxLoopIterations;
+    std::optional<uint32_t> overrideMaxInlineDepth;
     std::optional<std::string> overrideProperty;
     std::optional<std::string> overrideVcd;
     std::optional<bool> overrideDumpIr;
     std::optional<bool> overrideShowMonitors;
+    std::optional<std::string> overrideReset;
+    std::optional<bool> overrideResetActiveLow;
+    std::optional<bool> overrideNoReset;
+    std::optional<bool> pendingResetActiveLow;
+    bool pendingNoReset = false;
 };
 
 class CliParser {
@@ -54,6 +65,8 @@ private:
 
     static Engine parseEngine(std::string_view val);
     static uint32_t parsePositiveUint(std::string_view s, const char* flagName);
+    static uint32_t parseNonNegUint32(std::string_view s, const char* flagName, uint32_t maxVal);
+    static uint64_t parseNonNegUint64(std::string_view s, const char* flagName);
     static std::string requireValue(int argc, const char* const* argv, int& i,
                                     std::string_view flag);
 };

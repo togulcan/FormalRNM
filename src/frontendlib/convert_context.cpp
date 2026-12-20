@@ -7,6 +7,8 @@
 
 #include <slang/ast/EvalContext.h>
 #include <slang/ast/Expression.h>
+#include <slang/ast/TimingControl.h>
+#include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/expressions/SelectExpressions.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
 #include <slang/ast/types/Type.h>
@@ -22,9 +24,88 @@ namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
 
-ConvertContext::ConvertContext(Design& design) :
-    design_(design), sm_(design.driver().sourceManager) {
+ConvertContext::ConvertContext(Design& design, ConvertOptions options) :
+    design_(design), sm_(design.driver().sourceManager), options_(std::move(options)) {
     ts_.top = std::string(design_.top().name);
+}
+
+void ConvertContext::configureReset() {
+    if (!options_.reset)
+        return;
+    const std::string& name = options_.reset->signal;
+    auto id = ts_.find(name);
+    if (!id) {
+        throw ConvertError("configured reset signal '" + name + "' not found in top module '" +
+                           ts_.top + "'");
+    }
+    const auto& sig = ts_.signals[*id];
+    if (!sig.sort.isBV() || sig.sort.width != 1) {
+        throw ConvertError("configured reset signal '" + name + "' must be a 1-bit signal (got " +
+                           sig.sort.str() + ")");
+    }
+    resetSigId_ = *id;
+}
+
+ir::SignalId ConvertContext::resolveWireAlias(ir::SignalId id) const {
+    for (uint32_t hop = 0; hop < 64 && id < ts_.signals.size(); ++hop) {
+        const auto& sig = ts_.signals[id];
+        if (sig.kind != ir::SignalKind::Wire || !sig.def || sig.def->op != ir::Op::Var)
+            break;
+        if (sig.def->var() == id)
+            break;
+        id = sig.def->var();
+    }
+    return id;
+}
+
+void ConvertContext::validateClockEvent(const ast::SignalEventControl& ev) {
+    if (ev.iffCondition)
+        throw ConvertError("gated clock events (`iff`) are not supported");
+    if (ev.edge == ast::EdgeKind::None) {
+        throw ConvertError("event-driven / level-sensitive `@(...)` controls are not supported "
+                           "(use `always_comb` or `always @*` for combinational logic)");
+    }
+    if (ev.edge == ast::EdgeKind::NegEdge) {
+        throw ConvertError(
+            "negedge clocks are not supported; FormalRNM models a single posedge clock");
+    }
+    if (ev.edge != ast::EdgeKind::PosEdge) {
+        throw ConvertError(
+            "unsupported clock edge kind; FormalRNM models a single posedge clock");
+    }
+
+    const ast::Expression* expr = &ev.expr;
+    const auto* nv = expr->as_if<ast::ValueExpressionBase>();
+    if (!nv)
+        throw ConvertError("clock event must reference a named 1-bit clock signal");
+
+    auto id = findSignal(&nv->symbol);
+    if (!id)
+        throw ConvertError("unknown clock signal: " + std::string(nv->symbol.name));
+
+    ir::SignalId canonId = resolveWireAlias(*id);
+    if (!clockSigId_) {
+        clockSigId_ = canonId;
+    } else if (*clockSigId_ != canonId) {
+        throw ConvertError("multiple clocks are not supported ('" + ts_.signals[*clockSigId_].name +
+                           "' vs '" + ts_.signals[canonId].name + "')");
+    }
+}
+
+void ConvertContext::validateClockEvent(const ast::TimingControl& timing) {
+    if (timing.kind == ast::TimingControlKind::SignalEvent) {
+        validateClockEvent(timing.as<ast::SignalEventControl>());
+        return;
+    }
+    if (timing.kind == ast::TimingControlKind::EventList) {
+        const auto& list = timing.as<ast::EventListControl>();
+        if (list.events.size() == 1 && list.events[0] &&
+            list.events[0]->kind == ast::TimingControlKind::SignalEvent) {
+            validateClockEvent(list.events[0]->as<ast::SignalEventControl>());
+            return;
+        }
+    }
+    throw ConvertError("unsupported clocking event (expected a single `@(posedge <clk>)`)");
 }
 
 const ast::InstanceSymbol& ConvertContext::topInstance() const {
@@ -94,7 +175,7 @@ ir::SignalId ConvertContext::registerSignal(EnvKey key, ir::Signal sig) {
 }
 
 ir::SignalId ConvertContext::registerSignal(const ast::Symbol* sym, ir::Signal sig) {
-    return registerSignal(EnvKey{sym, ""}, std::move(sig));
+    return registerSignal(EnvKey{sym, {}}, std::move(sig));
 }
 
 std::optional<ir::SignalId> ConvertContext::findSignal(const EnvKey& key) const {
@@ -104,21 +185,27 @@ std::optional<ir::SignalId> ConvertContext::findSignal(const EnvKey& key) const 
 }
 
 std::optional<ir::SignalId> ConvertContext::findSignal(const ast::Symbol* sym) const {
-    return findSignal(EnvKey{sym, ""});
+    return findSignal(EnvKey{sym, {}});
 }
 
 ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blockingEnv,
-                                       const std::string& path) const {
+                                       const AggregatePath& path) const {
     EnvKey key{&sym, path};
     if (auto it = blockingEnv.find(key); it != blockingEnv.end())
         return it->second;
     if (auto it = symToSig_.find(key); it != symToSig_.end())
         return ts_.ref(it->second);
-    throw ConvertError("reference to unknown symbol: " + std::string(sym.name) + path);
+    throw ConvertError("reference to unknown symbol: " + std::string(sym.name) + path.str());
 }
 
 void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs) {
     auto& sig = ts_.signals[id];
+    if (sig.kind == ir::SignalKind::State) {
+        throw ConvertError("signal '" + sig.name +
+                           "' is driven by both sequential and combinational logic");
+    }
+    if (sig.kind == ir::SignalKind::Wire && sig.def != nullptr)
+        throw ConvertError("multiple drivers on combinational signal '" + sig.name + "'");
     sig.kind = ir::SignalKind::Wire;
     sig.def = TypeConverter::coerceSort(rhs, sig.sort);
 }
@@ -126,6 +213,22 @@ void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs) {
 void ConvertContext::bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo,
                                          const ir::ExprPtr& rhs) {
     auto& sig = ts_.signals[id];
+    if (sig.kind == ir::SignalKind::State) {
+        throw ConvertError("signal '" + sig.name +
+                           "' is driven by both sequential and combinational logic");
+    }
+    if (sig.kind == ir::SignalKind::Wire && sig.def != nullptr && !drivenSlices_.contains(id))
+        throw ConvertError("multiple drivers on combinational signal '" + sig.name + "'");
+    auto& mask = drivenSlices_[id];
+    if (mask.empty())
+        mask.assign(sig.sort.width, false);
+    for (uint32_t b = lo; b <= hi && b < mask.size(); ++b) {
+        if (mask[b]) {
+            throw ConvertError("multiple drivers on overlapping bit slice [" + std::to_string(hi) +
+                               ":" + std::to_string(lo) + "] of signal '" + sig.name + "'");
+        }
+        mask[b] = true;
+    }
     sig.kind = ir::SignalKind::Wire;
     ir::ExprPtr base = sig.def ? sig.def : TypeConverter::defaultZero(sig.sort);
     sig.def = TypeConverter::replaceSlice(base, sig.sort.width, hi, lo, rhs);
@@ -133,12 +236,24 @@ void ConvertContext::bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t 
 
 void ConvertContext::bindStateInit(ir::SignalId id, const ir::ExprPtr& val) {
     auto& sig = ts_.signals[id];
+    if (sig.kind == ir::SignalKind::Wire) {
+        throw ConvertError("cannot assign initial state to combinational signal '" + sig.name +
+                           "'");
+    }
+    if (sig.kind == ir::SignalKind::State && sig.init != nullptr)
+        throw ConvertError("multiple initializers for state signal '" + sig.name + "'");
     sig.kind = ir::SignalKind::State;
     sig.init = TypeConverter::coerceSort(val, sig.sort);
 }
 
 void ConvertContext::bindStateNext(ir::SignalId id, const ir::ExprPtr& val) {
     auto& sig = ts_.signals[id];
+    if (sig.kind == ir::SignalKind::Wire) {
+        throw ConvertError("signal '" + sig.name +
+                           "' is driven by both combinational and sequential logic");
+    }
+    if (sig.kind == ir::SignalKind::State && sig.next != nullptr)
+        throw ConvertError("multiple sequential drivers on state signal '" + sig.name + "'");
     sig.kind = ir::SignalKind::State;
     sig.next = TypeConverter::coerceSort(val, sig.sort);
 }
@@ -200,7 +315,7 @@ void ConvertContext::recordInOutAlias(const ast::Symbol* childPortSym, const Env
 }
 
 ConvertContext::EnvKey ConvertContext::resolveInOutAlias(const ast::Symbol* sym,
-                                                         const std::string& path) const {
+                                                         const AggregatePath& path) const {
     EnvKey cur{sym, path};
     // Guard against cyclic aliases with a small hop cap.
     for (uint32_t hop = 0; hop < 64; ++hop) {
@@ -208,7 +323,7 @@ ConvertContext::EnvKey ConvertContext::resolveInOutAlias(const ast::Symbol* sym,
         if (it == inOutAliasMap_.end())
             break;
         cur.root = it->second.root;
-        cur.path = it->second.path + cur.path;
+        cur.path = it->second.path.concat(cur.path);
     }
     return cur;
 }

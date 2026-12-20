@@ -8,7 +8,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from ._formalrnm import (
-    BmcReport,
+    CheckReport,
     CheckStatus,
     Counterexample,
     Engine,
@@ -30,7 +30,7 @@ from ._formalrnm import (
 )
 
 __all__ = [
-    "BmcReport",
+    "CheckReport",
     "CheckStatus",
     "Counterexample",
     "Engine",

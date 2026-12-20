@@ -8,6 +8,8 @@
 
 #include "expr.hpp"
 #include "ir_printer.hpp"
+#include "ir_simplify.hpp"
+#include "ir_validator.hpp"
 #include "property.hpp"
 #include "signal.hpp"
 #include "sort.hpp"

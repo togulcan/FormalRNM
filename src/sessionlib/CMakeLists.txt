@@ -1,5 +1,5 @@
 # sessionlib: Stateful verification Session orchestration & TOML job loader.
-add_library(sessionlib STATIC job_config.cpp session.cpp)
+add_library(sessionlib STATIC job_config.cpp session.cpp session_options.cpp)
 add_library(formalrnm::sessionlib ALIAS sessionlib)
 
 target_include_directories(

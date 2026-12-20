@@ -52,16 +52,17 @@ const char* IrPrinter::opName(Op op) {
 void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
     switch (e->op) {
         case Op::ConstBV: {
+            const auto& b = e->bits();
             os << e->sort.width << "'b";
-            for (size_t i = e->bits.size(); i-- > 0;)
-                os << (e->bits[i] ? '1' : '0');
+            for (size_t i = b.size(); i-- > 0;)
+                os << (b[i] ? '1' : '0');
             return;
         }
-        case Op::ConstReal: os << e->text; return;
-        case Op::Var: os << ts_.signals.at(e->var).name; return;
+        case Op::ConstReal: os << e->text(); return;
+        case Op::Var: os << ts_.signals.at(e->var()).name; return;
         case Op::Extract:
             printExpr(os, e->args[0]);
-            os << '[' << e->hi << ':' << e->lo << ']';
+            os << '[' << e->hi() << ':' << e->lo() << ']';
             return;
         case Op::Ite:
             os << '(';

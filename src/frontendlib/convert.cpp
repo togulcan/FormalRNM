@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Orchestrator wiring the specialized AST conversion passes together.
+// Orchestrator wiring the specialized AST conversion and IR validation passes.
 
 #include "convert.hpp"
 
@@ -10,12 +10,15 @@
 #include "stmt_converter.hpp"
 #include "symbol_converter.hpp"
 
+#include <utility>
+
 namespace formalrnm {
 
-AstConverter::AstConverter(Design& design) : design_(design) {}
+AstConverter::AstConverter(Design& design, ConvertOptions options) :
+    design_(design), options_(std::move(options)) {}
 
 ir::TransitionSystem AstConverter::convert() {
-    frontend::ConvertContext ctx(design_);
+    frontend::ConvertContext ctx(design_, options_);
     frontend::ExprConverter exprConverter(ctx);
     frontend::AssertionConverter assertionConverter(ctx, exprConverter);
     frontend::StmtConverter stmtConverter(ctx, exprConverter, assertionConverter);
@@ -26,18 +29,40 @@ ir::TransitionSystem AstConverter::convert() {
 
     // Pass 1: Flatten hierarchy and register all variables/nets.
     symbolConverter.collectHierarchy(top);
+    ctx.configureReset();
 
     // Pass 2: Convert port connections, continuous assigns, procedural blocks, and properties.
     symbolConverter.convertHierarchy(top);
 
-    // Pass 3: Resolve multi-driver/user-defined nets and connect inout port aliases.
+    // Pass 3: Resolve multi-driver/user-defined nets, inout aliases, and variable initializers.
     symbolConverter.resolveNets();
+    symbolConverter.applyVariableInitializers();
 
-    return ctx.takeTransitionSystem();
+    ir::TransitionSystem ts = ctx.takeTransitionSystem();
+
+    // Pass 4: Validate structural, sort, and combinational-acyclicity invariants BEFORE
+    // simplification so algebraic identities (e.g. `x * 0 -> 0`) never mask combinational loops.
+    try {
+        ir::validateOrThrow(ts);
+    } catch (const ir::IrValidationError& err) {
+        throw ConvertError(err.what());
+    }
+
+    // Pass 5: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
+    ir::simplify(ts);
+
+    // Re-verify invariants after simplification.
+    try {
+        ir::validateOrThrow(ts);
+    } catch (const ir::IrValidationError& err) {
+        throw ConvertError(err.what());
+    }
+
+    return ts;
 }
 
-ir::TransitionSystem convert(Design& design) {
-    return AstConverter(design).convert();
+ir::TransitionSystem convert(Design& design, const ConvertOptions& options) {
+    return AstConverter(design, options).convert();
 }
 
 } // namespace formalrnm

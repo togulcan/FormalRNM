@@ -17,6 +17,13 @@ void Session::invalidateElaboration() {
     state_ = State::Empty;
 }
 
+void Session::invalidateConversion() {
+    ts_.reset();
+    report_.reset();
+    if (state_ >= State::Converted)
+        state_ = State::Elaborated;
+}
+
 void Session::invalidateProof() {
     report_.reset();
     if (state_ == State::Proved)
@@ -77,7 +84,8 @@ Session& Session::clearTop() {
 Session& Session::applyJob(const JobConfig& job) {
     reset();
     frontend_ = job.frontend;
-    bmc_ = job.bmc;
+    convert_ = job.convert;
+    check_ = job.check;
     return *this;
 }
 
@@ -101,63 +109,151 @@ const ir::TransitionSystem& Session::convert() {
             throw std::runtime_error("elaboration failed:\n" + diagnostics_);
     }
 
-    ts_ = AstConverter(*design_).convert();
+    ts_ = AstConverter(*design_, convert_).convert();
     report_.reset();
     state_ = State::Converted;
     return *ts_;
 }
 
+Session& Session::setReset(std::string signal, bool activeLow) {
+    if (signal.empty())
+        throw std::invalid_argument("reset signal name must be non-empty");
+    if (signal[0] == '!') {
+        signal.erase(signal.begin());
+        if (signal.empty())
+            throw std::invalid_argument("reset signal name must be non-empty after '!'");
+    }
+    convert_.reset = ResetConfig{.signal = std::move(signal), .activeLow = activeLow};
+    invalidateConversion();
+    return *this;
+}
+
+Session& Session::clearReset() {
+    convert_.reset.reset();
+    convert_.autoAsyncReset = true;
+    invalidateConversion();
+    return *this;
+}
+
+Session& Session::disableReset() {
+    convert_.reset.reset();
+    convert_.autoAsyncReset = false;
+    invalidateConversion();
+    return *this;
+}
+
+Session& Session::setAutoAsyncReset(bool enable) {
+    convert_.autoAsyncReset = enable;
+    invalidateConversion();
+    return *this;
+}
+
+Session& Session::setMaxLoopIterations(uint32_t limit) {
+    if (limit == 0)
+        throw std::invalid_argument("max_loop_iterations must be positive");
+    convert_.maxLoopIterations = limit;
+    invalidateConversion();
+    return *this;
+}
+
+Session& Session::setMaxInlineDepth(uint32_t depth) {
+    if (depth == 0)
+        throw std::invalid_argument("max_inline_depth must be positive");
+    convert_.maxInlineDepth = depth;
+    invalidateConversion();
+    return *this;
+}
+
 Session& Session::setDepth(uint32_t depth) {
-    bmc_.depth = depth;
+    check_.depth = depth;
     invalidateProof();
     return *this;
 }
 
 Session& Session::setEngine(Engine engine) {
-    bmc_.engine = engine;
+    check_.engine = engine;
     invalidateProof();
     return *this;
 }
 
 Session& Session::setEnableCoi(bool enable) {
-    bmc_.enableCoi = enable;
+    check_.enableCoi = enable;
     invalidateProof();
     return *this;
 }
 
 Session& Session::setCheckVacuity(bool enable) {
-    bmc_.checkVacuity = enable;
+    check_.checkVacuity = enable;
     invalidateProof();
     return *this;
 }
 
 Session& Session::setStrictVacuity(bool enable) {
-    bmc_.strictVacuity = enable;
+    check_.strictVacuity = enable;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setSimplePath(bool enable) {
+    check_.simplePath = enable;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setTimeoutMs(uint32_t timeoutMs) {
+    check_.timeoutMs = timeoutMs;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setRlimit(uint64_t rlimit) {
+    check_.rlimit = rlimit;
+    invalidateProof();
+    return *this;
+}
+
+Session& Session::setJobs(uint32_t jobs) {
+    check_.jobs = jobs;
     invalidateProof();
     return *this;
 }
 
 Session& Session::selectProperty(std::string propertyName) {
-    bmc_.property = std::move(propertyName);
+    check_.property = std::move(propertyName);
     invalidateProof();
     return *this;
 }
 
 Session& Session::clearPropertySelection() {
-    bmc_.property.reset();
+    check_.property.reset();
     invalidateProof();
     return *this;
 }
 
 Session& Session::setShowMonitors(bool show) {
-    bmc_.showMonitors = show;
+    check_.showMonitors = show;
     return *this;
 }
 
-const BmcReport& Session::prove() {
+Session& Session::setOption(std::string_view name, std::string_view value) {
+    const auto* spec = findSessionOption(name);
+    if (!spec)
+        throw std::invalid_argument("unknown session option: '" + std::string(name) + "'");
+    spec->set(*this, value);
+    return *this;
+}
+
+std::string Session::getOption(std::string_view name) const {
+    const auto* spec = findSessionOption(name);
+    if (!spec)
+        throw std::invalid_argument("unknown session option: '" + std::string(name) + "'");
+    return spec->get(*this);
+}
+
+const CheckReport& Session::prove() {
     if (state_ < State::Converted)
         convert();
-    report_ = ModelChecker::create(bmc_.engine)->check(*ts_, bmc_);
+    report_ = ModelChecker::create(check_.engine)->check(*ts_, check_);
     state_ = State::Proved;
     return *report_;
 }
@@ -165,13 +261,14 @@ const BmcReport& Session::prove() {
 std::optional<uint32_t> Session::checkAssumptions() {
     if (state_ < State::Converted)
         convert();
-    return VacuityChecker(*ts_).checkAssumptions(bmc_.depth, bmc_.enableCoi);
+    return VacuityChecker(*ts_).checkAssumptions(check_.depth, check_.enableCoi, check_.timeoutMs,
+                                                 check_.rlimit);
 }
 
 VacuityReport Session::checkVacuity() {
     if (state_ < State::Converted)
         convert();
-    return VacuityChecker(*ts_).check(bmc_);
+    return VacuityChecker(*ts_).check(check_);
 }
 
 bool Session::writeVcd(const std::string& path,
@@ -179,7 +276,7 @@ bool Session::writeVcd(const std::string& path,
     if (!ts_ || !report_)
         throw std::logic_error("cannot write VCD before prove() has run");
 
-    VcdWriter writer(*ts_, bmc_.showMonitors);
+    VcdWriter writer(*ts_, check_.showMonitors);
     for (const auto& res : report_->results) {
         if (propertyName && res.name != *propertyName)
             continue;
@@ -193,7 +290,8 @@ bool Session::writeVcd(const std::string& path,
 
 void Session::reset() {
     frontend_ = {};
-    bmc_ = {};
+    convert_ = {};
+    check_ = {};
     invalidateElaboration();
 }
 

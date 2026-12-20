@@ -15,7 +15,7 @@ public:
     explicit ReportFormatter(const ir::TransitionSystem& ts, bool includeMonitors = false);
 
     std::string formatTrace(const Counterexample& cex) const;
-    std::string formatReport(const BmcReport& report) const;
+    std::string formatReport(const CheckReport& report) const;
     std::string formatVacuityReport(const VacuityReport& report) const;
 
 private:
@@ -29,7 +29,7 @@ std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& ce
 
 /// Formats a complete verification report (warnings + status lines + traces)
 /// consistently across CLI, Tcl, and Python interfaces.
-std::string formatReport(const ir::TransitionSystem& ts, const BmcReport& report,
+std::string formatReport(const ir::TransitionSystem& ts, const CheckReport& report,
                          bool includeMonitors = false);
 
 /// Formats a vacuity and assumption sanity report.

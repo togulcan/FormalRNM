@@ -47,26 +47,72 @@ void bindSessionTypes(nb::module_& m) {
                 j.frontend.params = std::move(p);
             })
         .def_prop_rw(
-            "depth", [](const JobConfig& j) { return j.bmc.depth; },
-            [](JobConfig& j, uint32_t d) { j.bmc.depth = d; })
+            "reset_signal",
+            [](const JobConfig& j) -> std::optional<std::string> {
+                return j.convert.reset ? std::optional<std::string>(j.convert.reset->signal)
+                                       : std::nullopt;
+            },
+            [](JobConfig& j, std::optional<std::string> sig) {
+                if (!sig || sig->empty()) {
+                    j.convert.reset.reset();
+                } else {
+                    bool activeLow = j.convert.reset ? j.convert.reset->activeLow : true;
+                    j.convert.reset = ResetConfig{.signal = std::move(*sig), .activeLow = activeLow};
+                }
+            })
         .def_prop_rw(
-            "engine", [](const JobConfig& j) { return j.bmc.engine; },
-            [](JobConfig& j, Engine e) { j.bmc.engine = e; })
+            "reset_active_low",
+            [](const JobConfig& j) -> std::optional<bool> {
+                return j.convert.reset ? std::optional<bool>(j.convert.reset->activeLow)
+                                       : std::nullopt;
+            },
+            [](JobConfig& j, bool activeLow) {
+                if (!j.convert.reset)
+                    throw std::invalid_argument("set reset_signal before reset_active_low");
+                j.convert.reset->activeLow = activeLow;
+            })
         .def_prop_rw(
-            "enable_coi", [](const JobConfig& j) { return j.bmc.enableCoi; },
-            [](JobConfig& j, bool c) { j.bmc.enableCoi = c; })
+            "auto_async_reset", [](const JobConfig& j) { return j.convert.autoAsyncReset; },
+            [](JobConfig& j, bool v) { j.convert.autoAsyncReset = v; })
         .def_prop_rw(
-            "check_vacuity", [](const JobConfig& j) { return j.bmc.checkVacuity; },
-            [](JobConfig& j, bool v) { j.bmc.checkVacuity = v; })
+            "max_loop_iterations", [](const JobConfig& j) { return j.convert.maxLoopIterations; },
+            [](JobConfig& j, uint32_t v) { j.convert.maxLoopIterations = v; })
         .def_prop_rw(
-            "strict_vacuity", [](const JobConfig& j) { return j.bmc.strictVacuity; },
-            [](JobConfig& j, bool s) { j.bmc.strictVacuity = s; })
+            "max_inline_depth", [](const JobConfig& j) { return j.convert.maxInlineDepth; },
+            [](JobConfig& j, uint32_t v) { j.convert.maxInlineDepth = v; })
         .def_prop_rw(
-            "property", [](const JobConfig& j) { return j.bmc.property; },
-            [](JobConfig& j, std::optional<std::string> p) { j.bmc.property = std::move(p); })
+            "depth", [](const JobConfig& j) { return j.check.depth; },
+            [](JobConfig& j, uint32_t d) { j.check.depth = d; })
         .def_prop_rw(
-            "show_monitors", [](const JobConfig& j) { return j.bmc.showMonitors; },
-            [](JobConfig& j, bool s) { j.bmc.showMonitors = s; })
+            "engine", [](const JobConfig& j) { return j.check.engine; },
+            [](JobConfig& j, Engine e) { j.check.engine = e; })
+        .def_prop_rw(
+            "enable_coi", [](const JobConfig& j) { return j.check.enableCoi; },
+            [](JobConfig& j, bool c) { j.check.enableCoi = c; })
+        .def_prop_rw(
+            "check_vacuity", [](const JobConfig& j) { return j.check.checkVacuity; },
+            [](JobConfig& j, bool v) { j.check.checkVacuity = v; })
+        .def_prop_rw(
+            "strict_vacuity", [](const JobConfig& j) { return j.check.strictVacuity; },
+            [](JobConfig& j, bool s) { j.check.strictVacuity = s; })
+        .def_prop_rw(
+            "simple_path", [](const JobConfig& j) { return j.check.simplePath; },
+            [](JobConfig& j, bool s) { j.check.simplePath = s; })
+        .def_prop_rw(
+            "timeout_ms", [](const JobConfig& j) { return j.check.timeoutMs; },
+            [](JobConfig& j, uint32_t ms) { j.check.timeoutMs = ms; })
+        .def_prop_rw(
+            "rlimit", [](const JobConfig& j) { return j.check.rlimit; },
+            [](JobConfig& j, uint64_t rl) { j.check.rlimit = rl; })
+        .def_prop_rw(
+            "jobs", [](const JobConfig& j) { return j.check.jobs; },
+            [](JobConfig& j, uint32_t n) { j.check.jobs = n; })
+        .def_prop_rw(
+            "property", [](const JobConfig& j) { return j.check.property; },
+            [](JobConfig& j, std::optional<std::string> p) { j.check.property = std::move(p); })
+        .def_prop_rw(
+            "show_monitors", [](const JobConfig& j) { return j.check.showMonitors; },
+            [](JobConfig& j, bool s) { j.check.showMonitors = s; })
         .def_rw("vcd_path", &JobConfig::vcdPath)
         .def_rw("dump_ir", &JobConfig::dumpIr);
 
@@ -97,6 +143,16 @@ void bindSessionTypes(nb::module_& m) {
         .def("clear_params", &Session::clearParams, nb::rv_policy::reference_internal)
         .def("set_top", &Session::setTop, nb::arg("top_module"), nb::rv_policy::reference_internal)
         .def("clear_top", &Session::clearTop, nb::rv_policy::reference_internal)
+        .def("set_reset", &Session::setReset, nb::arg("signal"), nb::arg("active_low") = true,
+             nb::rv_policy::reference_internal,
+             "Configure explicit reset signal used for cycle-0 State::init extraction.")
+        .def("clear_reset", &Session::clearReset, nb::rv_policy::reference_internal,
+             "Restore default structural async-reset auto-inference.")
+        .def("disable_reset", &Session::disableReset, nb::rv_policy::reference_internal,
+             "Disable all reset-branch init extraction (all registers start unconstrained).")
+        .def("set_auto_async_reset", &Session::setAutoAsyncReset, nb::arg("enable"),
+             nb::rv_policy::reference_internal,
+             "Enable or disable structural async-reset auto-inference.")
         .def("apply_job", &Session::applyJob, nb::arg("job"), nb::rv_policy::reference_internal)
         .def("elaborate", &Session::elaborate,
              "Elaborate staged SystemVerilog sources with -DFORMAL.")
@@ -115,6 +171,32 @@ void bindSessionTypes(nb::module_& m) {
              nb::rv_policy::reference_internal)
         .def("set_strict_vacuity", &Session::setStrictVacuity, nb::arg("enable"),
              nb::rv_policy::reference_internal)
+        .def("set_simple_path", &Session::setSimplePath, nb::arg("enable"),
+             nb::rv_policy::reference_internal)
+        .def("set_timeout", &Session::setTimeoutMs, nb::arg("timeout_ms"),
+             nb::rv_policy::reference_internal)
+        .def("set_rlimit", &Session::setRlimit, nb::arg("rlimit"),
+             nb::rv_policy::reference_internal)
+        .def("set_jobs", &Session::setJobs, nb::arg("jobs"), nb::rv_policy::reference_internal)
+        .def("set_max_loop_iterations", &Session::setMaxLoopIterations, nb::arg("limit"),
+             nb::rv_policy::reference_internal)
+        .def("set_max_inline_depth", &Session::setMaxInlineDepth, nb::arg("depth"),
+             nb::rv_policy::reference_internal)
+        .def("set_option",
+             [](Session& s, const std::string& name, nb::object value) -> Session& {
+                 return s.setOption(name, nb::cast<std::string>(nb::str(value)));
+             },
+             nb::arg("name"), nb::arg("value"), nb::rv_policy::reference_internal)
+        .def("get_option",
+             [](const Session& s, const std::string& name) { return s.getOption(name); },
+             nb::arg("name"))
+        .def_static("option_names",
+                    []() {
+                        std::vector<std::string> names;
+                        for (const auto& spec : sessionOptionSpecs())
+                            names.emplace_back(spec.name);
+                        return names;
+                    })
         .def("select_property", &Session::selectProperty, nb::arg("property_name"),
              nb::rv_policy::reference_internal)
         .def("clear_property_selection", &Session::clearPropertySelection,
@@ -134,7 +216,8 @@ void bindSessionTypes(nb::module_& m) {
                  const auto* ts = s.transitionSystem();
                  if (!ts)
                      throw std::logic_error("session has not been converted yet");
-                 return ReportFormatter(*ts, includeMonitors.value_or(s.bmcOptions().showMonitors))
+                 return ReportFormatter(*ts,
+                                        includeMonitors.value_or(s.checkOptions().showMonitors))
                      .formatTrace(cex);
              },
              nb::arg("cex"), nb::arg("include_monitors") = std::nullopt)
@@ -158,7 +241,7 @@ void bindSessionTypes(nb::module_& m) {
                  std::vector<std::string> names;
                  if (!ts)
                      return names;
-                 bool showMon = includeMonitors.value_or(s.bmcOptions().showMonitors);
+                 bool showMon = includeMonitors.value_or(s.checkOptions().showMonitors);
                  for (const auto& sig : ts->signals) {
                      if (!showMon && sig.isMonitor)
                          continue;
@@ -181,17 +264,41 @@ void bindSessionTypes(nb::module_& m) {
         .def_prop_ro("include_dirs",
                      [](const Session& s) { return s.frontendOptions().includeDirs; })
         .def_prop_ro("params", [](const Session& s) { return s.frontendOptions().params; })
-        .def_prop_ro("depth", [](const Session& s) { return s.bmcOptions().depth; })
-        .def_prop_ro("engine", [](const Session& s) { return s.bmcOptions().engine; })
-        .def_prop_ro("enable_coi", [](const Session& s) { return s.bmcOptions().enableCoi; })
+        .def_prop_ro("reset_signal",
+                     [](const Session& s) -> std::optional<std::string> {
+                         return s.convertOptions().reset
+                                    ? std::optional<std::string>(s.convertOptions().reset->signal)
+                                    : std::nullopt;
+                     })
+        .def_prop_ro("reset_active_low",
+                     [](const Session& s) -> std::optional<bool> {
+                         return s.convertOptions().reset
+                                    ? std::optional<bool>(s.convertOptions().reset->activeLow)
+                                    : std::nullopt;
+                     })
+        .def_prop_ro("auto_async_reset",
+                     [](const Session& s) { return s.convertOptions().autoAsyncReset; })
+        .def_prop_ro("max_loop_iterations",
+                     [](const Session& s) { return s.convertOptions().maxLoopIterations; })
+        .def_prop_ro("max_inline_depth",
+                     [](const Session& s) { return s.convertOptions().maxInlineDepth; })
+        .def_prop_ro("depth", [](const Session& s) { return s.checkOptions().depth; })
+        .def_prop_ro("engine", [](const Session& s) { return s.checkOptions().engine; })
+        .def_prop_ro("enable_coi", [](const Session& s) { return s.checkOptions().enableCoi; })
         .def_prop_ro("check_vacuity_enabled",
-                     [](const Session& s) { return s.bmcOptions().checkVacuity; })
+                     [](const Session& s) { return s.checkOptions().checkVacuity; })
         .def_prop_ro("strict_vacuity",
-                     [](const Session& s) { return s.bmcOptions().strictVacuity; })
-        .def_prop_ro("selected_property", [](const Session& s) { return s.bmcOptions().property; })
-        .def_prop_ro("show_monitors", [](const Session& s) { return s.bmcOptions().showMonitors; })
+                     [](const Session& s) { return s.checkOptions().strictVacuity; })
+        .def_prop_ro("simple_path", [](const Session& s) { return s.checkOptions().simplePath; })
+        .def_prop_ro("timeout_ms", [](const Session& s) { return s.checkOptions().timeoutMs; })
+        .def_prop_ro("rlimit", [](const Session& s) { return s.checkOptions().rlimit; })
+        .def_prop_ro("jobs", [](const Session& s) { return s.checkOptions().jobs; })
+        .def_prop_ro("selected_property",
+                     [](const Session& s) { return s.checkOptions().property; })
+        .def_prop_ro("show_monitors",
+                     [](const Session& s) { return s.checkOptions().showMonitors; })
         .def_prop_ro("last_report",
-                     [](const Session& s) -> const BmcReport* { return s.lastReport(); },
+                     [](const Session& s) -> const CheckReport* { return s.lastReport(); },
                      nb::rv_policy::reference_internal);
 }
 

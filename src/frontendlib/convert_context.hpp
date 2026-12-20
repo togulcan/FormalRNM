@@ -2,6 +2,8 @@
 // Shared mutable context for the AST -> TransitionSystem conversion passes.
 #pragma once
 
+#include "aggregate_path.hpp"
+#include "convert.hpp"
 #include "ir.hpp"
 
 #include <cstddef>
@@ -21,7 +23,9 @@ namespace slang::ast {
 class Expression;
 class InstanceSymbol;
 class RangeSelectExpression;
+class SignalEventControl;
 class Symbol;
+class TimingControl;
 class Type;
 } // namespace slang::ast
 
@@ -35,7 +39,7 @@ class ConvertContext {
 public:
     struct EnvKey {
         const slang::ast::Symbol* root = nullptr;
-        std::string path; ///< "" for scalars; ".V", "[0]", "[0].V", etc. for aggregates.
+        AggregatePath path; ///< Empty for scalars; structured field/index steps for aggregates.
 
         bool operator==(const EnvKey&) const = default;
     };
@@ -43,13 +47,13 @@ public:
     struct EnvKeyHash {
         size_t operator()(const EnvKey& k) const noexcept {
             size_t h1 = std::hash<const slang::ast::Symbol*>{}(k.root);
-            size_t h2 = std::hash<std::string>{}(k.path);
+            size_t h2 = AggregatePathHash{}(k.path);
             return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
         }
     };
 
     using Env = std::unordered_map<EnvKey, ir::ExprPtr, EnvKeyHash>;
-    using LeafValueList = std::vector<std::pair<std::string, ir::ExprPtr>>;
+    using LeafValueList = std::vector<std::pair<AggregatePath, ir::ExprPtr>>;
 
     /// Accumulated continuous drivers targeting a canonical net (or net array element).
     struct NetDriverGroup {
@@ -119,7 +123,19 @@ public:
         ir::ExprPtr prev_;
     };
 
-    explicit ConvertContext(Design& design);
+    explicit ConvertContext(Design& design, ConvertOptions options = {});
+
+    const ConvertOptions& options() const { return options_; }
+    void configureReset();
+    std::optional<ir::SignalId> resetSignal() const { return resetSigId_; }
+    bool resetActiveLow() const { return options_.reset && options_.reset->activeLow; }
+
+    /// Follows pure pass-through Wire aliases (e.g. child port `u_ch.clk -> clk`).
+    ir::SignalId resolveWireAlias(ir::SignalId id) const;
+
+    /// Validates a clock timing control: requires a single posedge clock across the design.
+    void validateClockEvent(const slang::ast::SignalEventControl& ev);
+    void validateClockEvent(const slang::ast::TimingControl& timing);
 
     ir::TransitionSystem& ts() { return ts_; }
     const ir::TransitionSystem& ts() const { return ts_; }
@@ -137,7 +153,7 @@ public:
     std::optional<ir::SignalId> findSignal(const EnvKey& key) const;
     std::optional<ir::SignalId> findSignal(const slang::ast::Symbol* sym) const;
     ir::ExprPtr readSymbol(const slang::ast::Symbol& sym, const Env& blockingEnv,
-                           const std::string& path = "") const;
+                           const AggregatePath& path = {}) const;
 
     void bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs);
     void bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo, const ir::ExprPtr& rhs);
@@ -166,7 +182,7 @@ public:
     void eraseDynamicArraySize(const slang::ast::Symbol* sym);
 
     void recordInOutAlias(const slang::ast::Symbol* childPortSym, const EnvKey& parentTarget);
-    EnvKey resolveInOutAlias(const slang::ast::Symbol* sym, const std::string& path) const;
+    EnvKey resolveInOutAlias(const slang::ast::Symbol* sym, const AggregatePath& path) const;
     const std::vector<std::pair<const slang::ast::Symbol*, EnvKey>>& inOutAliases() const {
         return inOutAliasList_;
     }
@@ -178,8 +194,12 @@ public:
 private:
     Design& design_;
     const slang::SourceManager& sm_;
+    ConvertOptions options_;
     ir::TransitionSystem ts_;
     std::unordered_map<EnvKey, ir::SignalId, EnvKeyHash> symToSig_;
+    std::unordered_map<ir::SignalId, std::vector<bool>> drivenSlices_;
+    std::optional<ir::SignalId> resetSigId_;
+    std::optional<ir::SignalId> clockSigId_;
     std::unordered_map<const slang::ast::Symbol*, uint32_t> dynArraySizes_;
     std::unordered_map<const slang::ast::Symbol*, EnvKey> inOutAliasMap_;
     std::vector<std::pair<const slang::ast::Symbol*, EnvKey>> inOutAliasList_;

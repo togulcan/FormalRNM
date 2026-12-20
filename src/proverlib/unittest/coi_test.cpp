@@ -209,3 +209,47 @@ TEST_CASE("CoiPruner::pruneForAssumes keeps only assume cone and prune keeps ant
     REQUIRE(cCoi.pruned.covers().size() == 1);
     REQUIRE(cCoi.pruned.covers()[0]->antecedent != nullptr);
 }
+
+TEST_CASE("COI counterexample lifting marks pruned signals unknown and warns when reconstruction fails",
+          "[coi][cex]") {
+    // Construct a synthetic IR where an unrelated pruned wire has an unsatisfiable self-contradiction
+    // (w == !w) so COI witness reconstruction cannot find a valid assignment for the pruned cone.
+    TransitionSystem ts;
+    ts.top = "lift_fallback";
+
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    auto idBad = ts.addSignal({.name = "bad_wire", .sort = Sort::boolean(), .kind = SignalKind::Wire});
+    auto idBadReal =
+        ts.addSignal({.name = "bad_real", .sort = Sort::real(), .kind = SignalKind::Input});
+    ts.signals[idBad].def = mkNot(ts.ref(idBad)); // unsatisfiable pruned cone!
+
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_x_zero",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), mkBV(0, 4)}),
+        .enable = mkTrue(),
+    });
+
+    for (Engine eng : {Engine::Bmc, Engine::KInduction}) {
+        auto rep = check(ts, {.depth = 2, .engine = eng, .enableCoi = true, .checkVacuity = false});
+        REQUIRE(rep.results.size() == 1);
+        CHECK(rep.results[0].status == CheckStatus::Fail);
+        REQUIRE(rep.results[0].cex.has_value());
+
+        const auto& cex = *rep.results[0].cex;
+        CHECK(cex.hasUnknownSignals);
+        CHECK_FALSE(cex.warning.empty());
+        CHECK_FALSE(rep.warnings.empty());
+
+        REQUIRE(cex.cycles.size() == 1);
+        // Active COI signal `x` keeps its concrete failing value; pruned signals are marked '?' (NOT 0!).
+        CHECK_FALSE(cex.cycles[0].values[idX].isUnknown());
+        CHECK(cex.cycles[0].values[idBad].isUnknown());
+        CHECK(cex.cycles[0].values[idBad].str() == "?");
+        CHECK(cex.cycles[0].values[idBadReal].isUnknown());
+        CHECK(cex.cycles[0].values[idBadReal].str() == "?");
+
+        auto table = formatTrace(ts, cex);
+        CHECK(table.find('?') != std::string::npos);
+    }
+}

@@ -57,9 +57,10 @@ inline std::unique_ptr<Design> elaborateInline(const std::string& sv,
 }
 
 /// Elaborates and converts an inline SystemVerilog snippet.
-inline ir::TransitionSystem convertInline(const std::string& sv, FrontendOptions opts = {}) {
+inline ir::TransitionSystem convertInline(const std::string& sv, FrontendOptions opts = {},
+                                          ConvertOptions convOpts = {}) {
     auto design = elaborateInline(sv, std::move(opts));
-    return convert(*design);
+    return convert(*design, convOpts);
 }
 
 /// Finds a property by name inside a TransitionSystem.

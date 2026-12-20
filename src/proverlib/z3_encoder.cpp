@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "z3_encoder.hpp"
 
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace formalrnm::prover {
 
@@ -25,6 +26,7 @@ void Z3TsEncoder::ensureCycle(uint32_t t) {
         }
         cycleVars_.push_back(std::move(vars));
         cycleMemo_.emplace_back();
+        cycleBridgeMemo_.emplace_back();
     }
 }
 
@@ -117,18 +119,31 @@ z3::expr Z3TsEncoder::bv1FromBool(const z3::expr& b) {
 namespace {
 
 std::string pow2DecimalString(uint32_t width) {
-    std::string digits = "1";
-    for (uint32_t i = 0; i < width; ++i) {
-        int carry = 0;
-        for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
-            int v = (*it - '0') * 2 + carry;
-            *it = static_cast<char>('0' + (v % 10));
-            carry = v / 10;
+    // Base-10^9 big-integer doubling: ~9x fewer steps than per-digit decimal doubling.
+    constexpr uint32_t kBase = 1'000'000'000u;
+    std::vector<uint32_t> limbs{1u};
+    uint32_t rem = width;
+    while (rem > 0) {
+        uint32_t shift = rem >= 30 ? 30u : rem;
+        uint64_t carry = 0;
+        for (uint32_t& limb : limbs) {
+            uint64_t val = (static_cast<uint64_t>(limb) << shift) + carry;
+            limb = static_cast<uint32_t>(val % kBase);
+            carry = val / kBase;
         }
-        if (carry > 0)
-            digits.insert(digits.begin(), static_cast<char>('0' + carry));
+        while (carry > 0) {
+            limbs.push_back(static_cast<uint32_t>(carry % kBase));
+            carry /= kBase;
+        }
+        rem -= shift;
     }
-    return digits;
+    std::string out = std::to_string(limbs.back());
+    for (size_t i = limbs.size() - 1; i-- > 0;) {
+        std::string chunk = std::to_string(limbs[i]);
+        out.append(9 - chunk.size(), '0');
+        out.append(chunk);
+    }
+    return out;
 }
 
 z3::expr pow2IntVal(z3::context& ctx, uint32_t width) {
@@ -177,12 +192,36 @@ z3::expr Z3TsEncoder::encodeExpr(uint32_t t, const ir::ExprPtr& e) {
 z3::expr Z3TsEncoder::encodeConst(const ir::ExprPtr& e) {
     if (e->op == ir::Op::ConstBV) {
         const uint32_t w = e->sort.width;
-        std::unique_ptr<bool[]> bits(new bool[w]);
-        for (uint32_t i = 0; i < w; ++i)
-            bits[i] = (i < e->bits.size()) && e->bits[i];
-        return ctx_.bv_val(w, bits.get());
+        const auto& b = e->bits();
+        auto packChunk = [&](uint32_t lo, uint32_t chunkW) {
+            uint64_t v = 0;
+            for (uint32_t i = 0; i < chunkW; ++i) {
+                uint32_t idx = lo + i;
+                if (idx < b.size() && b[idx])
+                    v |= (uint64_t{1} << i);
+            }
+            return ctx_.bv_val(v, chunkW);
+        };
+        if (w <= 64)
+            return packChunk(0, w);
+
+        // Build wide bit-vectors (>64 bits) by concatenating 64-bit chunks MSB-first
+        // with zero heap allocations.
+        uint32_t rem = w % 64;
+        uint32_t pos = w;
+        std::optional<z3::expr> acc;
+        if (rem > 0) {
+            pos -= rem;
+            acc = packChunk(pos, rem);
+        }
+        while (pos >= 64) {
+            pos -= 64;
+            z3::expr chunk = packChunk(pos, 64);
+            acc = acc ? z3::concat(*acc, chunk) : chunk;
+        }
+        return *acc;
     }
-    return ctx_.real_val(e->text.c_str());
+    return ctx_.real_val(e->text().c_str());
 }
 
 z3::expr Z3TsEncoder::encodeUnary(uint32_t t, const ir::ExprPtr& e) {
@@ -285,22 +324,41 @@ z3::expr Z3TsEncoder::encodeDomainBridge(uint32_t t, const ir::ExprPtr& e) {
     }
 
     z3::expr r = encodeExpr(t, e->args[0]);
-    z3::expr k = ctx_.int_const(
-        ("__r2i_k_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str());
-    z3::expr kr = z3::to_real(k);
-    z3::expr zero = ctx_.real_val(0);
+    BridgeKey key{e->op, r.id()};
+    auto& bmap = cycleBridgeMemo_[t];
+    auto it = bmap.find(key);
+    if (it == bmap.end()) {
+        z3::expr k = ctx_.int_const(
+            ("__r2i_k_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str());
+        z3::expr kr = z3::to_real(k);
+        z3::expr zero = ctx_.real_val(0);
 
-    if (e->op == Op::RealToIntTrunc) {
-        z3::expr one = ctx_.real_val(1);
-        pendingAux_.push_back(z3::implies(r >= zero, kr <= r && r < kr + one));
-        pendingAux_.push_back(z3::implies(r < zero, kr - one < r && r <= kr));
-        return linearIntToBV(k, e->sort.width);
+        if (e->op == Op::RealToIntTrunc) {
+            z3::expr one = ctx_.real_val(1);
+            pendingAux_.push_back(z3::implies(r >= zero, kr <= r && r < kr + one));
+            pendingAux_.push_back(z3::implies(r < zero, kr - one < r && r <= kr));
+        } else {
+            z3::expr half = ctx_.real_val("1/2");
+            pendingAux_.push_back(z3::implies(r >= zero, kr - half <= r && r < kr + half));
+            pendingAux_.push_back(z3::implies(r < zero, kr - half < r && r <= kr + half));
+        }
+        z3::expr res = linearIntToBV(k, e->sort.width);
+        bmap.emplace(key, CachedBridge{std::move(k), e->sort.width, res});
+        return res;
     }
 
-    z3::expr half = ctx_.real_val("1/2");
-    pendingAux_.push_back(z3::implies(r >= zero, kr - half <= r && r < kr + half));
-    pendingAux_.push_back(z3::implies(r < zero, kr - half < r && r <= kr + half));
-    return linearIntToBV(k, e->sort.width);
+    // Reuse the exact same mathematical integer `k`, and if a wider BV encoding
+    // already exists for `(t, op, arg)`, slice its low bits directly without
+    // creating another `bv2int` constraint: `(k mod 2^W) mod 2^w == k mod 2^w`.
+    if (it->second.widestBv && it->second.widestWidth >= e->sort.width) {
+        if (it->second.widestWidth == e->sort.width)
+            return *it->second.widestBv;
+        return it->second.widestBv->extract(e->sort.width - 1, 0);
+    }
+    z3::expr res = linearIntToBV(it->second.kInt, e->sort.width);
+    it->second.widestWidth = e->sort.width;
+    it->second.widestBv = res;
+    return res;
 }
 
 z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::ExprPtr& e) {
@@ -311,7 +369,7 @@ z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::ExprPtr& e) {
             return encodeConst(e);
 
         case Op::Var:
-            return sigVar(t, e->var);
+            return sigVar(t, e->var());
 
         case Op::BitNot:
         case Op::Neg:
@@ -364,7 +422,7 @@ z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::ExprPtr& e) {
         }
 
         case Op::Extract:
-            return encodeExpr(t, e->args[0]).extract(e->hi, e->lo);
+            return encodeExpr(t, e->args[0]).extract(e->hi(), e->lo());
 
         case Op::ZExt:
             return resizeBV(encodeExpr(t, e->args[0]), e->sort.width, /*isSigned=*/false);

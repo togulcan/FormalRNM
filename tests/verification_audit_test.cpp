@@ -575,15 +575,15 @@ public:
 
         switch (e->op) {
             case Op::ConstBV:
-                return ExactVal::bv(e->bits, e->sort.isSigned);
+                return ExactVal::bv(e->bits(), e->sort.isSigned);
 
             case Op::ConstReal:
-                return ExactVal::makeReal(BigRat::parse(e->text));
+                return ExactVal::makeReal(BigRat::parse(e->text()));
 
             case Op::Var: {
-                if (e->var >= row.values.size())
+                if (e->var() >= row.values.size())
                     throw std::runtime_error("signal id out of range in trace");
-                return ExactVal::fromTraceValue(row.values[e->var], ts_.signals[e->var].sort);
+                return ExactVal::fromTraceValue(row.values[e->var()], ts_.signals[e->var()].sort);
             }
 
             case Op::LogNot: {
@@ -804,9 +804,9 @@ public:
                 auto a = eval(e->args[0], row);
                 if (!a)
                     return std::nullopt;
-                std::vector<bool> out(e->hi - e->lo + 1, false);
-                for (uint32_t i = e->lo; i <= e->hi; ++i)
-                    out[i - e->lo] = a->bits[i];
+                std::vector<bool> out(e->hi() - e->lo() + 1, false);
+                for (uint32_t i = e->lo(); i <= e->hi(); ++i)
+                    out[i - e->lo()] = a->bits[i];
                 return ExactVal::bv(std::move(out), e->sort.isSigned);
             }
 
@@ -1041,27 +1041,33 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
         TransitionSystem ts = convert(*elab.design);
         TraceValidator validator(ts);
 
-        BmcOptions optBmcCoi{.depth = kAuditDepth,
-                             .engine = Engine::Bmc,
-                             .enableCoi = true,
-                             .checkVacuity = false};
-        BmcOptions optBmcNoCoi{.depth = kAuditDepth,
+        CheckOptions optBmcCoi{.depth = kAuditDepth,
                                .engine = Engine::Bmc,
-                               .enableCoi = false,
-                               .checkVacuity = false};
-        BmcOptions optKindCoi{.depth = kAuditDepth,
-                              .engine = Engine::KInduction,
-                              .enableCoi = true,
-                              .checkVacuity = false};
-        BmcOptions optKindNoCoi{.depth = kAuditDepth,
+                               .enableCoi = true,
+                               .checkVacuity = false,
+                               .jobs = 4};
+        CheckOptions optBmcNoCoi{.depth = kAuditDepth,
+                                 .engine = Engine::Bmc,
+                                 .enableCoi = false,
+                                 .checkVacuity = false,
+                                 .jobs = 1};
+        CheckOptions optKindCoi{.depth = kAuditDepth,
                                 .engine = Engine::KInduction,
-                                .enableCoi = false,
-                                .checkVacuity = false};
+                                .enableCoi = true,
+                                .checkVacuity = false,
+                                .simplePath = true,
+                                .jobs = 4};
+        CheckOptions optKindNoCoi{.depth = kAuditDepth,
+                                  .engine = Engine::KInduction,
+                                  .enableCoi = false,
+                                  .checkVacuity = false,
+                                  .simplePath = true,
+                                  .jobs = 1};
 
-        BmcReport bmcOn = check(ts, optBmcCoi);
-        BmcReport bmcOff = check(ts, optBmcNoCoi);
-        BmcReport kindOn = check(ts, optKindCoi);
-        BmcReport kindOff = check(ts, optKindNoCoi);
+        CheckReport bmcOn = check(ts, optBmcCoi);
+        CheckReport bmcOff = check(ts, optBmcNoCoi);
+        CheckReport kindOn = check(ts, optKindCoi);
+        CheckReport kindOff = check(ts, optKindNoCoi);
 
         REQUIRE(bmcOn.results.size() == bmcOff.results.size());
         REQUIRE(bmcOn.results.size() == kindOn.results.size());
@@ -1081,8 +1087,20 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
             if (rBmcOn.cex && rBmcOff.cex)
                 CHECK(rBmcOn.cex->failCycle == rBmcOff.cex->failCycle);
 
-            // 2. COI invariance for k-Induction (status + exact fail/cover cycle).
-            CHECK(rKindOn.status == rKindOff.status);
+            // 2. COI soundness/monotonicity for k-Induction:
+            //    Fail/Covered/Unreachable must match identically (with exact fail/cover cycle).
+            //    With simple-path enabled, COI pruning shrinks the state vector so `rKindOn`
+            //    can prove `Proven` on properties where unpruned `rKindOff` gets bounded `Pass`
+            //    (e.g., unrelated free-running counters/reals outside the cone); conversely,
+            //    anything `Proven` without COI must also be `Proven` with COI.
+            if (rKindOff.status == CheckStatus::Proven) {
+                CHECK(rKindOn.status == CheckStatus::Proven);
+            } else if (rKindOn.status == CheckStatus::Proven) {
+                CHECK((rKindOff.status == CheckStatus::Proven ||
+                       rKindOff.status == CheckStatus::Pass));
+            } else {
+                CHECK(rKindOn.status == rKindOff.status);
+            }
             if (rKindOn.cex && rKindOff.cex)
                 CHECK(rKindOn.cex->failCycle == rKindOff.cex->failCycle);
 
@@ -1090,12 +1108,12 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
             if (rKindOn.status == CheckStatus::Proven) {
                 CHECK(rBmcOn.status == CheckStatus::Pass);
                 // Cross-check every PROVEN assertion against deeper BMC!
-                BmcOptions deepOpt{.depth = kDeepCheckDepth,
-                                   .property = rKindOn.name,
-                                   .engine = Engine::Bmc,
-                                   .enableCoi = true,
-                                   .checkVacuity = false};
-                BmcReport deepRep = check(ts, deepOpt);
+                CheckOptions deepOpt{.depth = kDeepCheckDepth,
+                                     .property = rKindOn.name,
+                                     .engine = Engine::Bmc,
+                                     .enableCoi = true,
+                                     .checkVacuity = false};
+                CheckReport deepRep = check(ts, deepOpt);
                 REQUIRE(deepRep.results.size() == 1);
                 CHECK(deepRep.results[0].status == CheckStatus::Pass);
                 ++totalProvenCrossChecked;
@@ -1172,6 +1190,7 @@ TEST_CASE("Verification audit: global assumption consistency and vacuity sweep a
         "contradictory_assumes.sv::p_bogus_claim",
         "delayed_assume_conflict.sv::p_never_reaches_5",
         "immediate_cover_and_vacuity.sv::p_blocked_mode3",
+        "prover_parallel_simplepath_stress.sv::p_vacuous_dead",
         "uvlo_cover_vacuity.sv::p_vacuous_negative_vdd",
     };
 

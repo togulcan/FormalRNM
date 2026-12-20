@@ -40,7 +40,9 @@ const ast::AssertionExpr& AssertionConverter::unwrapSequenceParens(const ast::As
     const ast::AssertionExpr* cur = &ae;
     while (cur) {
         if (cur->kind == ast::AssertionExprKind::Clocking) {
-            cur = &cur->as<ast::ClockingAssertionExpr>().expr;
+            const auto& clk = cur->as<ast::ClockingAssertionExpr>();
+            ctx_.validateClockEvent(clk.clocking);
+            cur = &clk.expr;
         } else if (cur->kind == ast::AssertionExprKind::StrongWeak) {
             cur = &cur->as<ast::StrongWeakAssertionExpr>().expr;
         } else if (cur->kind == ast::AssertionExprKind::SequenceWithMatch) {
@@ -58,6 +60,9 @@ const ast::AssertionExpr& AssertionConverter::unwrapSequenceParens(const ast::As
 ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCond, uint32_t ticks) {
     // Per-property valid-history monitor chain: 0 for cycles 0..ticks-1, 1 once `ticks`
     // consecutive non-disabled cycles have elapsed.
+    // Intentionally non-sticky: when `disableCond` (e.g. `!rst_n`) re-asserts mid-trace,
+    // `next = !disableCond && cur` resets the history chain to 0 so `$past`/`$rose`/`$fell`
+    // do not sample pre-reset values on the first cycle after reset deasserts.
     if (ticks == 0)
         return ir::mkTrue();
     ir::ExprPtr notDisabled = ir::mkNot(disableCond);
@@ -288,7 +293,9 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
     // Unwrap Clocking / DisableIff / StrongWeak wrappers.
     while (spec) {
         if (spec->kind == ast::AssertionExprKind::Clocking) {
-            spec = &spec->as<ast::ClockingAssertionExpr>().expr;
+            const auto& clk = spec->as<ast::ClockingAssertionExpr>();
+            ctx_.validateClockEvent(clk.clocking);
+            spec = &clk.expr;
         } else if (spec->kind == ast::AssertionExprKind::DisableIff) {
             const auto& dis = spec->as<ast::DisableIffAssertionExpr>();
             disableCond = ir::mkOr(
@@ -352,8 +359,11 @@ ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& a
                 pastTicks = scope.pastTicks();
             return res;
         }
-        case ast::AssertionExprKind::Clocking:
-            return convertAssertionBool(ae.as<ast::ClockingAssertionExpr>().expr, pastTicks);
+        case ast::AssertionExprKind::Clocking: {
+            const auto& clk = ae.as<ast::ClockingAssertionExpr>();
+            ctx_.validateClockEvent(clk.clocking);
+            return convertAssertionBool(clk.expr, pastTicks);
+        }
         case ast::AssertionExprKind::StrongWeak:
             return convertAssertionBool(ae.as<ast::StrongWeakAssertionExpr>().expr, pastTicks);
         case ast::AssertionExprKind::SequenceWithMatch: {

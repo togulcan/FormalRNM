@@ -47,8 +47,7 @@ private:
                                      const ir::ExprPtr& initialSeed = nullptr);
     ir::ExprPtr convertAssertionBool(const slang::ast::AssertionExpr& ae, uint32_t& pastTicks);
     ir::ExprPtr getOrCreateHasPast(const ir::ExprPtr& disableCond, uint32_t ticks = 1);
-    static const slang::ast::AssertionExpr& unwrapSequenceParens(
-        const slang::ast::AssertionExpr& ae);
+    const slang::ast::AssertionExpr& unwrapSequenceParens(const slang::ast::AssertionExpr& ae);
 
     ExprConverter& exprConverter_;
 };
