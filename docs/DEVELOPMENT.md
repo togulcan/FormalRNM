@@ -55,15 +55,19 @@ PYTHONPATH=build/python python3 -m unittest discover -s src/pybindlib/unittest -
 # All regressions (C++ e2e + Tcl regressions)
 ctest --test-dir build --output-on-failure -R "regression:"
 
-# Tcl regressions only (tests/regression/*.tcl)
+# Tcl regressions only (tests/regression/<category>/*.tcl)
 ctest --test-dir build --output-on-failure -R "^tcl-regression:"
+
+# Single regression category (frontend, arithmetic, analog_ams, prover, cover_vacuity, sv_language)
+ctest --test-dir build --output-on-failure -L prover
+ctest --test-dir build --output-on-failure -R "^tcl-regression: sv_language/"
 
 # C++ e2e regressions only
 ctest --test-dir build --output-on-failure -R "^regression:"
 
 # Single Tcl regression (via CTest or directly with formalrnm)
-ctest --test-dir build --output-on-failure -R "25_sar_adc"
-./build/src/formalrnm tests/regression/25_sar_adc_1lsb_proof.tcl
+ctest --test-dir build --output-on-failure -R "sar_adc_1lsb_proof"
+./build/src/formalrnm tests/regression/arithmetic/sar_adc_1lsb_proof.tcl
 ```
 
 ### Direct Catch2 Binaries (Fast TDD Loop)
@@ -88,9 +92,9 @@ Run individual test executables with Catch2 tag or name filters:
 - **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
 - **Tcl regression test:**
   1. Place any new SV-RNM design under `tests/regression/designs/<name>.sv`.
-  2. Create `tests/regression/<NN>_<name>.tcl` sourcing `common.tcl`:
+  2. Create `tests/regression/<category>/<name>.tcl` under one of the category folders (`frontend`, `arithmetic`, `analog_ams`, `prover`, `cover_vacuity`, `sv_language`) sourcing `../common.tcl`:
      ```tcl
-     source [file join [file dirname [info script]] common.tcl]
+     source [file join [file dirname [info script]] .. common.tcl]
 
      read [file join $::designs_dir my_design.sv]
      expect_elab_ok my_design -top my_design
@@ -100,4 +104,4 @@ Run individual test executables with Catch2 tag or name filters:
 
      regression_done
      ```
-  3. CMake (`tests/regression/CMakeLists.txt`) automatically discovers numbered `[0-9][0-9]_*.tcl` files and registers them as `tcl-regression: <name>`.
+  3. CMake (`tests/regression/CMakeLists.txt`) automatically discovers `<category>/*.tcl` files and registers them as `tcl-regression: <category>/<name>` with label `<category>`.
