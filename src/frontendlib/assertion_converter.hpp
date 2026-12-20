@@ -43,10 +43,10 @@ private:
     ir::ExprPtr delaySignal(const ir::ExprPtr& sig, uint32_t dMin, uint32_t dMax,
                             const ir::ExprPtr& disableCond);
     ir::ExprPtr convertSequenceMatch(const slang::ast::AssertionExpr& ae,
-                                     const ir::ExprPtr& disableCond, bool& usedPast,
+                                     const ir::ExprPtr& disableCond, uint32_t& pastTicks,
                                      const ir::ExprPtr& initialSeed = nullptr);
-    ir::ExprPtr convertAssertionBool(const slang::ast::AssertionExpr& ae, bool& usedPast);
-    ir::ExprPtr getOrCreateHasPast(const ir::ExprPtr& disableCond);
+    ir::ExprPtr convertAssertionBool(const slang::ast::AssertionExpr& ae, uint32_t& pastTicks);
+    ir::ExprPtr getOrCreateHasPast(const ir::ExprPtr& disableCond, uint32_t ticks = 1);
     static const slang::ast::AssertionExpr& unwrapSequenceParens(
         const slang::ast::AssertionExpr& ae);
 

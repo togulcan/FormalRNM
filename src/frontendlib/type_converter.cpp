@@ -317,11 +317,15 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
         }
         case ir::Op::LogAnd: {
             auto l = evalConstBits(e->args[0]);
+            if (l && *l == 0)
+                return 0;
             auto r = evalConstBits(e->args[1]);
             return (l && r) ? std::optional<uint64_t>((*l != 0 && *r != 0) ? 1 : 0) : std::nullopt;
         }
         case ir::Op::LogOr: {
             auto l = evalConstBits(e->args[0]);
+            if (l && *l != 0)
+                return 1;
             auto r = evalConstBits(e->args[1]);
             return (l && r) ? std::optional<uint64_t>((*l != 0 || *r != 0) ? 1 : 0) : std::nullopt;
         }

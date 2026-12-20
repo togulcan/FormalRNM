@@ -18,6 +18,7 @@ class Scope;
 class Statement;
 class Symbol;
 class TimingControl;
+class Type;
 } // namespace slang::ast
 
 namespace formalrnm::frontend {
@@ -34,6 +35,7 @@ public:
 
     void collectHierarchy(const slang::ast::InstanceSymbol& top);
     void convertHierarchy(const slang::ast::InstanceSymbol& top);
+    void resolveNets();
 
 private:
     struct ResetInfo {
@@ -45,6 +47,7 @@ private:
                          bool isTop);
     void collectScope(const slang::ast::Scope& scope, const std::string& prefix,
                       const std::unordered_map<const slang::ast::Symbol*, bool>& topPorts);
+    void collectChildInOutAliases(const slang::ast::InstanceSymbol& child);
 
     void convertInstance(const slang::ast::InstanceSymbol& inst);
     void convertScope(const slang::ast::Scope& scope);
@@ -53,6 +56,9 @@ private:
     void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs);
     void assignContinuousAggregateLhs(const slang::ast::Expression& lhs,
                                       const ConvertContext::LeafValueList& values);
+    void recordContinuousDriver(const slang::ast::Symbol* rootSym, const std::string& basePath,
+                                const slang::ast::Type& lhsType,
+                                const ConvertContext::LeafValueList& values);
 
     void convertProceduralBlock(const slang::ast::ProceduralBlockSymbol& proc);
     void convertCombinationalBlock(const slang::ast::Statement& body);

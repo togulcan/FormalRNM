@@ -6,45 +6,65 @@
 
 namespace formalrnm::prover {
 
+namespace {
+
+void pinSignalValue(z3::context& ctx, z3::solver& solver, const z3::expr& v,
+                    const TraceValue& val) {
+    if (val.isReal()) {
+        solver.add(v == ctx.real_val(val.rational.c_str()));
+    } else {
+        const uint32_t w = static_cast<uint32_t>(val.bits.size());
+        std::unique_ptr<bool[]> bits(new bool[w]);
+        for (uint32_t i = 0; i < w; ++i)
+            bits[i] = (val.bits[w - 1 - i] == '1'); // LSB first
+        solver.add(v == ctx.bv_val(w, bits.get()));
+    }
+}
+
+} // namespace
+
 CounterexampleExtractor::CounterexampleExtractor(Z3TsEncoder& encoder) : encoder_(encoder) {}
 
-Counterexample CounterexampleExtractor::extract(const z3::model& model, uint32_t failCycle) const {
+TraceCycle CounterexampleExtractor::extractCycle(const z3::model& model, uint32_t encCycle,
+                                                 uint32_t outCycle) const {
     const auto& ts = encoder_.ts();
+    TraceCycle row;
+    row.cycle = outCycle;
+    row.values.reserve(ts.signals.size());
+
+    for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
+        const auto& sig = ts.signals[id];
+        z3::expr val = model.eval(encoder_.sigVar(encCycle, id), /*model_completion=*/true);
+
+        if (sig.sort.isReal()) {
+            std::string exactStr;
+            double approx = 0.0;
+            if (!val.is_numeral(exactStr))
+                exactStr = val.to_string();
+            if (!val.is_numeral(approx))
+                approx = 0.0;
+            row.values.push_back(TraceValue::real(std::move(exactStr), approx));
+        } else {
+            std::string binStr;
+            if (!val.as_binary(binStr)) {
+                binStr.assign(sig.sort.width, '0');
+            } else if (binStr.size() < sig.sort.width) {
+                binStr.insert(0, sig.sort.width - binStr.size(), '0');
+            } else if (binStr.size() > sig.sort.width) {
+                binStr = binStr.substr(binStr.size() - sig.sort.width);
+            }
+            row.values.push_back(TraceValue::bv(std::move(binStr)));
+        }
+    }
+    return row;
+}
+
+Counterexample CounterexampleExtractor::extract(const z3::model& model, uint32_t failCycle) const {
     Counterexample cex;
     cex.failCycle = failCycle;
     cex.cycles.reserve(failCycle + 1);
-
-    for (uint32_t t = 0; t <= failCycle; ++t) {
-        TraceCycle row;
-        row.cycle = t;
-        row.values.reserve(ts.signals.size());
-
-        for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
-            const auto& sig = ts.signals[id];
-            z3::expr val = model.eval(encoder_.sigVar(t, id), /*model_completion=*/true);
-
-            if (sig.sort.isReal()) {
-                std::string exactStr;
-                double approx = 0.0;
-                if (!val.is_numeral(exactStr))
-                    exactStr = val.to_string();
-                if (!val.is_numeral(approx))
-                    approx = 0.0;
-                row.values.push_back(TraceValue::real(std::move(exactStr), approx));
-            } else {
-                std::string binStr;
-                if (!val.as_binary(binStr)) {
-                    binStr.assign(sig.sort.width, '0');
-                } else if (binStr.size() < sig.sort.width) {
-                    binStr.insert(0, sig.sort.width - binStr.size(), '0');
-                } else if (binStr.size() > sig.sort.width) {
-                    binStr = binStr.substr(binStr.size() - sig.sort.width);
-                }
-                row.values.push_back(TraceValue::bv(std::move(binStr)));
-            }
-        }
-        cex.cycles.push_back(std::move(row));
-    }
+    for (uint32_t t = 0; t <= failCycle; ++t)
+        cex.cycles.push_back(extractCycle(model, t, t));
     return cex;
 }
 
@@ -54,32 +74,53 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     if (coi.removedSignalCount() == 0)
         return prunedCex;
 
-    // Reconstruct pruned signals by pinning COI witness values on origTs.
+    // Reconstruct pruned signals one cycle at a time so solver work scales linearly
+    // with trace depth (O(depth)) instead of accumulating multi-cycle BV/LIA bridges.
+    // Soundness: CoiPruner preserves every Assume and its full backward cone, so no
+    // pruned signal can constrain any COI signal or assumption at later cycles.
     try {
-        z3::context ctx;
-        z3::solver solver(ctx);
-        Z3TsEncoder enc(origTs, ctx, "r");
+        Counterexample lifted;
+        lifted.failCycle = prunedCex.failCycle;
+        lifted.cycles.reserve(prunedCex.failCycle + 1);
+        bool ok = true;
 
         for (uint32_t t = 0; t <= prunedCex.failCycle; ++t) {
-            enc.assertCycleConstraints(solver, t, /*constrainInit=*/true);
+            z3::context ctx;
+            z3::solver solver(ctx, z3::solver::simple{});
+            Z3TsEncoder enc(origTs, ctx, "r");
+
             const auto& pRow = prunedCex.cycles[t];
-            for (ir::SignalId pId = 0; pId < coi.prunedToOrig.size(); ++pId) {
-                ir::SignalId origId = coi.prunedToOrig[pId];
-                const auto& val = pRow.values[pId];
-                z3::expr v = enc.sigVar(t, origId);
-                if (val.isReal()) {
-                    solver.add(v == ctx.real_val(val.rational.c_str()));
-                } else {
-                    const uint32_t w = static_cast<uint32_t>(val.bits.size());
-                    std::unique_ptr<bool[]> bits(new bool[w]);
-                    for (uint32_t i = 0; i < w; ++i)
-                        bits[i] = (val.bits[w - 1 - i] == '1'); // LSB first
-                    solver.add(v == ctx.bv_val(w, bits.get()));
+            if (t == 0) {
+                enc.assertCycleConstraints(solver, 0, /*constrainInit=*/true);
+                for (ir::SignalId pId = 0; pId < coi.prunedToOrig.size(); ++pId) {
+                    pinSignalValue(ctx, solver, enc.sigVar(0, coi.prunedToOrig[pId]),
+                                   pRow.values[pId]);
                 }
+                if (solver.check() != z3::sat) {
+                    ok = false;
+                    break;
+                }
+                lifted.cycles.push_back(
+                    CounterexampleExtractor(enc).extractCycle(solver.get_model(), 0, 0));
+            } else {
+                const auto& prevRow = lifted.cycles[t - 1];
+                for (ir::SignalId origId = 0; origId < origTs.signals.size(); ++origId)
+                    pinSignalValue(ctx, solver, enc.sigVar(0, origId), prevRow.values[origId]);
+                for (ir::SignalId pId = 0; pId < coi.prunedToOrig.size(); ++pId) {
+                    pinSignalValue(ctx, solver, enc.sigVar(1, coi.prunedToOrig[pId]),
+                                   pRow.values[pId]);
+                }
+                enc.assertCycleConstraints(solver, 1, /*constrainInit=*/false);
+                if (solver.check() != z3::sat) {
+                    ok = false;
+                    break;
+                }
+                lifted.cycles.push_back(
+                    CounterexampleExtractor(enc).extractCycle(solver.get_model(), 1, t));
             }
         }
-        if (solver.check() == z3::sat)
-            return CounterexampleExtractor(enc).extract(solver.get_model(), prunedCex.failCycle);
+        if (ok)
+            return lifted;
     } catch (...) {
         // Fall through to zero-fill fallback if reconstruction fails.
     }

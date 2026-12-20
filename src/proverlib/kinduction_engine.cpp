@@ -44,7 +44,7 @@ PropertyResult KInductionEngine::checkSingleCover(const ir::TransitionSystem& or
     }
 
     z3::context ctx;
-    z3::solver solver(ctx);
+    z3::solver solver(ctx, z3::solver::simple{});
     prover::Z3TsEncoder enc(*workTs, ctx, "c");
     prover::CounterexampleExtractor extractor(enc);
 
@@ -109,8 +109,8 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     }
 
     z3::context ctx;
-    z3::solver baseSolver(ctx);
-    z3::solver indSolver(ctx);
+    z3::solver baseSolver(ctx, z3::solver::simple{});
+    z3::solver indSolver(ctx, z3::solver::simple{});
     prover::Z3TsEncoder baseEnc(*workTs, ctx, "b");
     prover::Z3TsEncoder indEnc(*workTs, ctx, "i");
     prover::CounterexampleExtractor baseExtractor(baseEnc);

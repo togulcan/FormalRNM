@@ -18,6 +18,7 @@
 #include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/ast/symbols/SubroutineSymbols.h>
 #include <slang/ast/symbols/VariableSymbols.h>
+#include <slang/ast/types/AllTypes.h>
 #include <slang/ast/types/Type.h>
 
 namespace formalrnm::frontend {
@@ -231,6 +232,11 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
                            isSequential, retState);
             return;
 
+        case ast::StatementKind::ForeachLoop:
+            convertForeachLoop(stmt.as<ast::ForeachLoopStatement>(), blockingEnv, nbaEnv, pathCond,
+                               isSequential, retState);
+            return;
+
         case ast::StatementKind::RepeatLoop:
             convertRepeatLoop(stmt.as<ast::RepeatLoopStatement>(), blockingEnv, nbaEnv, pathCond,
                               isSequential, retState);
@@ -260,38 +266,8 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
     }
 }
 
-StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
-    const ast::SubroutineSymbol& sub, const std::vector<LeafValueList>& argValues) {
-    if (sub.subroutineKind != ast::SubroutineKind::Function)
-        throw ConvertError("only user-defined functions are supported (not tasks): " +
-                           std::string(sub.name));
-    if (sub.hasOutputArgs())
-        throw ConvertError("functions with output/inout/ref arguments are not supported: " +
-                           std::string(sub.name));
-    if (fnCallDepth_ >= kMaxFunctionInlineDepth)
-        throw ConvertError("recursive function call exceeded maximum inline depth (16): " +
-                           std::string(sub.name));
-
-    DepthGuard guard(fnCallDepth_);
-
-    auto formalArgs = sub.getArguments();
-    if (formalArgs.size() != argValues.size())
-        throw ConvertError("argument count mismatch in call to function: " +
-                           std::string(sub.name));
-
-    ConvertContext::Env fnEnv;
-    for (size_t i = 0; i < formalArgs.size(); ++i) {
-        const auto* formal = formalArgs[i];
-        auto leaves = TypeConverter::flattenLeaves(formal->getType());
-        if (leaves.size() != argValues[i].size())
-            throw ConvertError("argument shape mismatch in call to function: " +
-                               std::string(sub.name));
-        for (size_t k = 0; k < leaves.size(); ++k) {
-            fnEnv[ConvertContext::EnvKey{formal, leaves[k].suffix}] =
-                TypeConverter::coerceSort(argValues[i][k].second, leaves[k].sort);
-        }
-    }
-
+StmtConverter::LeafValueList StmtConverter::executeFunctionBody(const ast::SubroutineSymbol& sub,
+                                                                ConvertContext::Env& fnEnv) {
     auto retLeaves = TypeConverter::flattenLeaves(sub.getReturnType());
     if (retLeaves.empty())
         throw ConvertError("unsupported return type in function: " + std::string(sub.name));
@@ -326,6 +302,89 @@ StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
                             ir::mkIte(retState.returned, retState.value[i].second, fallback));
     }
     return result;
+}
+
+StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
+    const ast::SubroutineSymbol& sub, const std::vector<LeafValueList>& argValues) {
+    if (sub.subroutineKind != ast::SubroutineKind::Function)
+        throw ConvertError("only user-defined functions are supported (not tasks): " +
+                           std::string(sub.name));
+    if (sub.hasOutputArgs())
+        throw ConvertError("functions with output/inout/ref arguments are not supported: " +
+                           std::string(sub.name));
+    if (fnCallDepth_ >= kMaxFunctionInlineDepth)
+        throw ConvertError("recursive function call exceeded maximum inline depth (16): " +
+                           std::string(sub.name));
+
+    DepthGuard guard(fnCallDepth_);
+
+    auto formalArgs = sub.getArguments();
+    if (formalArgs.size() != argValues.size())
+        throw ConvertError("argument count mismatch in call to function: " +
+                           std::string(sub.name));
+
+    ConvertContext::Env fnEnv;
+    for (size_t i = 0; i < formalArgs.size(); ++i) {
+        const auto* formal = formalArgs[i];
+        auto leaves = TypeConverter::flattenLeaves(formal->getType());
+        if (leaves.size() != argValues[i].size())
+            throw ConvertError("argument shape mismatch in call to function: " +
+                               std::string(sub.name));
+        for (size_t k = 0; k < leaves.size(); ++k) {
+            fnEnv[ConvertContext::EnvKey{formal, leaves[k].suffix}] =
+                TypeConverter::coerceSort(argValues[i][k].second, leaves[k].sort);
+        }
+    }
+
+    return executeFunctionBody(sub, fnEnv);
+}
+
+StmtConverter::LeafValueList StmtConverter::convertResolutionFunction(
+    const ast::SubroutineSymbol& resolver, const std::vector<LeafValueList>& driverValues) {
+    if (resolver.subroutineKind != ast::SubroutineKind::Function)
+        throw ConvertError("nettype resolution routine must be a function: " +
+                           std::string(resolver.name));
+    if (resolver.hasOutputArgs())
+        throw ConvertError("nettype resolution function cannot have output/inout/ref arguments: " +
+                           std::string(resolver.name));
+    if (fnCallDepth_ >= kMaxFunctionInlineDepth)
+        throw ConvertError("resolution function exceeded maximum inline depth (16): " +
+                           std::string(resolver.name));
+
+    DepthGuard guard(fnCallDepth_);
+
+    auto formalArgs = resolver.getArguments();
+    if (formalArgs.size() != 1)
+        throw ConvertError("nettype resolution function must take 1 dynamic array argument: " +
+                           std::string(resolver.name));
+
+    const auto* formal = formalArgs[0];
+    const auto& argCanon = formal->getType().getCanonicalType();
+    if (argCanon.kind != ast::SymbolKind::DynamicArrayType)
+        throw ConvertError("nettype resolution function argument must be a dynamic array: " +
+                           std::string(resolver.name));
+
+    const auto& elemType = argCanon.as<ast::DynamicArrayType>().elementType;
+    auto elemLeaves = TypeConverter::flattenLeaves(elemType);
+    if (elemLeaves.empty())
+        throw ConvertError("unsupported nettype element type in resolution function: " +
+                           std::string(resolver.name));
+
+    ConvertContext::Env fnEnv;
+    for (size_t d = 0; d < driverValues.size(); ++d) {
+        if (driverValues[d].size() != elemLeaves.size())
+            throw ConvertError("driver value shape mismatch for resolution function: " +
+                               std::string(resolver.name));
+        std::string elemPrefix = "[" + std::to_string(d) + "]";
+        for (size_t k = 0; k < elemLeaves.size(); ++k) {
+            fnEnv[ConvertContext::EnvKey{formal, elemPrefix + elemLeaves[k].suffix}] =
+                TypeConverter::coerceSort(driverValues[d][k].second, elemLeaves[k].sort);
+        }
+    }
+
+    ConvertContext::DynamicArrayScope dynScope(ctx_, formal,
+                                               static_cast<uint32_t>(driverValues.size()));
+    return executeFunctionBody(resolver, fnEnv);
 }
 
 void StmtConverter::convertVarDecl(const ast::VariableDeclStatement& decl,
@@ -414,6 +473,16 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
         cond = ir::mkAnd(cond, TypeConverter::toBool(exprConverter_.convert(*c.expr, blockingEnv)));
     }
 
+    // Short-circuit compile-time constant conditions (enables `if (i > 0) ch[i-1]` in unrolled
+    // loops and bounded recursive functions with constant base cases).
+    if (auto cv = TypeConverter::tryEvalConstInt(cond)) {
+        if (*cv != 0)
+            convert(cs.ifTrue, blockingEnv, nbaEnv, pathCond, isSequential, {}, retState);
+        else if (cs.ifFalse)
+            convert(*cs.ifFalse, blockingEnv, nbaEnv, pathCond, isSequential, {}, retState);
+        return;
+    }
+
     ConvertContext::Env thenBlock = blockingEnv;
     ConvertContext::Env thenNba = nbaEnv;
     ReturnState thenRet;
@@ -471,6 +540,14 @@ void StmtConverter::convertCaseBranches(const std::vector<CaseBranch>& branches,
     }
 
     const auto& br = branches[idx];
+    if (auto cv = TypeConverter::tryEvalConstInt(br.cond)) {
+        if (*cv != 0)
+            convert(*br.stmt, blockingEnv, nbaEnv, pathCond, isSequential, {}, retState);
+        else
+            convertCaseBranches(branches, idx + 1, defStmt, blockingEnv, nbaEnv, pathCond,
+                                isSequential, retState);
+        return;
+    }
     ConvertContext::Env thenBlock = blockingEnv;
     ConvertContext::Env thenNba = nbaEnv;
     ReturnState thenRet;
@@ -578,6 +655,71 @@ void StmtConverter::convertForLoop(const ast::ForLoopStatement& fl,
 
     for (const auto& key : localLoopKeys)
         blockingEnv.erase(key);
+}
+
+void StmtConverter::convertForeachLoop(const ast::ForeachLoopStatement& fl,
+                                       ConvertContext::Env& blockingEnv,
+                                       ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond,
+                                       bool isSequential, ReturnState* retState) {
+    if (fl.loopDims.empty()) {
+        convertGuardedForReturn(fl.body, blockingEnv, nbaEnv, pathCond, isSequential, retState);
+        return;
+    }
+    convertForeachDim(fl, 0, blockingEnv, nbaEnv, pathCond, isSequential, retState);
+}
+
+void StmtConverter::convertForeachDim(const ast::ForeachLoopStatement& fl, size_t dimIdx,
+                                      ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
+                                      const ir::ExprPtr& pathCond, bool isSequential,
+                                      ReturnState* retState) {
+    if (dimIdx >= fl.loopDims.size()) {
+        convertGuardedForReturn(fl.body, blockingEnv, nbaEnv, pathCond, isSequential, retState);
+        return;
+    }
+
+    const auto& dim = fl.loopDims[dimIdx];
+    int32_t startIdx = 0;
+    int32_t step = 1;
+    uint32_t count = 0;
+
+    if (dim.range.has_value()) {
+        startIdx = dim.range->left;
+        step = dim.range->isDescending() ? -1 : 1;
+        count = dim.range->width();
+    } else if (dimIdx == 0) {
+        if (const auto* nv = fl.arrayRef.as_if<ast::ValueExpressionBase>()) {
+            if (auto sz = ctx_.findDynamicArraySize(&nv->symbol)) {
+                startIdx = 0;
+                step = 1;
+                count = *sz;
+            } else {
+                throw ConvertError("foreach over dynamic array with unknown size");
+            }
+        } else {
+            throw ConvertError("foreach over non-symbol dynamic array is not supported");
+        }
+    } else {
+        throw ConvertError("multi-dimensional dynamic foreach is not supported");
+    }
+
+    if (count > kMaxLoopIterations)
+        throw ConvertError("foreach loop exceeded maximum static unroll limit (256 iterations)");
+
+    int32_t idx = startIdx;
+    for (uint32_t iter = 0; iter < count; ++iter, idx += step) {
+        if (dim.loopVar) {
+            blockingEnv[ConvertContext::EnvKey{dim.loopVar, ""}] =
+                ir::mkBV(static_cast<uint64_t>(static_cast<int64_t>(idx)), 32, /*isSigned=*/true);
+        }
+        convertForeachDim(fl, dimIdx + 1, blockingEnv, nbaEnv, pathCond, isSequential, retState);
+        if (retState) {
+            if (auto r = retState->returned->constBool(); r && *r)
+                break;
+        }
+    }
+
+    if (dim.loopVar)
+        blockingEnv.erase(ConvertContext::EnvKey{dim.loopVar, ""});
 }
 
 void StmtConverter::convertRepeatLoop(const ast::RepeatLoopStatement& rl,

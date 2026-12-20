@@ -20,7 +20,10 @@
 #include <slang/ast/symbols/InstanceSymbols.h>
 #include <slang/ast/symbols/MemberSymbols.h>
 #include <slang/ast/symbols/PortSymbols.h>
+#include <slang/ast/symbols/SubroutineSymbols.h>
 #include <slang/ast/symbols/VariableSymbols.h>
+#include <slang/ast/types/AllTypes.h>
+#include <slang/ast/types/NetType.h>
 #include <slang/ast/types/Type.h>
 
 #include <algorithm>
@@ -87,6 +90,7 @@ void SymbolConverter::collectScope(const ast::Scope& scope, const std::string& p
 
             case ast::SymbolKind::Instance: {
                 const auto& child = member.as<ast::InstanceSymbol>();
+                collectChildInOutAliases(child);
                 std::string childPrefix = prefix + std::string(child.name) + ".";
                 collectInstance(child, childPrefix, /*isTop=*/false);
                 break;
@@ -122,6 +126,33 @@ void SymbolConverter::collectScope(const ast::Scope& scope, const std::string& p
     }
 }
 
+void SymbolConverter::collectChildInOutAliases(const ast::InstanceSymbol& child) {
+    ConvertContext::Env emptyEnv;
+    for (const auto* conn : child.getPortConnections()) {
+        if (!conn || conn->port.kind != ast::SymbolKind::Port)
+            continue;
+        const auto& port = conn->port.as<ast::PortSymbol>();
+        if (port.direction != ast::ArgumentDirection::InOut)
+            continue;
+        if (!port.internalSymbol || !ast::ValueSymbol::isKind(port.internalSymbol->kind))
+            continue;
+        const ast::Expression* connExpr = conn->getExpression();
+        if (!connExpr || connExpr->kind == ast::ExpressionKind::EmptyArgument)
+            continue;
+
+        const ast::Expression* target = connExpr;
+        if (const auto* assign = connExpr->as_if<ast::AssignmentExpression>())
+            target = &assign->left();
+
+        auto rp = exprConverter_.tryResolvePath(*target, emptyEnv);
+        if (!rp || rp->hasSlice)
+            throw ConvertError("unsupported inout port connection target: " +
+                               std::string(port.name));
+
+        ctx_.recordInOutAlias(port.internalSymbol, {rp->root, rp->unpackedPath});
+    }
+}
+
 void SymbolConverter::convertInstance(const ast::InstanceSymbol& inst) {
     convertScope(inst.body);
 }
@@ -129,6 +160,16 @@ void SymbolConverter::convertInstance(const ast::InstanceSymbol& inst) {
 void SymbolConverter::convertScope(const ast::Scope& scope) {
     for (const auto& member : scope.members()) {
         switch (member.kind) {
+            case ast::SymbolKind::Net: {
+                const auto& netSym = member.as<ast::NetSymbol>();
+                if (const auto* init = netSym.getInitializer()) {
+                    ConvertContext::Env emptyEnv;
+                    auto vals = exprConverter_.convertAggregate(*init, emptyEnv);
+                    recordContinuousDriver(&netSym, "", netSym.getType(), vals);
+                }
+                break;
+            }
+
             case ast::SymbolKind::ContinuousAssign:
                 convertContinuousAssign(member.as<ast::ContinuousAssignSymbol>().getAssignment());
                 break;
@@ -218,16 +259,67 @@ void SymbolConverter::convertChildPortConnections(const ast::InstanceSymbol& chi
     }
 }
 
+void SymbolConverter::recordContinuousDriver(const ast::Symbol* rootSym,
+                                             const std::string& basePath, const ast::Type& lhsType,
+                                             const ConvertContext::LeafValueList& values) {
+    auto canon = ctx_.resolveInOutAlias(rootSym, basePath);
+    if (canon.root->kind == ast::SymbolKind::Net) {
+        const auto& canonNet = canon.root->as<ast::NetSymbol>();
+        const auto& lhsCanon = lhsType.getCanonicalType();
+        const auto& netDataCanon = canonNet.netType.getDataType().getCanonicalType();
+
+        // If assigning a whole unpacked array of nets (e.g. `EEnet rails [0:1]; assign rails = ...`),
+        // split per array element so each net element resolves independently.
+        if (lhsCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType &&
+            !lhsCanon.isMatching(netDataCanon)) {
+            const auto& arrTy = lhsCanon.as<ast::FixedSizeUnpackedArrayType>();
+            auto elemLeaves = TypeConverter::flattenLeaves(arrTy.elementType);
+            if (!elemLeaves.empty() &&
+                values.size() == arrTy.range.width() * elemLeaves.size()) {
+                const int32_t step = arrTy.range.isDescending() ? -1 : 1;
+                int32_t idx = arrTy.range.left;
+                size_t offset = 0;
+                for (uint32_t c = 0; c < arrTy.range.width(); ++c, idx += step) {
+                    ConvertContext::LeafValueList elemVals;
+                    elemVals.reserve(elemLeaves.size());
+                    for (size_t k = 0; k < elemLeaves.size(); ++k)
+                        elemVals.emplace_back(elemLeaves[k].suffix, values[offset + k].second);
+                    offset += elemLeaves.size();
+                    recordContinuousDriver(canon.root, canon.path + "[" + std::to_string(idx) + "]",
+                                           arrTy.elementType, elemVals);
+                }
+                return;
+            }
+        }
+
+        ctx_.addNetDriver(canon, lhsType, values);
+        return;
+    }
+
+    auto leaves = TypeConverter::flattenLeaves(lhsType);
+    if (leaves.size() != values.size())
+        throw ConvertError("continuous aggregate assignment leaf count mismatch");
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        ConvertContext::EnvKey key{canon.root, canon.path + leaves[i].suffix};
+        auto id = ctx_.findSignal(key);
+        if (!id)
+            throw ConvertError("unknown LHS signal: " + std::string(canon.root->name) + key.path);
+        ctx_.bindWireDriver(*id, values[i].second);
+    }
+}
+
 void SymbolConverter::assignContinuousLhs(const ast::Expression& lhs, const ir::ExprPtr& rhs) {
     ConvertContext::Env emptyEnv;
     auto rp = exprConverter_.resolvePath(lhs, emptyEnv);
-    auto id = ctx_.findSignal(ConvertContext::EnvKey{rp.root, rp.unpackedPath});
+    if (!rp.hasSlice) {
+        recordContinuousDriver(rp.root, rp.unpackedPath, *lhs.type, {{"", rhs}});
+        return;
+    }
+    auto canon = ctx_.resolveInOutAlias(rp.root, rp.unpackedPath);
+    auto id = ctx_.findSignal(canon);
     if (!id)
-        throw ConvertError("unknown LHS signal: " + std::string(rp.root->name) + rp.unpackedPath);
-    if (!rp.hasSlice)
-        ctx_.bindWireDriver(*id, rhs);
-    else
-        ctx_.bindWireSliceDriver(*id, rp.hi, rp.lo, rhs);
+        throw ConvertError("unknown LHS signal: " + std::string(canon.root->name) + canon.path);
+    ctx_.bindWireSliceDriver(*id, rp.hi, rp.lo, rhs);
 }
 
 void SymbolConverter::assignContinuousAggregateLhs(const ast::Expression& lhs,
@@ -247,12 +339,70 @@ void SymbolConverter::assignContinuousAggregateLhs(const ast::Expression& lhs,
     if (leaves.size() != values.size())
         throw ConvertError("continuous aggregate assignment leaf count mismatch");
 
-    for (size_t i = 0; i < leaves.size(); ++i) {
-        ConvertContext::EnvKey key{rp.root, rp.unpackedPath + leaves[i].suffix};
-        auto id = ctx_.findSignal(key);
-        if (!id)
-            throw ConvertError("unknown LHS signal: " + std::string(rp.root->name) + key.path);
-        ctx_.bindWireDriver(*id, values[i].second);
+    recordContinuousDriver(rp.root, rp.unpackedPath, *lhs.type, values);
+}
+
+void SymbolConverter::resolveNets() {
+    for (const auto& group : ctx_.netDrivers()) {
+        const auto& netSym = group.canonicalTarget.root->as<ast::NetSymbol>();
+        const ast::SubroutineSymbol* resolver = netSym.netType.getResolutionFunction();
+        auto leaves = TypeConverter::flattenLeaves(*group.valueType);
+
+        ConvertContext::LeafValueList resolved;
+        if (resolver != nullptr) {
+            resolved = stmtConverter_.convertResolutionFunction(*resolver, group.drivers);
+        } else if (group.drivers.size() == 1) {
+            resolved = group.drivers[0];
+        } else {
+            const auto nk = netSym.netType.netKind;
+            const bool isWAnd = (nk == ast::NetType::WAnd || nk == ast::NetType::TriAnd);
+            const bool isWOr = (nk == ast::NetType::WOr || nk == ast::NetType::TriOr);
+            if (!isWAnd && !isWOr) {
+                throw ConvertError("multiple drivers on net without a resolution function: " +
+                                   std::string(netSym.name) + group.canonicalTarget.path);
+            }
+            resolved.reserve(leaves.size());
+            for (size_t k = 0; k < leaves.size(); ++k) {
+                if (!leaves[k].sort.isBV())
+                    throw ConvertError("built-in wired AND/OR requires bit-vector net: " +
+                                       std::string(netSym.name));
+                ir::ExprPtr acc =
+                    TypeConverter::coerceSort(group.drivers[0][k].second, leaves[k].sort);
+                for (size_t d = 1; d < group.drivers.size(); ++d) {
+                    ir::ExprPtr rhs =
+                        TypeConverter::coerceSort(group.drivers[d][k].second, leaves[k].sort);
+                    acc = ir::mkExpr(isWAnd ? ir::Op::BitAnd : ir::Op::BitOr, leaves[k].sort,
+                                     {acc, rhs});
+                }
+                resolved.emplace_back(leaves[k].suffix, std::move(acc));
+            }
+        }
+
+        if (resolved.size() != leaves.size())
+            throw ConvertError("resolved net leaf count mismatch for: " +
+                               std::string(netSym.name));
+
+        for (size_t k = 0; k < leaves.size(); ++k) {
+            ConvertContext::EnvKey key{group.canonicalTarget.root,
+                                       group.canonicalTarget.path + leaves[k].suffix};
+            auto id = ctx_.findSignal(key);
+            if (!id)
+                throw ConvertError("unknown net leaf signal: " + std::string(netSym.name) +
+                                   key.path);
+            ctx_.bindWireDriver(*id, resolved[k].second);
+        }
+    }
+
+    // Connect each child `inout` port's local signal leaves to read the resolved canonical net.
+    for (const auto& [childPortSym, canonTarget] : ctx_.inOutAliases()) {
+        auto leaves = TypeConverter::flattenLeaves(childPortSym->as<ast::ValueSymbol>().getType());
+        for (const auto& leaf : leaves) {
+            auto childId = ctx_.findSignal(ConvertContext::EnvKey{childPortSym, leaf.suffix});
+            auto canonId = ctx_.findSignal(
+                ConvertContext::EnvKey{canonTarget.root, canonTarget.path + leaf.suffix});
+            if (childId && canonId && *childId != *canonId)
+                ctx_.bindWireDriver(*childId, ts().ref(*canonId));
+        }
     }
 }
 

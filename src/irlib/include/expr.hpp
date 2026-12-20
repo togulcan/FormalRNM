@@ -169,11 +169,39 @@ inline ExprPtr mkOr(ExprPtr a, ExprPtr b) {
 
 inline ExprPtr mkImplies(ExprPtr a, ExprPtr b) { return mkOr(mkNot(std::move(a)), std::move(b)); }
 
+inline bool exprSameCond(const ExprPtr& a, const ExprPtr& b) {
+    if (a == b)
+        return true;
+    if (!a || !b || a->op != b->op || a->sort != b->sort)
+        return false;
+    if (a->op == Op::Var)
+        return a->var == b->var;
+    if (a->op == Op::LogNot && a->args.size() == 1 && b->args.size() == 1)
+        return exprSameCond(a->args[0], b->args[0]);
+    return false;
+}
+
 inline ExprPtr mkIte(ExprPtr c, ExprPtr t, ExprPtr f) {
     if (t == f)
         return t;
     if (auto k = c->constBool())
         return *k ? t : f;
+    if (t->op == Op::Ite && exprSameCond(t->args[0], c))
+        t = t->args[1];
+    if (f->op == Op::Ite && exprSameCond(f->args[0], c))
+        f = f->args[2];
+    if (t == f)
+        return t;
+    if (c->sort == Sort::boolean()) {
+        auto tb = t->constBool();
+        auto fb = f->constBool();
+        if (tb && fb) {
+            if (*tb && !*fb)
+                return c;
+            if (!*tb && *fb)
+                return mkNot(std::move(c));
+        }
+    }
     Sort s = t->sort;
     return mkExpr(Op::Ite, s, {std::move(c), std::move(t), std::move(f)});
 }

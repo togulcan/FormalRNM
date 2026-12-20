@@ -17,6 +17,7 @@ class CaseStatement;
 class ConditionalStatement;
 class Expression;
 class ExpressionStatement;
+class ForeachLoopStatement;
 class ForLoopStatement;
 class RepeatLoopStatement;
 class ReturnStatement;
@@ -52,6 +53,8 @@ public:
 
     LeafValueList convertFunctionCall(const slang::ast::SubroutineSymbol& sub,
                                       const std::vector<LeafValueList>& argValues);
+    LeafValueList convertResolutionFunction(const slang::ast::SubroutineSymbol& resolver,
+                                            const std::vector<LeafValueList>& driverValues);
 
 private:
     struct CaseBranch {
@@ -86,11 +89,19 @@ private:
     void convertForLoop(const slang::ast::ForLoopStatement& fl, ConvertContext::Env& blockingEnv,
                         ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond, bool isSequential,
                         ReturnState* retState);
+    void convertForeachLoop(const slang::ast::ForeachLoopStatement& fl,
+                            ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
+                            const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
+    void convertForeachDim(const slang::ast::ForeachLoopStatement& fl, size_t dimIdx,
+                           ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
+                           const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
     void convertRepeatLoop(const slang::ast::RepeatLoopStatement& rl,
                            ConvertContext::Env& blockingEnv, ConvertContext::Env& nbaEnv,
                            const ir::ExprPtr& pathCond, bool isSequential, ReturnState* retState);
     void convertReturn(const slang::ast::ReturnStatement& rs, ConvertContext::Env& blockingEnv,
                        ReturnState* retState);
+    LeafValueList executeFunctionBody(const slang::ast::SubroutineSymbol& sub,
+                                      ConvertContext::Env& fnEnv);
 
     void writeTarget(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs,
                      ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv);

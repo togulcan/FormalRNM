@@ -4,6 +4,7 @@
 // tested and TDD'd completely independently of slang conversion.
 
 #include "bmc.hpp"
+#include "coi.hpp"
 #include "ir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -829,4 +830,114 @@ TEST_CASE("ModelChecker::create dispatches polymorphic BmcEngine and KInductionE
     CHECK(directBmc.check(ts, {.depth = 2}).allPassed());
     KInductionEngine directKind;
     CHECK(directKind.check(ts, {.depth = 2}).allProven());
+}
+
+TEST_CASE("BMC encodes >64-bit Real<->BV conversions and wide BitVec arithmetic accurately",
+          "[bmc][mixed][wide]") {
+    TransitionSystem ts;
+    ts.top = "wide_bv_real";
+
+    // Exercises Z3TsEncoder::linearIntToBV's multi-chunk path (width >= 63) for 70-bit BV.
+    auto rPosHalf = mkExpr(Op::RealToIntRound, Sort::bv(70, true), {mkReal("2.5")});
+    auto rNegHalf = mkExpr(Op::RealToIntRound, Sort::bv(70, true), {mkReal("-2.5")});
+    auto tNeg = mkExpr(Op::RealToIntTrunc, Sort::bv(70, true), {mkReal("-4.9")});
+    auto rUns = mkExpr(Op::RealToIntRound, Sort::bv(70, false), {mkReal("1024.6")});
+
+    // Helper for wide constant via Concat of 6-bit high + 64-bit low.
+    auto mkS70 = [](bool neg, uint64_t lo) {
+        uint64_t hi = neg ? 0x3Fu : 0x0u;
+        return mkExpr(Op::Concat, Sort::bv(70, true), {mkBV(hi, 6, true), mkBV(lo, 64, false)});
+    };
+    auto mkU70 = [](uint64_t hi, uint64_t lo) {
+        return mkExpr(Op::Concat, Sort::bv(70, false), {mkBV(hi, 6, false), mkBV(lo, 64, false)});
+    };
+
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide70_round_pos_half",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {rPosHalf, mkS70(false, 3)}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide70_round_neg_half",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {rNegHalf, mkS70(true, static_cast<uint64_t>(-3))}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide70_trunc_neg",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {tNeg, mkS70(true, static_cast<uint64_t>(-4))}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide70_round_unsigned",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {rUns, mkU70(0, 1025)}),
+        .enable = mkTrue(),
+    });
+
+    // Round-trip IntToReal on 70-bit signed negative & positive values.
+    auto backNeg = mkExpr(Op::IntToReal, Sort::real(), {rNegHalf});
+    auto backUns = mkExpr(Op::IntToReal, Sort::real(), {rUns});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide70_int_to_real_roundtrip",
+        .cond = mkAnd(mkExpr(Op::Eq, Sort::boolean(), {backNeg, mkReal("-3.0")}),
+                      mkExpr(Op::Eq, Sort::boolean(), {backUns, mkReal("1025.0")})),
+        .enable = mkTrue(),
+    });
+
+    // 80-bit unsigned wraparound: (2^80 - 1) + 1 == 0.
+    auto allOnes80 = mkExpr(Op::Concat, Sort::bv(80, false),
+                            {mkBV(0xFFFFu, 16, false), mkBV(~uint64_t{0}, 64, false)});
+    auto one80 = mkExpr(Op::Concat, Sort::bv(80, false), {mkBV(0, 16, false), mkBV(1, 64, false)});
+    auto zero80 = mkExpr(Op::Concat, Sort::bv(80, false), {mkBV(0, 16, false), mkBV(0, 64, false)});
+    auto wrapped80 = mkExpr(Op::Add, Sort::bv(80, false), {allOnes80, one80});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide80_wrap_zero",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {wrapped80, zero80}),
+        .enable = mkTrue(),
+    });
+
+    // Extract bits [79:64] of allOnes80 == 16'hFFFF.
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_wide80_extract_hi",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {mkExtract(allOnes80, 79, 64), mkBV(0xFFFFu, 16)}),
+        .enable = mkTrue(),
+    });
+
+    auto report = check(ts, {.depth = 1});
+    REQUIRE(report.results.size() == 7);
+    for (const auto& r : report.results)
+        CHECK(r.status == CheckStatus::Pass);
+    CHECK(report.allPassed());
+}
+
+TEST_CASE("KInductionEngine and CoiPruner handle depth=0 and empty TransitionSystem cleanly",
+          "[bmc][kinduction][coi]") {
+    TransitionSystem emptyTs;
+    emptyTs.top = "empty_mod";
+    auto emptyCoi = CoiPruner(emptyTs).prune({});
+    CHECK(emptyCoi.pruned.signals.empty());
+    CHECK(emptyCoi.pruned.properties.empty());
+
+    auto kEmpty = KInductionEngine().check(emptyTs, {.depth = 0, .engine = Engine::KInduction});
+    CHECK(kEmpty.results.empty());
+    CHECK(kEmpty.allPassed());
+
+    TransitionSystem ts;
+    ts.top = "depth0_kind";
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_id",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), ts.ref(idX)}),
+        .enable = mkTrue(),
+    });
+    auto kZero = KInductionEngine().check(ts, {.depth = 0, .engine = Engine::KInduction});
+    REQUIRE(kZero.results.size() == 1);
+    CHECK(kZero.results[0].status == CheckStatus::Pass);
 }

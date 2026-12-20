@@ -839,3 +839,308 @@ TEST_CASE("convert handles symbolic early return inside for loop in user functio
     CHECK(ts.signals[*id].kind == SignalKind::Wire);
     CHECK(ts.signals[*id].def != nullptr);
 }
+
+TEST_CASE("convert resolves multi-driver user-defined nettypes with foreach and .size()",
+          "[convert][nettype]") {
+    const std::string sv = R"(
+        package rnm_udn_pkg;
+          typedef struct {
+            real V;
+            real R;
+          } ee_t;
+
+          function automatic real wreal_avg(input real d[]);
+            real s = 0.0;
+            foreach (d[i])
+              s += d[i];
+            return s / $itor(d.size());
+          endfunction
+
+          function automatic ee_t ee_res(input ee_t d[]);
+            real gsum = 0.0;
+            real isum = 0.0;
+            for (int i = 0; i < d.size(); i++) begin
+              if (d[i].R > 0.0) begin
+                real g = 1.0 / d[i].R;
+                gsum += g;
+                isum += d[i].V * g;
+              end
+            end
+            if (gsum > 0.0)
+              return '{V: isum / gsum, R: 1.0 / gsum};
+            return '{V: 0.0, R: 0.0};
+          endfunction
+
+          nettype real wrealavg with wreal_avg;
+          nettype ee_t EEnet    with ee_res;
+        endpackage
+
+        module leaf_drv import rnm_udn_pkg::*; (
+            inout EEnet pin,
+            input real  vsrc,
+            input real  rsrc,
+            output real sensed_v
+        );
+          assign pin = '{V: vsrc, R: rsrc};
+          assign sensed_v = pin.V;
+        endmodule
+
+        module mid_wrap import rnm_udn_pkg::*; (
+            inout EEnet bus,
+            input real  vsrc,
+            input real  rsrc,
+            output real sensed_v
+        );
+          leaf_drv u_leaf (.pin(bus), .vsrc(vsrc), .rsrc(rsrc), .sensed_v(sensed_v));
+        endmodule
+
+        module udn_top import rnm_udn_pkg::*; (
+            input  real v1,
+            input  real v2,
+            output real avg_out,
+            output real ee_v,
+            output real ee_r,
+            output real leaf_v
+        );
+          wrealavg vnet;
+          assign vnet = v1;
+          assign vnet = v2;
+          assign avg_out = vnet;
+
+          wrealavg vinit = 1.25;
+
+          EEnet node;
+          mid_wrap u_m1 (.bus(node), .vsrc(v1), .rsrc(100.0), .sensed_v(leaf_v));
+          assign node = '{V: v2, R: 100.0};
+          assign ee_v = node.V;
+          assign ee_r = node.R;
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("vnet").has_value());
+    REQUIRE(ts.find("vinit").has_value());
+    REQUIRE(ts.find("node.V").has_value());
+    REQUIRE(ts.find("node.R").has_value());
+    REQUIRE(ts.find("u_m1.u_leaf.pin.V").has_value());
+    CHECK(ts.signals[*ts.find("vnet")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("vinit")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("node.V")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("u_m1.u_leaf.pin.V")].kind == SignalKind::Wire);
+}
+
+TEST_CASE("convert handles wand/wor, fixed foreach, and rejects unresolved multi-driver nets",
+          "[convert][nettype][error]") {
+    const std::string okSv = R"(
+        module wired_and_foreach_m (
+            input  logic a,
+            input  logic b,
+            input  real  arr [3:0],
+            output logic y_and,
+            output logic y_or,
+            output real  sum_r
+        );
+          wand w_and;
+          wor  w_or;
+          assign w_and = a;
+          assign w_and = b;
+          assign w_or  = a;
+          assign w_or  = b;
+          assign y_and = w_and;
+          assign y_or  = w_or;
+
+          always_comb begin
+            sum_r = 0.0;
+            foreach (arr[k])
+              sum_r += arr[k];
+          end
+        endmodule
+    )";
+    auto ts = convertInline(okSv);
+    REQUIRE(ts.find("w_and").has_value());
+    REQUIRE(ts.find("w_or").has_value());
+    CHECK(ts.signals[*ts.find("w_and")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("w_or")].kind == SignalKind::Wire);
+
+    const std::string conflictSv = R"(
+        module bad_multi_drv (
+            input real a,
+            input real b
+        );
+          nettype real wreal_plain;
+          wreal_plain bus;
+          assign bus = a;
+          assign bus = b;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(conflictSv), ConvertError);
+}
+
+TEST_CASE("convert synthesizes N-stage has_past chain for multi-tick $past(x, N)",
+          "[convert][sva][past]") {
+    const std::string sv = R"(
+        module past3_m (
+            input logic clk,
+            input logic rst_n,
+            input real  x
+        );
+          p_past3: assert property (@(posedge clk) disable iff (!rst_n)
+              x == $past(x, 3));
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.properties.size() == 1);
+    size_t hasPastCount = 0;
+    size_t pastDelayCount = 0;
+    for (const auto& s : ts.signals) {
+        if (s.isMonitor && s.name.find("__mon_has_past_") == 0)
+            ++hasPastCount;
+        if (s.isMonitor && s.name.find("__mon_past_") == 0)
+            ++pastDelayCount;
+    }
+    CHECK(hasPastCount == 3);
+    CHECK(pastDelayCount == 3);
+
+    const std::string badPastZero = R"(
+        module past0_m (
+            input logic clk,
+            input real  x
+        );
+          p_bad: assert property (@(posedge clk) x == $past(x, 0));
+        endmodule
+    )";
+    TempSvFile badPastFile(badPastZero);
+    auto badRes = elaborate({.files = {badPastFile.str()}});
+    CHECK_FALSE(badRes.ok());
+}
+
+TEST_CASE("convert short-circuits constant if, ternary, and &&/||/-> in loops and recursion",
+          "[convert][loops][func]") {
+    const std::string sv = R"(
+        module short_circuit_m (
+            input  real  ch [0:3],
+            input  real  v,
+            output real  diff_sum,
+            output real  scaled_v,
+            output int   fact4,
+            output logic flag
+        );
+          function automatic int fact(input int n);
+            if (n <= 1) return 1;
+            else return n * fact(n - 1);
+          endfunction
+
+          function automatic real scale_pow2(input real x, input int k);
+            return (k <= 0) ? x : scale_pow2(x + x, k - 1);
+          endfunction
+
+          real prev;
+          always_comb begin
+            diff_sum = 0.0;
+            flag     = 1'b0;
+            prev     = 0.0;
+            for (int i = 0; i < 4; i++) begin
+              prev = (i > 0) ? ch[i - 1] : 0.0;
+              if (i > 0)
+                diff_sum += ch[i] - ch[i - 1];
+              else
+                diff_sum += prev;
+              if (i > 0 && ch[i - 1] > 1.0)
+                flag = 1'b1;
+              if (i == 0 || ch[i - 1] < 0.0)
+                flag = flag;
+            end
+            scaled_v = scale_pow2(v, 3);
+            fact4    = fact(4);
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("diff_sum").has_value());
+    REQUIRE(ts.find("scaled_v").has_value());
+    REQUIRE(ts.find("fact4").has_value());
+    CHECK(ts.signals[*ts.find("diff_sum")].kind == SignalKind::Wire);
+    CHECK(ts.signals[*ts.find("scaled_v")].kind == SignalKind::Wire);
+
+    // Unbounded symbolic recursion must still hit the inline depth cap and throw ConvertError.
+    const std::string unboundedRec = R"(
+        module unbounded_rec_m (
+            input  int n,
+            output int y
+        );
+          function automatic int bad_fact(input int k);
+            if (k <= 1) return 1;
+            else return k * bad_fact(k - 1);
+          endfunction
+          assign y = bad_fact(n);
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(unboundedRec), ConvertError);
+}
+
+TEST_CASE("convert handles complex const-eval loop ops, zero repeat, and uwire conflicts",
+          "[convert][loops][nettype][error]") {
+    const std::string sv = R"(
+        module const_ops_m (
+            input  real  arr [0:7],
+            output real  acc,
+            output logic rpt_untouched
+        );
+          int idx, s, m;
+          always_comb begin
+            acc = 0.0;
+            idx = 0;
+            s   = 0;
+            m   = 0;
+            // Exercises /, %, &, |, ^, <<, >>, >>>, ~, unary -, ternary, extract, concat.
+            for (int i = 0; i < 4; i++) begin
+              idx = (((i * 3) / 2) % 4) | ((1 << 2) & 4);
+              s   = ((idx ^ 0) >> 0) + ((32'sd8 >>> 2) - 2);
+              m   = (s >= 0) ? (s & 7) : 0;
+              acc += arr[m];
+            end
+            rpt_untouched = 1'b1;
+            repeat (0)
+              rpt_untouched = 1'b0;
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    REQUIRE(ts.find("acc").has_value());
+    REQUIRE(ts.find("rpt_untouched").has_value());
+    auto rptDef = ts.signals[*ts.find("rpt_untouched")].def;
+    REQUIRE(rptDef != nullptr);
+    REQUIRE(rptDef->constBool().has_value());
+    CHECK(*rptDef->constBool() == true);
+
+    const std::string multiWire = R"(
+        module multi_wire_err (
+            input logic a,
+            input logic b,
+            output logic y
+        );
+          wire w;
+          assign w = a;
+          assign w = b;
+          assign y = w;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiWire), ConvertError);
+
+    const std::string multiUwire = R"(
+        module multi_uwire_err (
+            input logic a,
+            input logic b,
+            output logic y
+        );
+          uwire uw;
+          assign uw = a;
+          assign uw = b;
+          assign y = uw;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiUwire), ConvertError);
+}

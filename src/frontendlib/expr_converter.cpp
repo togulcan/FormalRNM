@@ -30,6 +30,190 @@ namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
 
+namespace {
+
+bool isPureConstReal(const ir::ExprPtr& e) {
+    if (!e || !e->sort.isReal())
+        return false;
+    switch (e->op) {
+        case ir::Op::ConstReal: return true;
+        case ir::Op::Neg: return e->args.size() == 1 && isPureConstReal(e->args[0]);
+        case ir::Op::Add:
+        case ir::Op::Sub:
+        case ir::Op::Mul:
+        case ir::Op::Div:
+            return e->args.size() == 2 && isPureConstReal(e->args[0]) &&
+                   isPureConstReal(e->args[1]);
+        default: return false;
+    }
+}
+
+/// Exact sign (-1, 0, +1) of a pure-constant Real expression without floating-point rounding.
+std::optional<int> exactConstRealSign(const ir::ExprPtr& e) {
+    if (!e || !e->sort.isReal())
+        return std::nullopt;
+    switch (e->op) {
+        case ir::Op::ConstReal: {
+            const std::string& s = e->text;
+            if (s.empty())
+                return std::nullopt;
+            size_t pos = 0;
+            bool neg = false;
+            if (s[pos] == '-') {
+                neg = true;
+                ++pos;
+            } else if (s[pos] == '+') {
+                ++pos;
+            }
+            bool anyNonZero = false;
+            bool anyDigit = false;
+            for (; pos < s.size(); ++pos) {
+                char c = s[pos];
+                if (c == 'e' || c == 'E')
+                    break;
+                if (c >= '1' && c <= '9') {
+                    anyNonZero = true;
+                    anyDigit = true;
+                } else if (c == '0') {
+                    anyDigit = true;
+                } else if (c != '.') {
+                    return std::nullopt;
+                }
+            }
+            if (!anyDigit)
+                return std::nullopt;
+            if (!anyNonZero)
+                return 0;
+            return neg ? -1 : 1;
+        }
+        case ir::Op::Neg: {
+            auto s = exactConstRealSign(e->args[0]);
+            return s ? std::optional<int>(-*s) : std::nullopt;
+        }
+        case ir::Op::Add: {
+            auto a = exactConstRealSign(e->args[0]);
+            auto b = exactConstRealSign(e->args[1]);
+            if (!a || !b)
+                return std::nullopt;
+            if (*a == 0) return *b;
+            if (*b == 0) return *a;
+            if (*a == *b) return *a;
+            return std::nullopt;
+        }
+        case ir::Op::Mul:
+        case ir::Op::Div: {
+            auto a = exactConstRealSign(e->args[0]);
+            auto b = exactConstRealSign(e->args[1]);
+            if (!a || !b)
+                return std::nullopt;
+            if (e->op == ir::Op::Div && *b == 0)
+                return std::nullopt;
+            if (*a == 0 || *b == 0)
+                return 0;
+            return (*a) * (*b);
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+/// Follows pure pass-through Wire aliases (e.g. child module input port `u_bit.en -> dac_en`)
+/// so identical conditions across generated child instances merge into a single ITE.
+ir::ExprPtr peelWireAlias(const ir::TransitionSystem& ts, ir::ExprPtr e) {
+    for (int hop = 0; hop < 16 && e && e->op == ir::Op::Var; ++hop) {
+        if (e->var >= ts.signals.size())
+            break;
+        const auto& sig = ts.signals[e->var];
+        if (sig.kind != ir::SignalKind::Wire || !sig.def)
+            break;
+        if (sig.def->op != ir::Op::Var && sig.def->op != ir::Op::LogNot)
+            break;
+        e = sig.def;
+    }
+    return e;
+}
+
+bool sameCondViaAliases(const ir::TransitionSystem& ts, const ir::ExprPtr& a,
+                        const ir::ExprPtr& b) {
+    if (ir::exprSameCond(a, b))
+        return true;
+    ir::ExprPtr pa = peelWireAlias(ts, a);
+    ir::ExprPtr pb = peelWireAlias(ts, b);
+    if (ir::exprSameCond(pa, pb))
+        return true;
+    if (pa && pb && pa->op == ir::Op::LogNot && pb->op == ir::Op::LogNot &&
+        pa->args.size() == 1 && pb->args.size() == 1) {
+        return sameCondViaAliases(ts, pa->args[0], pb->args[0]);
+    }
+    return false;
+}
+
+/// Exact algebraic simplification & ITE-linearization for Real binary ops.
+/// Eliminates dead `/0` branches and keeps constant-resistance EEnet resolution in QF_LRA.
+ir::ExprPtr mkRealBinOp(const ir::TransitionSystem& ts, ir::Op op, const ir::ExprPtr& l,
+                        const ir::ExprPtr& r, const ir::Sort& outSort) {
+    auto ls = exactConstRealSign(l);
+    auto rs = exactConstRealSign(r);
+
+    // Exact arithmetic identities with 0.0.
+    if (op == ir::Op::Add) {
+        if (ls && *ls == 0) return r;
+        if (rs && *rs == 0) return l;
+    } else if (op == ir::Op::Sub) {
+        if (rs && *rs == 0) return l;
+    } else if (op == ir::Op::Mul) {
+        if ((ls && *ls == 0) || (rs && *rs == 0))
+            return ir::mkReal("0.0");
+    }
+
+    // Exact constant-vs-zero comparison folding (e.g. `R_i > 0.0`, `0.0 > 0.0`, `g_sum > 0.0`).
+    if (outSort == ir::Sort::boolean() && ls && rs && (*ls == 0 || *rs == 0)) {
+        int diff = *ls - *rs; // exact ordering since at least one operand is 0
+        bool res = false;
+        if (op == ir::Op::Eq) res = (diff == 0);
+        else if (op == ir::Op::Ne) res = (diff != 0);
+        else if (op == ir::Op::Lt) res = (diff < 0);
+        else if (op == ir::Op::Le) res = (diff <= 0);
+        else if (op == ir::Op::Gt) res = (diff > 0);
+        else if (op == ir::Op::Ge) res = (diff >= 0);
+        else return ir::mkExpr(op, outSort, {l, r});
+        return res ? ir::mkTrue() : ir::mkFalse();
+    }
+
+    // Merge two ITEs with the exact same condition (or pass-through wire alias).
+    if (l->op == ir::Op::Ite && r->op == ir::Op::Ite &&
+        sameCondViaAliases(ts, l->args[0], r->args[0])) {
+        ir::ExprPtr cond = peelWireAlias(ts, l->args[0]);
+        return ir::mkIte(cond, mkRealBinOp(ts, op, l->args[1], r->args[1], outSort),
+                         mkRealBinOp(ts, op, l->args[2], r->args[2], outSort));
+    }
+
+    // Distribute pure-constant Real operand into an ITE (linear, no blowup).
+    if (l->op == ir::Op::Ite && isPureConstReal(r)) {
+        ir::ExprPtr cond = peelWireAlias(ts, l->args[0]);
+        return ir::mkIte(cond, mkRealBinOp(ts, op, l->args[1], r, outSort),
+                         mkRealBinOp(ts, op, l->args[2], r, outSort));
+    }
+    if (r->op == ir::Op::Ite && isPureConstReal(l)) {
+        ir::ExprPtr cond = peelWireAlias(ts, r->args[0]);
+        return ir::mkIte(cond, mkRealBinOp(ts, op, l, r->args[1], outSort),
+                         mkRealBinOp(ts, op, l, r->args[2], outSort));
+    }
+
+    // Lift Real division over an ITE divisor with a constant branch (`i_sum / ite(en, G, 0.0)`),
+    // turning conditional constant-conductance EEnet dividers into pure QF_LRA.
+    if (op == ir::Op::Div && r->op == ir::Op::Ite &&
+        (isPureConstReal(r->args[1]) || isPureConstReal(r->args[2]))) {
+        ir::ExprPtr cond = peelWireAlias(ts, r->args[0]);
+        return ir::mkIte(cond, mkRealBinOp(ts, op, l, r->args[1], outSort),
+                         mkRealBinOp(ts, op, l, r->args[2], outSort));
+    }
+
+    return ir::mkExpr(op, outSort, {l, r});
+}
+
+} // namespace
+
 ExprConverter::ExprConverter(ConvertContext& ctx) : AstConverterBase(ctx) {}
 
 ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::ExprPtr& rawL,
@@ -67,6 +251,29 @@ ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::Exp
     }
     ir::ExprPtr l = TypeConverter::coerceSort(rawL, commonSort);
     ir::ExprPtr r = TypeConverter::coerceSort(rawR, commonSort);
+
+    if (commonSort.isReal()) {
+        switch (op) {
+            case BO::Add: return mkRealBinOp(ts(), ir::Op::Add, l, r, commonSort);
+            case BO::Subtract: return mkRealBinOp(ts(), ir::Op::Sub, l, r, commonSort);
+            case BO::Multiply: return mkRealBinOp(ts(), ir::Op::Mul, l, r, commonSort);
+            case BO::Divide: return mkRealBinOp(ts(), ir::Op::Div, l, r, commonSort);
+            case BO::Equality:
+            case BO::CaseEquality:
+                return mkRealBinOp(ts(), ir::Op::Eq, l, r, ir::Sort::boolean());
+            case BO::Inequality:
+            case BO::CaseInequality:
+                return mkRealBinOp(ts(), ir::Op::Ne, l, r, ir::Sort::boolean());
+            case BO::LessThan: return mkRealBinOp(ts(), ir::Op::Lt, l, r, ir::Sort::boolean());
+            case BO::LessThanEqual: return mkRealBinOp(ts(), ir::Op::Le, l, r, ir::Sort::boolean());
+            case BO::GreaterThan: return mkRealBinOp(ts(), ir::Op::Gt, l, r, ir::Sort::boolean());
+            case BO::GreaterThanEqual:
+                return mkRealBinOp(ts(), ir::Op::Ge, l, r, ir::Sort::boolean());
+            default:
+                (void)resultSort;
+                throw ConvertError("unsupported real binary operator");
+        }
+    }
 
     switch (op) {
         case BO::Add: return ir::mkExpr(ir::Op::Add, commonSort, {l, r});
@@ -129,6 +336,21 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
             if (!resSort)
                 throw ConvertError("unsupported binary expression result type");
             ir::ExprPtr l = convert(b.left(), env);
+            // IEEE 1800 §11.4.7: short-circuit constant LHS for &&, ||, -> so guarded
+            // loop expressions like `i > 0 && arr[i - 1] > 0.0` never touch OOB indices.
+            if (b.op == ast::BinaryOperator::LogicalAnd) {
+                if (auto lv = TypeConverter::tryEvalConstInt(TypeConverter::toBool(l));
+                    lv && *lv == 0)
+                    return ir::mkFalse();
+            } else if (b.op == ast::BinaryOperator::LogicalOr) {
+                if (auto lv = TypeConverter::tryEvalConstInt(TypeConverter::toBool(l));
+                    lv && *lv != 0)
+                    return ir::mkTrue();
+            } else if (b.op == ast::BinaryOperator::LogicalImplication) {
+                if (auto lv = TypeConverter::tryEvalConstInt(TypeConverter::toBool(l));
+                    lv && *lv == 0)
+                    return ir::mkTrue();
+            }
             ir::ExprPtr r = convert(b.right(), env);
             return convertBinaryOp(b.op, l, r, *resSort);
         }
@@ -245,6 +467,15 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
                 base->unpackedPath += "[" + std::to_string(*idx) + "]";
                 return base;
             }
+            if (baseCanon.kind == ast::SymbolKind::DynamicArrayType) {
+                auto sz = ctx_.findDynamicArraySize(base->root);
+                if (!sz)
+                    throw ConvertError("dynamic array has unknown size in FormalRNM subset");
+                if (*idx < 0 || static_cast<uint64_t>(*idx) >= *sz)
+                    throw ConvertError("dynamic array index out of bounds");
+                base->unpackedPath += "[" + std::to_string(*idx) + "]";
+                return base;
+            }
             const auto range = sel.value().type->getFixedRange();
             if (!range.containsPoint(static_cast<int32_t>(*idx)))
                 throw ConvertError("packed element-select index out of bounds");
@@ -307,6 +538,8 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
             ir::ExprPtr cond = ir::mkTrue();
             for (const auto& item : c.conditions)
                 cond = ir::mkAnd(cond, TypeConverter::toBool(convert(*item.expr, env)));
+            if (auto cv = TypeConverter::tryEvalConstInt(cond))
+                return convertAggregate(*cv != 0 ? c.left() : c.right(), env);
             auto tVals = convertAggregate(c.left(), env);
             auto fVals = convertAggregate(c.right(), env);
             if (tVals.size() != fVals.size() || tVals.size() != leaves.size())
@@ -477,6 +710,8 @@ ir::ExprPtr ExprConverter::convertConditionalOp(const ast::ConditionalExpression
     ir::ExprPtr cond = ir::mkTrue();
     for (const auto& item : c.conditions)
         cond = ir::mkAnd(cond, TypeConverter::toBool(convert(*item.expr, env)));
+    if (auto cv = TypeConverter::tryEvalConstInt(cond))
+        return TypeConverter::coerceSort(convert(*cv != 0 ? c.left() : c.right(), env), *resSort);
     ir::ExprPtr tVal = TypeConverter::coerceSort(convert(c.left(), env), *resSort);
     ir::ExprPtr fVal = TypeConverter::coerceSort(convert(c.right(), env), *resSort);
     return ir::mkIte(cond, tVal, fVal);
@@ -529,6 +764,11 @@ ir::ExprPtr ExprConverter::convertElementSelect(const ast::ElementSelectExpressi
                 return val;
         }
         throw ConvertError("failed to resolve unpacked array element: " + targetKey);
+    }
+    if (baseCanon.kind == ast::SymbolKind::DynamicArrayType) {
+        if (auto rp = tryResolvePath(sel, env))
+            return ctx_.readSymbol(*rp->root, env, rp->unpackedPath);
+        throw ConvertError("unsupported dynamic array element select expression");
     }
 
     ir::ExprPtr val = convert(sel.value(), env);
@@ -638,7 +878,29 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
         ir::ExprPtr a = convert(*args[0], env);
         if (a->sort.isReal())
             return a;
+        if (auto c = TypeConverter::tryEvalConstInt(a))
+            return ir::mkReal(std::to_string(*c) + ".0");
         return ir::mkExpr(ir::Op::IntToReal, ir::Sort::real(), {a});
+    }
+
+    if (name == "size" || name == "$size") {
+        if (args.empty())
+            throw ConvertError(std::string(name) + " expects an array argument");
+        const auto& canon = args[0]->type->getCanonicalType();
+        if (canon.kind == ast::SymbolKind::DynamicArrayType) {
+            if (const auto* nv = args[0]->as_if<ast::ValueExpressionBase>()) {
+                if (auto sz = ctx_.findDynamicArraySize(&nv->symbol))
+                    return ir::mkBV(*sz, 32, /*isSigned=*/true);
+            }
+            throw ConvertError("cannot statically determine dynamic array size");
+        }
+        if (canon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
+            return ir::mkBV(canon.as<ast::FixedSizeUnpackedArrayType>().range.width(), 32,
+                            /*isSigned=*/true);
+        }
+        if (canon.hasFixedRange())
+            return ir::mkBV(canon.getFixedRange().width(), 32, /*isSigned=*/true);
+        throw ConvertError("unsupported operand type for " + std::string(name));
     }
 
     if (name == "$rtoi") {
@@ -681,7 +943,7 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
             auto monId = ctx_.synthesizeMonitor("past", cur->sort, /*init=*/nullptr, cur);
             cur = ts().ref(monId);
         }
-        ctx_.markUsedPast();
+        ctx_.markUsedPast(static_cast<uint32_t>(ticks));
         return cur;
     }
 

@@ -30,6 +30,9 @@ ir::TransitionSystem AstConverter::convert() {
     // Pass 2: Convert port connections, continuous assigns, procedural blocks, and properties.
     symbolConverter.convertHierarchy(top);
 
+    // Pass 3: Resolve multi-driver/user-defined nets and connect inout port aliases.
+    symbolConverter.resolveNets();
+
     return ctx.takeTransitionSystem();
 }
 

@@ -22,6 +22,7 @@ class Expression;
 class InstanceSymbol;
 class RangeSelectExpression;
 class Symbol;
+class Type;
 } // namespace slang::ast
 
 namespace formalrnm {
@@ -50,22 +51,54 @@ public:
     using Env = std::unordered_map<EnvKey, ir::ExprPtr, EnvKeyHash>;
     using LeafValueList = std::vector<std::pair<std::string, ir::ExprPtr>>;
 
-    /// RAII scope guard for tracking `$past` usage within a single SVA simple expression.
+    /// Accumulated continuous drivers targeting a canonical net (or net array element).
+    struct NetDriverGroup {
+        EnvKey canonicalTarget;
+        const slang::ast::Type* valueType = nullptr;
+        std::vector<LeafValueList> drivers;
+    };
+
+    /// RAII scope guard binding the concrete element count of a dynamic array formal parameter.
+    class DynamicArrayScope {
+    public:
+        DynamicArrayScope(ConvertContext& ctx, const slang::ast::Symbol* sym, uint32_t size) :
+            ctx_(ctx), sym_(sym), prev_(ctx.findDynamicArraySize(sym)) {
+            ctx_.setDynamicArraySize(sym_, size);
+        }
+        ~DynamicArrayScope() {
+            if (prev_)
+                ctx_.setDynamicArraySize(sym_, *prev_);
+            else
+                ctx_.eraseDynamicArraySize(sym_);
+        }
+
+        DynamicArrayScope(const DynamicArrayScope&) = delete;
+        DynamicArrayScope& operator=(const DynamicArrayScope&) = delete;
+
+    private:
+        ConvertContext& ctx_;
+        const slang::ast::Symbol* sym_;
+        std::optional<uint32_t> prev_;
+    };
+
+    /// RAII scope guard for tracking max `$past` / sampled-value tick depth within a single SVA
+    /// simple expression (1 for `$rose`/`$fell`/`$stable`/`$changed`/`$past(x)`, N for `$past(x, N)`).
     class PastScope {
     public:
-        explicit PastScope(ConvertContext& ctx) : ctx_(ctx), prev_(ctx.activeUsedPast()) {
-            ctx_.setActiveUsedPast(false);
+        explicit PastScope(ConvertContext& ctx) : ctx_(ctx), prev_(ctx.activePastTicks()) {
+            ctx_.setActivePastTicks(0);
         }
-        ~PastScope() { ctx_.setActiveUsedPast(prev_); }
+        ~PastScope() { ctx_.setActivePastTicks(prev_); }
 
         PastScope(const PastScope&) = delete;
         PastScope& operator=(const PastScope&) = delete;
 
-        bool usedPast() const { return ctx_.activeUsedPast(); }
+        uint32_t pastTicks() const { return ctx_.activePastTicks(); }
+        bool usedPast() const { return ctx_.activePastTicks() > 0; }
 
     private:
         ConvertContext& ctx_;
-        bool prev_;
+        uint32_t prev_;
     };
 
     /// RAII scope guard binding the active LHS value for slang's `LValueReferenceExpression`
@@ -118,21 +151,43 @@ public:
                                  const std::string& label);
     void addProperty(ir::Property prop);
 
-    void markUsedPast() { activeUsedPast_ = true; }
-    bool activeUsedPast() const { return activeUsedPast_; }
-    void setActiveUsedPast(bool used) { activeUsedPast_ = used; }
+    void markUsedPast(uint32_t ticks = 1) {
+        if (ticks > activePastTicks_)
+            activePastTicks_ = ticks;
+    }
+    uint32_t activePastTicks() const { return activePastTicks_; }
+    void setActivePastTicks(uint32_t ticks) { activePastTicks_ = ticks; }
 
     const ir::ExprPtr& activeLValue() const { return activeLValue_; }
     void setActiveLValue(ir::ExprPtr val) { activeLValue_ = std::move(val); }
+
+    std::optional<uint32_t> findDynamicArraySize(const slang::ast::Symbol* sym) const;
+    void setDynamicArraySize(const slang::ast::Symbol* sym, uint32_t size);
+    void eraseDynamicArraySize(const slang::ast::Symbol* sym);
+
+    void recordInOutAlias(const slang::ast::Symbol* childPortSym, const EnvKey& parentTarget);
+    EnvKey resolveInOutAlias(const slang::ast::Symbol* sym, const std::string& path) const;
+    const std::vector<std::pair<const slang::ast::Symbol*, EnvKey>>& inOutAliases() const {
+        return inOutAliasList_;
+    }
+
+    void addNetDriver(const EnvKey& canonicalTarget, const slang::ast::Type& valueType,
+                      LeafValueList values);
+    const std::vector<NetDriverGroup>& netDrivers() const { return netDrivers_; }
 
 private:
     Design& design_;
     const slang::SourceManager& sm_;
     ir::TransitionSystem ts_;
     std::unordered_map<EnvKey, ir::SignalId, EnvKeyHash> symToSig_;
+    std::unordered_map<const slang::ast::Symbol*, uint32_t> dynArraySizes_;
+    std::unordered_map<const slang::ast::Symbol*, EnvKey> inOutAliasMap_;
+    std::vector<std::pair<const slang::ast::Symbol*, EnvKey>> inOutAliasList_;
+    std::unordered_map<EnvKey, size_t, EnvKeyHash> netDriverIdx_;
+    std::vector<NetDriverGroup> netDrivers_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
-    bool activeUsedPast_ = false;
+    uint32_t activePastTicks_ = 0;
     ir::ExprPtr activeLValue_;
 };
 

@@ -8,6 +8,7 @@
 #include <slang/ast/expressions/AssertionExpr.h>
 #include <slang/ast/statements/MiscStatements.h>
 
+#include <algorithm>
 #include <optional>
 
 namespace formalrnm::frontend {
@@ -54,11 +55,19 @@ const ast::AssertionExpr& AssertionConverter::unwrapSequenceParens(const ast::As
     return *cur;
 }
 
-ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCond) {
-    // Per-property valid-previous-cycle monitor: init = 0, next = !disableCond.
-    auto id = ctx_.synthesizeMonitor("has_past", ir::Sort::boolean(), ir::mkFalse(),
-                                     ir::mkNot(disableCond));
-    return ts().ref(id);
+ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCond, uint32_t ticks) {
+    // Per-property valid-history monitor chain: 0 for cycles 0..ticks-1, 1 once `ticks`
+    // consecutive non-disabled cycles have elapsed.
+    if (ticks == 0)
+        return ir::mkTrue();
+    ir::ExprPtr notDisabled = ir::mkNot(disableCond);
+    ir::ExprPtr cur = ir::mkTrue();
+    for (uint32_t k = 0; k < ticks; ++k) {
+        auto id = ctx_.synthesizeMonitor("has_past", ir::Sort::boolean(), ir::mkFalse(),
+                                         ir::mkAnd(notDisabled, cur));
+        cur = ts().ref(id);
+    }
+    return cur;
 }
 
 ir::ExprPtr AssertionConverter::delaySignal(const ir::ExprPtr& sig, uint32_t dMin, uint32_t dMax,
@@ -84,7 +93,8 @@ ir::ExprPtr AssertionConverter::delaySignal(const ir::ExprPtr& sig, uint32_t dMi
 }
 
 ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& ae,
-                                                     const ir::ExprPtr& disableCond, bool& usedPast,
+                                                     const ir::ExprPtr& disableCond,
+                                                     uint32_t& pastTicks,
                                                      const ir::ExprPtr& initialSeed) {
     const ast::AssertionExpr& inner = unwrapSequenceParens(ae);
     if (inner.kind == ast::AssertionExprKind::SequenceConcat) {
@@ -97,12 +107,13 @@ ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& a
             uint32_t dMin = elem.delay.min;
             uint32_t dMax = *elem.delay.max;
 
-            // Each element that uses $past/$rose/$fell/$stable/$changed is self-guarded on cycle 0
-            // here so callers do not synthesize redundant outer has_past monitors.
-            bool elemUsedPast = false;
-            ir::ExprPtr elemExpr = convertSequenceMatch(*elem.sequence, disableCond, elemUsedPast);
-            if (elemUsedPast)
-                elemExpr = ir::mkAnd(getOrCreateHasPast(disableCond), elemExpr);
+            // Each element that uses $past/$rose/$fell/$stable/$changed is self-guarded for its
+            // exact history depth here so callers do not synthesize redundant outer monitors.
+            uint32_t elemPastTicks = 0;
+            ir::ExprPtr elemExpr =
+                convertSequenceMatch(*elem.sequence, disableCond, elemPastTicks);
+            if (elemPastTicks > 0)
+                elemExpr = ir::mkAnd(getOrCreateHasPast(disableCond, elemPastTicks), elemExpr);
 
             if (i == 0 && !cur) {
                 if (dMax == 0)
@@ -116,7 +127,7 @@ ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& a
         return cur ? cur : ir::mkTrue();
     }
 
-    ir::ExprPtr res = convertAssertionBool(inner, usedPast);
+    ir::ExprPtr res = convertAssertionBool(inner, pastTicks);
     if (initialSeed)
         return ir::mkAnd(initialSeed, res);
     return res;
@@ -143,11 +154,11 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
         if (concat.elements.size() == 1) {
             const auto& elem = concat.elements[0];
             trig = delaySignal(trig, elem.delay.min, elem.delay.min, disableCond);
-            bool consUsedPast = false;
-            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consUsedPast);
+            uint32_t consPastTicks = 0;
+            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPastTicks);
             prop.enable = ir::mkAnd(notDisabled, trig);
-            if (consUsedPast)
-                prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond));
+            if (consPastTicks > 0)
+                prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond, consPastTicks));
             prop.cond = elemExpr;
             ctx_.addProperty(std::move(prop));
             return;
@@ -156,10 +167,11 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
         ir::ExprPtr allOk = ir::mkTrue();
         for (const auto& elem : concat.elements) {
             trig = delaySignal(trig, elem.delay.min, elem.delay.min, disableCond);
-            bool consUsedPast = false;
-            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consUsedPast);
+            uint32_t consPastTicks = 0;
+            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPastTicks);
             ir::ExprPtr stepTrig =
-                consUsedPast ? ir::mkAnd(trig, getOrCreateHasPast(disableCond)) : trig;
+                consPastTicks > 0 ? ir::mkAnd(trig, getOrCreateHasPast(disableCond, consPastTicks))
+                                  : trig;
             allOk = ir::mkAnd(allOk, ir::mkImplies(stepTrig, elemExpr));
         }
         prop.enable = notDisabled;
@@ -174,10 +186,10 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
         const auto& elem = concat.elements[0];
         uint32_t dMin = elem.delay.min;
         uint32_t dMax = *elem.delay.max;
-        bool consUsedPast = false;
-        ir::ExprPtr b = convertAssertionBool(*elem.sequence, consUsedPast);
-        if (consUsedPast)
-            b = ir::mkAnd(getOrCreateHasPast(disableCond), b);
+        uint32_t consPastTicks = 0;
+        ir::ExprPtr b = convertAssertionBool(*elem.sequence, consPastTicks);
+        if (consPastTicks > 0)
+            b = ir::mkAnd(getOrCreateHasPast(disableCond, consPastTicks), b);
 
         // Overlapping-safe pending-obligation shift register for `##[dMin:dMax] b`.
         ir::ExprPtr cur = (dMin == 0) ? ir::mkAnd(baseTrig, ir::mkNot(b)) : baseTrig;
@@ -204,18 +216,20 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
     ir::ExprPtr notDisabled = ir::mkNot(disableCond);
     const bool isNonOverlapped = bin.op == ast::BinaryAssertionOperator::NonOverlappedImplication;
 
-    bool antUsedPast = false;
-    ir::ExprPtr ant = convertSequenceMatch(bin.left, disableCond, antUsedPast);
+    uint32_t antPastTicks = 0;
+    ir::ExprPtr ant = convertSequenceMatch(bin.left, disableCond, antPastTicks);
     ir::ExprPtr antGuard =
-        antUsedPast ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond)) : notDisabled;
+        antPastTicks > 0 ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, antPastTicks))
+                         : notDisabled;
     ir::ExprPtr rawTrig = ir::mkAnd(antGuard, ant);
     ir::ExprPtr baseTrig = isNonOverlapped ? delaySignal(rawTrig, 1, 1, disableCond) : rawTrig;
 
     const ast::AssertionExpr& rhs = unwrapSequenceParens(bin.right);
     if (rhs.kind == ast::AssertionExprKind::SequenceConcat) {
         if (prop.kind == ir::Property::Kind::Cover) {
-            bool consUsedPast = false;
-            ir::ExprPtr matchExpr = convertSequenceMatch(rhs, disableCond, consUsedPast, baseTrig);
+            uint32_t consPastTicks = 0;
+            ir::ExprPtr matchExpr =
+                convertSequenceMatch(rhs, disableCond, consPastTicks, baseTrig);
             prop.enable = notDisabled;
             prop.cond = matchExpr;
             ctx_.addProperty(std::move(prop));
@@ -226,18 +240,19 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
         return;
     }
 
-    bool consUsedPast = false;
-    ir::ExprPtr cons = convertAssertionBool(bin.right, consUsedPast);
+    uint32_t consPastTicks = 0;
+    ir::ExprPtr cons = convertAssertionBool(bin.right, consPastTicks);
     if (isNonOverlapped) {
         prop.enable = ir::mkAnd(notDisabled, baseTrig);
-        if (consUsedPast)
-            prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond));
+        if (consPastTicks > 0)
+            prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond, consPastTicks));
         prop.cond = cons;
     } else {
+        uint32_t maxTicks = std::max(antPastTicks, consPastTicks);
         prop.antecedent = ant;
         prop.cond = ir::mkImplies(ant, cons);
-        prop.enable = (antUsedPast || consUsedPast)
-                          ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond))
+        prop.enable = maxTicks > 0
+                          ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, maxTicks))
                           : notDisabled;
     }
     ctx_.addProperty(std::move(prop));
@@ -315,14 +330,16 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
         return;
     }
 
-    bool usedPast = false;
-    ir::ExprPtr cond = convertSequenceMatch(*spec, disableCond, usedPast);
-    prop.enable = usedPast ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond)) : notDisabled;
+    uint32_t pastTicks = 0;
+    ir::ExprPtr cond = convertSequenceMatch(*spec, disableCond, pastTicks);
+    prop.enable = pastTicks > 0 ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, pastTicks))
+                                : notDisabled;
     prop.cond = cond;
     ctx_.addProperty(std::move(prop));
 }
 
-ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& ae, bool& usedPast) {
+ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& ae,
+                                                     uint32_t& pastTicks) {
     ConvertContext::Env emptyEnv;
     switch (ae.kind) {
         case ast::AssertionExprKind::Simple: {
@@ -331,30 +348,30 @@ ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& a
                 throw ConvertError("SVA sequence repetitions are not supported in Phase 1");
             ConvertContext::PastScope scope(ctx_);
             ir::ExprPtr res = TypeConverter::toBool(exprConverter_.convert(simp.expr, emptyEnv));
-            if (scope.usedPast())
-                usedPast = true;
+            if (scope.pastTicks() > pastTicks)
+                pastTicks = scope.pastTicks();
             return res;
         }
         case ast::AssertionExprKind::Clocking:
-            return convertAssertionBool(ae.as<ast::ClockingAssertionExpr>().expr, usedPast);
+            return convertAssertionBool(ae.as<ast::ClockingAssertionExpr>().expr, pastTicks);
         case ast::AssertionExprKind::StrongWeak:
-            return convertAssertionBool(ae.as<ast::StrongWeakAssertionExpr>().expr, usedPast);
+            return convertAssertionBool(ae.as<ast::StrongWeakAssertionExpr>().expr, pastTicks);
         case ast::AssertionExprKind::SequenceWithMatch: {
             const auto& swm = ae.as<ast::SequenceWithMatchExpr>();
             if (swm.repetition.has_value() || !swm.matchItems.empty())
                 throw ConvertError("SVA sequence repetitions and match items are not supported");
-            return convertAssertionBool(swm.expr, usedPast);
+            return convertAssertionBool(swm.expr, pastTicks);
         }
         case ast::AssertionExprKind::Unary: {
             const auto& u = ae.as<ast::UnaryAssertionExpr>();
             if (u.op == ast::UnaryAssertionOperator::Not)
-                return ir::mkNot(convertAssertionBool(u.expr, usedPast));
+                return ir::mkNot(convertAssertionBool(u.expr, pastTicks));
             throw ConvertError("unsupported unary SVA operator");
         }
         case ast::AssertionExprKind::Binary: {
             const auto& b = ae.as<ast::BinaryAssertionExpr>();
-            ir::ExprPtr l = convertAssertionBool(b.left, usedPast);
-            ir::ExprPtr r = convertAssertionBool(b.right, usedPast);
+            ir::ExprPtr l = convertAssertionBool(b.left, pastTicks);
+            ir::ExprPtr r = convertAssertionBool(b.right, pastTicks);
             switch (b.op) {
                 case ast::BinaryAssertionOperator::And: return ir::mkAnd(l, r);
                 case ast::BinaryAssertionOperator::Or: return ir::mkOr(l, r);

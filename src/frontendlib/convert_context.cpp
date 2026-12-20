@@ -179,4 +179,54 @@ void ConvertContext::addProperty(ir::Property prop) {
     ts_.properties.push_back(std::move(prop));
 }
 
+std::optional<uint32_t> ConvertContext::findDynamicArraySize(const ast::Symbol* sym) const {
+    if (auto it = dynArraySizes_.find(sym); it != dynArraySizes_.end())
+        return it->second;
+    return std::nullopt;
+}
+
+void ConvertContext::setDynamicArraySize(const ast::Symbol* sym, uint32_t size) {
+    dynArraySizes_[sym] = size;
+}
+
+void ConvertContext::eraseDynamicArraySize(const ast::Symbol* sym) {
+    dynArraySizes_.erase(sym);
+}
+
+void ConvertContext::recordInOutAlias(const ast::Symbol* childPortSym, const EnvKey& parentTarget) {
+    EnvKey canonical = resolveInOutAlias(parentTarget.root, parentTarget.path);
+    inOutAliasMap_[childPortSym] = canonical;
+    inOutAliasList_.emplace_back(childPortSym, std::move(canonical));
+}
+
+ConvertContext::EnvKey ConvertContext::resolveInOutAlias(const ast::Symbol* sym,
+                                                         const std::string& path) const {
+    EnvKey cur{sym, path};
+    // Guard against cyclic aliases with a small hop cap.
+    for (uint32_t hop = 0; hop < 64; ++hop) {
+        auto it = inOutAliasMap_.find(cur.root);
+        if (it == inOutAliasMap_.end())
+            break;
+        cur.root = it->second.root;
+        cur.path = it->second.path + cur.path;
+    }
+    return cur;
+}
+
+void ConvertContext::addNetDriver(const EnvKey& canonicalTarget, const ast::Type& valueType,
+                                  LeafValueList values) {
+    auto it = netDriverIdx_.find(canonicalTarget);
+    if (it == netDriverIdx_.end()) {
+        size_t idx = netDrivers_.size();
+        netDriverIdx_.emplace(canonicalTarget, idx);
+        netDrivers_.push_back({
+            .canonicalTarget = canonicalTarget,
+            .valueType = &valueType,
+            .drivers = {std::move(values)},
+        });
+        return;
+    }
+    netDrivers_[it->second].drivers.push_back(std::move(values));
+}
+
 } // namespace formalrnm::frontend

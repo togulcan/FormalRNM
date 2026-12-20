@@ -19,6 +19,9 @@ public:
     /// Extracts a typed counterexample trace from `model` for cycles `0..failCycle`.
     Counterexample extract(const z3::model& model, uint32_t failCycle) const;
 
+    /// Extracts a single cycle `encCycle` from `model`, labeling it with `outCycle`.
+    TraceCycle extractCycle(const z3::model& model, uint32_t encCycle, uint32_t outCycle) const;
+
     /// Lifts a counterexample extracted from a COI-pruned TransitionSystem back
     /// into the full original signal space so pruned wires/states remain consistent.
     static Counterexample lift(const Counterexample& prunedCex,

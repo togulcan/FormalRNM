@@ -114,26 +114,39 @@ z3::expr Z3TsEncoder::bv1FromBool(const z3::expr& b) {
     return z3::ite(b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1));
 }
 
+namespace {
+
+std::string pow2DecimalString(uint32_t width) {
+    std::string digits = "1";
+    for (uint32_t i = 0; i < width; ++i) {
+        int carry = 0;
+        for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+            int v = (*it - '0') * 2 + carry;
+            *it = static_cast<char>('0' + (v % 10));
+            carry = v / 10;
+        }
+        if (carry > 0)
+            digits.insert(digits.begin(), static_cast<char>('0' + carry));
+    }
+    return digits;
+}
+
+z3::expr pow2IntVal(z3::context& ctx, uint32_t width) {
+    if (width < 63)
+        return ctx.int_val(static_cast<int64_t>(uint64_t{1} << width));
+    return ctx.int_val(pow2DecimalString(width).c_str());
+}
+
+} // namespace
+
 z3::expr Z3TsEncoder::linearIntToBV(const z3::expr& k, uint32_t width) {
     std::string idx = symPrefix_ + "_" + std::to_string(auxCounter_++);
     z3::expr res = ctx_.bv_const(("__r2i_bv_" + idx).c_str(), width);
     z3::expr q = ctx_.int_const(("__r2i_q_" + idx).c_str());
 
-    z3::expr modulus = ctx_.int_val(1);
-    if (width < 63) {
-        modulus = ctx_.int_val(static_cast<int64_t>(uint64_t{1} << width));
-    } else {
-        z3::expr chunk = ctx_.int_val(static_cast<int64_t>(uint64_t{1} << 32));
-        uint32_t rem = width;
-        while (rem >= 32) {
-            modulus = modulus * chunk;
-            rem -= 32;
-        }
-        if (rem > 0)
-            modulus = modulus * ctx_.int_val(static_cast<int64_t>(uint64_t{1} << rem));
-    }
-
-    pendingAux_.push_back(k == q * modulus + z3::bv2int(res, /*is_signed=*/false));
+    z3::expr modulus = pow2IntVal(ctx_, width);
+    z3::expr u = z3::bv2int(res, /*is_signed=*/false);
+    pendingAux_.push_back(k == q * modulus + u);
     return res;
 }
 
@@ -259,7 +272,16 @@ z3::expr Z3TsEncoder::encodeDomainBridge(uint32_t t, const ir::ExprPtr& e) {
     using ir::Op;
     if (e->op == Op::IntToReal) {
         z3::expr a = encodeExpr(t, e->args[0]);
-        return z3::to_real(z3::bv2int(a, e->args[0]->sort.isSigned));
+        z3::expr u = z3::bv2int(a, /*is_signed=*/false);
+        if (e->args[0]->sort.isSigned) {
+            // Express signed bv2int in terms of unsigned bv2int so Z3's E-graph shares
+            // the same ubv_to_int term with linearIntToBV on round-trip conversions.
+            uint32_t w = e->args[0]->sort.width;
+            z3::expr mod = pow2IntVal(ctx_, w);
+            z3::expr half = pow2IntVal(ctx_, w - 1);
+            return z3::to_real(z3::ite(u >= half, u - mod, u));
+        }
+        return z3::to_real(u);
     }
 
     z3::expr r = encodeExpr(t, e->args[0]);
