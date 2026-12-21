@@ -119,11 +119,6 @@ formalrnm run examples/uvlo_monitor.toml --depth 20 --property p_reset_when_low
 
 Run `formalrnm --help` for the full list of CLI flags.
 
-Exit codes:
-- `0` — all checked properties passed
-- `1` — one or more properties failed or returned unknown
-- `2` — invalid arguments, parse error, or elaboration error
-
 ### Tcl Scripting & Interactive Shell
 
 Run a `.tcl` script or launch the interactive shell:
