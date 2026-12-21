@@ -97,6 +97,7 @@ This builds `formalrnm` at `build/Release/src/formalrnm` and the Python package 
 
 Optional flags for `conan install`:
 
+- `-pr:h conan/profiles/debug` — build with full debug symbols (`cmake --preset conan-debug`, binary at `build/Debug/src/formalrnm`)
 - `-o with_tcl=False` — disable Tcl scripting/shell support
 - `-o with_python=False` — disable Python bindings
 - `-c tools.build:skip_test=True` — skip building tests

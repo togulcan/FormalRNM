@@ -68,7 +68,8 @@ class FormalRnmConan(ConanFile):
             "tools.build:skip_test", default=False, check_type=bool
         )
         tc.cache_variables["FORMALRNM_WERROR"] = bool(self.options.werror)
-        tc.variables["CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO"] = "Release"
+        tc.variables["CMAKE_MAP_IMPORTED_CONFIG_DEBUG"] = "Debug;Release"
+        tc.variables["CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO"] = "RelWithDebInfo;Release"
         tc.generate()
 
     def build(self):

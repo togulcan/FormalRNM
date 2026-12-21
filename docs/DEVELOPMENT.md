@@ -20,8 +20,9 @@ See [SEMANTICS.md](SEMANTICS.md) for FormalRNM's formal semantics, clock/reset r
 
 FormalRNM uses [Conan 2](https://conan.io/) (`conanfile.py`) with CMake Presets. Ready-to-use profiles live in `conan/profiles/`:
 
-- `conan/profiles/dev` — `RelWithDebInfo` for FormalRNM while consuming prebuilt `Release` binaries for dependencies (Z3, Tcl, Catch2, toml++, nanobind).
-- `conan/profiles/release` — optimized `Release` build.
+- `conan/profiles/dev` — `RelWithDebInfo` (`-O2 -g`) for FormalRNM while consuming prebuilt `Release` binaries for dependencies (Z3, Tcl, Catch2, toml++, nanobind).
+- `conan/profiles/debug` — unoptimized `Debug` (`-O0 -g`, full debug symbols) for FormalRNM with prebuilt `Release` dependencies (preset `conan-debug`, output in `build/Debug/`).
+- `conan/profiles/release` — optimized `Release` build (preset `conan-release`, output in `build/Release/`).
 - `conan/profiles/asan-ubsan` — `RelWithDebInfo` with AddressSanitizer + UndefinedBehaviorSanitizer applied only to FormalRNM (`&:`).
 
 ```bash
