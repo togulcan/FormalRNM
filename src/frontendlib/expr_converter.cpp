@@ -232,13 +232,15 @@ ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::Exp
                           {TypeConverter::toBool(rawL), TypeConverter::toBool(rawR)});
     }
 
-    // Shifts preserve LHS sort.
+    // Shifts preserve LHS sort. IEEE 1800 §11.4.10: `>>>` sign-fills ONLY when the
+    // left operand/result is signed; unsigned `>>>` fills with zeros identically to `>>`.
     if (op == BO::LogicalShiftLeft || op == BO::ArithmeticShiftLeft)
         return ir::mkExpr(ir::Op::Shl, rawL->sort, {rawL, rawR});
     if (op == BO::LogicalShiftRight)
         return ir::mkExpr(ir::Op::LShr, rawL->sort, {rawL, rawR});
     if (op == BO::ArithmeticShiftRight)
-        return ir::mkExpr(ir::Op::AShr, rawL->sort, {rawL, rawR});
+        return ir::mkExpr(rawL->sort.isSigned ? ir::Op::AShr : ir::Op::LShr, rawL->sort,
+                          {rawL, rawR});
 
     // Align operand sorts for arithmetic / bitwise / comparisons.
     ir::Sort commonSort = rawL->sort;
@@ -936,20 +938,41 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
             auto t = evalConstInt(*args[1], env);
             if (!t || *t <= 0)
                 throw ConvertError("$past number of ticks must be a positive constant");
+            if (*t > 64)
+                throw ConvertError("$past number of ticks exceeds maximum supported bound (64)");
             ticks = *t;
+        }
+        ir::ExprPtr gate;
+        if (args.size() >= 3 && args[2]->kind != ast::ExpressionKind::EmptyArgument) {
+            gate = TypeConverter::toBool(convert(*args[2], env));
+        }
+        if (args.size() >= 4 && args[3]->kind != ast::ExpressionKind::EmptyArgument) {
+            if (args[3]->kind != ast::ExpressionKind::ClockingEvent)
+                throw ConvertError("unsupported clocking argument in $past");
+            ctx_.recordSingleClockEvent(args[3]->as<ast::ClockingEventExpression>().timingControl);
         }
         ir::ExprPtr cur = convert(*args[0], env);
         for (int64_t i = 0; i < ticks; ++i) {
-            auto monId = ctx_.synthesizeMonitor("past", cur->sort, /*init=*/nullptr, cur);
-            cur = ts().ref(monId);
+            auto monId = ctx_.synthesizeMonitor("past", cur->sort, /*init=*/nullptr, nullptr);
+            ir::ExprPtr self = ts().ref(monId);
+            ts().signals[monId].next = gate ? ir::mkIte(gate, cur, self) : cur;
+            cur = self;
         }
-        ctx_.markUsedPast(static_cast<uint32_t>(ticks));
+        if (gate)
+            ctx_.markUsedGatedPast(static_cast<uint32_t>(ticks), gate);
+        else
+            ctx_.markUsedPast(static_cast<uint32_t>(ticks));
         return cur;
     }
 
     if (name == "$rose" || name == "$fell" || name == "$stable" || name == "$changed") {
         if (args.empty())
             throw ConvertError(std::string(name) + " expects at least 1 argument");
+        if (args.size() >= 2 && args[1]->kind != ast::ExpressionKind::EmptyArgument) {
+            if (args[1]->kind != ast::ExpressionKind::ClockingEvent)
+                throw ConvertError("unsupported clocking argument in " + std::string(name));
+            ctx_.recordSingleClockEvent(args[1]->as<ast::ClockingEventExpression>().timingControl);
+        }
         ir::ExprPtr cur = convert(*args[0], env);
         auto monId = ctx_.synthesizeMonitor("past", cur->sort, /*init=*/nullptr, cur);
         ir::ExprPtr prev = ts().ref(monId);

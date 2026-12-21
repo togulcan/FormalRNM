@@ -13,6 +13,7 @@ __pycache__/
 # CMake / Ninja / compiler artifacts
 CMakeFiles/
 CMakeCache.txt
+CMakeUserPresets.json
 compile_commands.json
 *.o
 *.obj

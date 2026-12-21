@@ -70,6 +70,7 @@ void bindProverTypes(nb::module_& m) {
         .def_ro("cex", &PropertyResult::cex)
         .def_ro("induction_k", &PropertyResult::inductionK)
         .def_ro("vacuous", &PropertyResult::vacuous)
+        .def_ro("vacuity_unknown", &PropertyResult::vacuityUnknown)
         .def_ro("detail", &PropertyResult::detail)
         .def_prop_ro("is_cover", &PropertyResult::isCover)
         .def_prop_ro("covered", &PropertyResult::covered)
@@ -83,21 +84,29 @@ void bindProverTypes(nb::module_& m) {
         .def_ro("name", &PropertyVacuity::name)
         .def_ro("location", &PropertyVacuity::location)
         .def_ro("triggered", &PropertyVacuity::triggered)
+        .def_ro("trigger_unknown", &PropertyVacuity::triggerUnknown)
         .def_ro("first_trigger_cycle", &PropertyVacuity::firstTriggerCycle)
-        .def_ro("witness", &PropertyVacuity::witness);
+        .def_ro("witness", &PropertyVacuity::witness)
+        .def_ro("detail", &PropertyVacuity::detail);
 
     nb::class_<VacuityReport>(m, "VacuityReport")
         .def_ro("depth", &VacuityReport::depth)
+        .def_ro("transition_relation_consistent", &VacuityReport::transitionRelationConsistent)
+        .def_ro("tr_conflict_cycle", &VacuityReport::trConflictCycle)
         .def_ro("assumptions_consistent", &VacuityReport::assumptionsConsistent)
         .def_ro("assume_conflict_cycle", &VacuityReport::assumeConflictCycle)
         .def_ro("properties", &VacuityReport::properties)
+        .def_ro("warnings", &VacuityReport::warnings)
         .def_prop_ro("has_vacuous_properties", &VacuityReport::hasVacuousProperties)
+        .def_prop_ro("has_unknown_vacuity", &VacuityReport::hasUnknownVacuity)
         .def_prop_ro("ok", &VacuityReport::ok);
 
     nb::class_<BmcReport>(m, "BmcReport")
         .def_ro("depth", &BmcReport::depth)
         .def_ro("engine", &BmcReport::engine)
         .def_ro("results", &BmcReport::results)
+        .def_ro("transition_relation_consistent", &BmcReport::transitionRelationConsistent)
+        .def_ro("tr_conflict_cycle", &BmcReport::trConflictCycle)
         .def_ro("assumptions_consistent", &BmcReport::assumptionsConsistent)
         .def_ro("assume_conflict_cycle", &BmcReport::assumeConflictCycle)
         .def_ro("strict_vacuity", &BmcReport::strictVacuity)

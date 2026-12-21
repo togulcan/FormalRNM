@@ -15,7 +15,8 @@ namespace formalrnm {
 
 PropertyResult KInductionEngine::checkSingleCover(const ir::TransitionSystem& origTs,
                                                   const ir::Property& origProp,
-                                                  const BmcOptions& options) {
+                                                  const BmcOptions& options,
+                                                  std::vector<std::string>& warnings) {
     PropertyResult res;
     res.kind = ir::Property::Kind::Cover;
     res.name = origProp.name;
@@ -59,7 +60,8 @@ PropertyResult KInductionEngine::checkSingleCover(const ir::TransitionSystem& or
         if (chk == z3::sat) {
             Counterexample rawWitness = extractor.extract(solver.get_model(), t);
             res.status = CheckStatus::Covered;
-            res.cex = coi ? prover::CounterexampleExtractor::lift(rawWitness, origTs, *coi)
+            res.cex = coi ? prover::CounterexampleExtractor::lift(rawWitness, origTs, *coi,
+                                                                  &warnings)
                           : std::move(rawWitness);
             solver.pop();
             return res;
@@ -79,7 +81,8 @@ PropertyResult KInductionEngine::checkSingleCover(const ir::TransitionSystem& or
 
 PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem& origTs,
                                                      const ir::Property& origProp,
-                                                     const BmcOptions& options) {
+                                                     const BmcOptions& options,
+                                                     std::vector<std::string>& warnings) {
     PropertyResult res;
     res.kind = ir::Property::Kind::Assert;
     res.name = origProp.name;
@@ -116,15 +119,48 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     prover::CounterexampleExtractor baseExtractor(baseEnc);
 
     bool triggered = false;
+    bool triggerUnknown = false;
+    std::string triggerUnknownReason;
 
     auto checkTriggerAt = [&](uint32_t t) {
         z3::expr trig = baseEnc.encodePropertyTrigger(t, *workProp);
         baseEnc.flushAux(baseSolver);
         baseSolver.push();
         baseSolver.add(trig);
-        if (baseSolver.check() == z3::sat)
+        z3::check_result chk = baseSolver.check();
+        if (chk == z3::sat) {
             triggered = true;
+            triggerUnknown = false;
+        } else if (chk == z3::unknown) {
+            triggerUnknown = true;
+            triggerUnknownReason = baseSolver.reason_unknown();
+        }
         baseSolver.pop();
+    };
+
+    auto recordUntriggeredVacuity = [&](bool appendToDetail) {
+        if (triggerUnknown) {
+            res.vacuityUnknown = true;
+            std::string msg = "vacuity trigger check returned unknown" +
+                              (triggerUnknownReason.empty()
+                                   ? ""
+                                   : " (" + triggerUnknownReason + ")");
+            if (appendToDetail && !res.detail.empty())
+                res.detail += "; " + msg;
+            else
+                res.detail = msg;
+            warnings.push_back("vacuity check for property '" + res.name + "' is inconclusive: " +
+                               msg);
+        } else {
+            res.vacuous = true;
+            std::string msg =
+                "precondition never triggered within depth " + std::to_string(options.depth);
+            if (appendToDetail && !res.detail.empty())
+                res.detail += "; " + msg;
+            else
+                res.detail = msg;
+            warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
+        }
     };
 
     for (uint32_t k = 0; k < options.depth; ++k) {
@@ -139,7 +175,7 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
         if (baseRes == z3::sat) {
             Counterexample rawCex = baseExtractor.extract(baseSolver.get_model(), k);
             res.status = CheckStatus::Fail;
-            res.cex = coi ? prover::CounterexampleExtractor::lift(rawCex, origTs, *coi)
+            res.cex = coi ? prover::CounterexampleExtractor::lift(rawCex, origTs, *coi, &warnings)
                           : std::move(rawCex);
             baseSolver.pop();
             return res;
@@ -180,11 +216,8 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
                         break;
                     checkTriggerAt(t);
                 }
-                if (!triggered) {
-                    res.vacuous = true;
-                    res.detail = "precondition never triggered within depth " +
-                                 std::to_string(options.depth);
-                }
+                if (!triggered)
+                    recordUntriggeredVacuity(/*appendToDetail=*/false);
             }
             return res;
         }
@@ -199,11 +232,8 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     res.status = CheckStatus::Pass;
     res.detail = "bounded pass (k-induction inconclusive up to k=" +
                  std::to_string(options.depth - 1) + ")";
-    if (options.checkVacuity && !triggered) {
-        res.vacuous = true;
-        res.detail += "; precondition never triggered within depth " +
-                      std::to_string(options.depth);
-    }
+    if (options.checkVacuity && !triggered)
+        recordUntriggeredVacuity(/*appendToDetail=*/true);
     return res;
 }
 
@@ -212,6 +242,7 @@ BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptio
     report.depth = options.depth;
     report.engine = Engine::KInduction;
     report.strictVacuity = options.strictVacuity;
+    report.warnings = ts.warnings;
 
     std::vector<const ir::Property*> targets;
     for (const auto* prop : ts.checkables()) {
@@ -222,6 +253,28 @@ BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptio
 
     if (options.property && targets.empty())
         throw std::runtime_error("property not found: '" + *options.property + "'");
+
+    if (options.depth > 0) {
+        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(options.depth)) {
+            report.transitionRelationConsistent = false;
+            report.trConflictCycle = *trConflict;
+            std::string msg = "transition relation is unsatisfiable at cycle " +
+                              std::to_string(*trConflict) +
+                              " (e.g. combinational loop or contradictory signal definitions)";
+            report.warnings.push_back(msg);
+            report.results.reserve(targets.size());
+            for (const auto* prop : targets) {
+                report.results.push_back({
+                    .kind = prop->kind,
+                    .name = prop->name,
+                    .location = prop->location,
+                    .status = CheckStatus::Unknown,
+                    .detail = msg,
+                });
+            }
+            return report;
+        }
+    }
 
     if (options.checkVacuity && options.depth > 0 && !ts.assumes().empty()) {
         if (auto conflict =
@@ -236,12 +289,10 @@ BmcReport KInductionEngine::check(const ir::TransitionSystem& ts, const BmcOptio
 
     report.results.reserve(targets.size());
     for (const auto* prop : targets) {
-        PropertyResult res = (prop->kind == ir::Property::Kind::Cover)
-                                 ? checkSingleCover(ts, *prop, options)
-                                 : proveSingleProperty(ts, *prop, options);
-        if (!res.isCover() && res.vacuous) {
-            report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-        }
+        PropertyResult res =
+            (prop->kind == ir::Property::Kind::Cover)
+                ? checkSingleCover(ts, *prop, options, report.warnings)
+                : proveSingleProperty(ts, *prop, options, report.warnings);
         report.results.push_back(std::move(res));
     }
 

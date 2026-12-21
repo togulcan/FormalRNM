@@ -2,6 +2,7 @@
 // Unit tests for Cone-of-Influence (COI) pruning and counterexample lifting.
 
 #include "bmc.hpp"
+#include "cex_extractor.hpp"
 #include "coi.hpp"
 #include "ir.hpp"
 
@@ -208,4 +209,35 @@ TEST_CASE("CoiPruner::pruneForAssumes keeps only assume cone and prune keeps ant
     CHECK_FALSE(cCoi.pruned.find("p_sig").has_value());
     REQUIRE(cCoi.pruned.covers().size() == 1);
     REQUIRE(cCoi.pruned.covers()[0]->antecedent != nullptr);
+}
+
+TEST_CASE("COI counterexample lifting emits warning when falling back to zero-fill", "[coi]") {
+    TransitionSystem ts;
+    ts.top = "lift_fallback_warn";
+    auto idX = ts.addSignal({.name = "x", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    // Pruned wire outside p_x's COI has an unsatisfiable self-contradiction so lifting fails.
+    auto idBad = ts.addSignal({.name = "bad_wire", .sort = Sort::boolean(), .kind = SignalKind::Wire});
+    ts.signals[idBad].def = mkNot(ts.ref(idBad));
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_x",
+        .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), mkBV(0, 4)}),
+        .enable = mkTrue(),
+    });
+
+    auto coi = CoiPruner(ts).prune({"p_x"});
+    REQUIRE(coi.removedSignalCount() == 1);
+
+    Counterexample prunedCex;
+    prunedCex.failCycle = 0;
+    prunedCex.cycles = {{.cycle = 0, .values = {TraceValue::bv("0101")}}};
+
+    std::vector<std::string> warnings;
+    auto lifted = prover::CounterexampleExtractor::lift(prunedCex, ts, coi, &warnings);
+    REQUIRE(lifted.cycles.size() == 1);
+    REQUIRE(lifted.cycles[0].values.size() == 2);
+    CHECK(lifted.cycles[0].values[idX].asUint64() == 5);
+    CHECK(lifted.cycles[0].values[idBad].asUint64() == 0);
+    REQUIRE(warnings.size() == 1);
+    CHECK(warnings[0].find("zero-filled") != std::string::npos);
 }

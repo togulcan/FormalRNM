@@ -16,18 +16,129 @@ namespace formalrnm {
 
 namespace {
 
+struct PropertyCheckState {
+    PropertyResult result;
+    bool triggered = false;
+    bool triggerUnknown = false;
+    std::string triggerUnknownReason;
+    bool decided = false;
+};
+
+PropertyCheckState makeInitialState(const ir::Property& prop) {
+    PropertyCheckState st;
+    st.result.kind = prop.kind;
+    st.result.name = prop.name;
+    st.result.location = prop.location;
+    st.result.status = (prop.kind == ir::Property::Kind::Cover) ? CheckStatus::Unreachable
+                                                                : CheckStatus::Pass;
+    return st;
+}
+
+void stepPropertyAtCycle(z3::solver& solver, prover::Z3TsEncoder& encoder,
+                         prover::CounterexampleExtractor& extractor, uint32_t t,
+                         const ir::Property& prop, const BmcOptions& options,
+                         PropertyCheckState& st, const ir::TransitionSystem* origTs,
+                         const CoiResult* coi, std::vector<std::string>& warnings) {
+    if (prop.kind == ir::Property::Kind::Cover) {
+        z3::expr hit = encoder.encodeCoverHit(t, prop);
+        encoder.flushAux(solver);
+
+        solver.push();
+        solver.add(hit);
+        z3::check_result chk = solver.check();
+        if (chk == z3::sat) {
+            Counterexample rawWitness = extractor.extract(solver.get_model(), t);
+            st.result.status = CheckStatus::Covered;
+            st.result.cex = (coi && origTs)
+                                ? prover::CounterexampleExtractor::lift(rawWitness, *origTs, *coi,
+                                                                        &warnings)
+                                : std::move(rawWitness);
+            st.decided = true;
+        } else if (chk == z3::unknown) {
+            st.result.status = CheckStatus::Unknown;
+            st.result.detail = solver.reason_unknown();
+            st.decided = true;
+        }
+        solver.pop();
+        return;
+    }
+
+    z3::expr viol = encoder.encodePropertyViolation(t, prop);
+    encoder.flushAux(solver);
+
+    solver.push();
+    solver.add(viol);
+    z3::check_result chk = solver.check();
+    if (chk == z3::sat) {
+        Counterexample rawCex = extractor.extract(solver.get_model(), t);
+        st.result.status = CheckStatus::Fail;
+        st.result.cex = (coi && origTs)
+                            ? prover::CounterexampleExtractor::lift(rawCex, *origTs, *coi,
+                                                                    &warnings)
+                            : std::move(rawCex);
+        st.triggered = true;
+        st.decided = true;
+    } else if (chk == z3::unknown) {
+        st.result.status = CheckStatus::Unknown;
+        st.result.detail = solver.reason_unknown();
+        st.decided = true;
+    }
+    solver.pop();
+
+    if (chk == z3::unsat && options.checkVacuity && !st.triggered) {
+        z3::expr trig = encoder.encodePropertyTrigger(t, prop);
+        encoder.flushAux(solver);
+        solver.push();
+        solver.add(trig);
+        z3::check_result trigChk = solver.check();
+        if (trigChk == z3::sat) {
+            st.triggered = true;
+            st.triggerUnknown = false;
+        } else if (trigChk == z3::unknown) {
+            st.triggerUnknown = true;
+            st.triggerUnknownReason = solver.reason_unknown();
+        }
+        solver.pop();
+    }
+}
+
+void finalizePropertyState(PropertyCheckState& st, const BmcOptions& options,
+                           std::optional<uint32_t> assumeConflictCycle,
+                           std::vector<std::string>& warnings) {
+    auto& res = st.result;
+    if (res.isCover() && res.status == CheckStatus::Unreachable) {
+        res.detail = "not reached within depth " + std::to_string(options.depth);
+    } else if (options.checkVacuity && !res.isCover() && res.status == CheckStatus::Pass &&
+               !st.triggered) {
+        if (st.triggerUnknown) {
+            res.vacuityUnknown = true;
+            res.detail = "vacuity trigger check returned unknown" +
+                         (st.triggerUnknownReason.empty() ? ""
+                                                          : " (" + st.triggerUnknownReason + ")");
+            warnings.push_back("vacuity check for property '" + res.name + "' is inconclusive: " +
+                               res.detail);
+        } else {
+            res.vacuous = true;
+            if (assumeConflictCycle) {
+                res.detail = "precondition never triggered before assumptions became unsatisfiable "
+                             "at cycle " +
+                             std::to_string(*assumeConflictCycle);
+            } else {
+                res.detail = "precondition never triggered within depth " +
+                             std::to_string(options.depth);
+            }
+            warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
+        }
+    }
+}
+
 PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
                                       const ir::Property& origProp, const BmcOptions& options,
-                                      std::optional<uint32_t> assumeConflictCycle) {
-    PropertyResult res;
-    res.kind = origProp.kind;
-    res.name = origProp.name;
-    res.location = origProp.location;
-    res.status = (origProp.kind == ir::Property::Kind::Cover) ? CheckStatus::Unreachable
-                                                              : CheckStatus::Pass;
-
+                                      std::optional<uint32_t> assumeConflictCycle,
+                                      std::vector<std::string>& warnings) {
+    PropertyCheckState st = makeInitialState(origProp);
     if (options.depth == 0)
-        return res;
+        return std::move(st.result);
 
     CoiResult coi = CoiPruner(origTs).prune({origProp.name});
     const ir::Property* workProp = nullptr;
@@ -45,14 +156,7 @@ PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
 
     // A purely combinational COI (no State signals) repeats an identical, independent
     // copy of cycle 0 at every t >= 1, so cycle 0 is exact for all depths >= 1.
-    bool hasState = false;
-    for (const auto& sig : coi.pruned.signals) {
-        if (sig.kind == ir::SignalKind::State) {
-            hasState = true;
-            break;
-        }
-    }
-    if (!hasState && effectiveDepth > 1)
+    if (!coi.pruned.hasState() && effectiveDepth > 1)
         effectiveDepth = 1;
 
     z3::context ctx;
@@ -60,78 +164,14 @@ PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
     prover::Z3TsEncoder encoder(coi.pruned, ctx);
     prover::CounterexampleExtractor extractor(encoder);
 
-    bool triggered = false;
-    bool decided = false;
-
-    for (uint32_t t = 0; t < effectiveDepth && !decided; ++t) {
+    for (uint32_t t = 0; t < effectiveDepth && !st.decided; ++t) {
         encoder.assertCycleConstraints(solver, t, /*constrainInit=*/true);
-
-        if (workProp->kind == ir::Property::Kind::Cover) {
-            z3::expr hit = encoder.encodeCoverHit(t, *workProp);
-            encoder.flushAux(solver);
-
-            solver.push();
-            solver.add(hit);
-            z3::check_result chk = solver.check();
-            if (chk == z3::sat) {
-                Counterexample rawWitness = extractor.extract(solver.get_model(), t);
-                res.status = CheckStatus::Covered;
-                res.cex = prover::CounterexampleExtractor::lift(rawWitness, origTs, coi);
-                decided = true;
-            } else if (chk == z3::unknown) {
-                res.status = CheckStatus::Unknown;
-                res.detail = solver.reason_unknown();
-                decided = true;
-            }
-            solver.pop();
-            continue;
-        }
-
-        z3::expr viol = encoder.encodePropertyViolation(t, *workProp);
-        encoder.flushAux(solver);
-
-        solver.push();
-        solver.add(viol);
-        z3::check_result chk = solver.check();
-        if (chk == z3::sat) {
-            Counterexample rawCex = extractor.extract(solver.get_model(), t);
-            res.status = CheckStatus::Fail;
-            res.cex = prover::CounterexampleExtractor::lift(rawCex, origTs, coi);
-            triggered = true;
-            decided = true;
-        } else if (chk == z3::unknown) {
-            res.status = CheckStatus::Unknown;
-            res.detail = solver.reason_unknown();
-            decided = true;
-        }
-        solver.pop();
-
-        if (chk == z3::unsat && options.checkVacuity && !triggered) {
-            z3::expr trig = encoder.encodePropertyTrigger(t, *workProp);
-            encoder.flushAux(solver);
-            solver.push();
-            solver.add(trig);
-            if (solver.check() == z3::sat)
-                triggered = true;
-            solver.pop();
-        }
+        stepPropertyAtCycle(solver, encoder, extractor, t, *workProp, options, st, &origTs, &coi,
+                            warnings);
     }
 
-    if (res.isCover() && res.status == CheckStatus::Unreachable) {
-        res.detail = "not reached within depth " + std::to_string(options.depth);
-    } else if (options.checkVacuity && !res.isCover() && res.status == CheckStatus::Pass &&
-               !triggered) {
-        res.vacuous = true;
-        if (assumeConflictCycle) {
-            res.detail = "precondition never triggered before assumptions became unsatisfiable "
-                         "at cycle " +
-                         std::to_string(*assumeConflictCycle);
-        } else {
-            res.detail = "precondition never triggered within depth " +
-                         std::to_string(options.depth);
-        }
-    }
-    return res;
+    finalizePropertyState(st, options, assumeConflictCycle, warnings);
+    return std::move(st.result);
 }
 
 } // namespace
@@ -141,6 +181,7 @@ BmcReport BmcEngine::check(const ir::TransitionSystem& ts, const BmcOptions& opt
     report.depth = options.depth;
     report.engine = Engine::Bmc;
     report.strictVacuity = options.strictVacuity;
+    report.warnings = ts.warnings;
 
     std::vector<const ir::Property*> targets;
     for (const auto* prop : ts.checkables()) {
@@ -152,9 +193,32 @@ BmcReport BmcEngine::check(const ir::TransitionSystem& ts, const BmcOptions& opt
     if (options.property && targets.empty())
         throw std::runtime_error("property not found: '" + *options.property + "'");
 
+    if (options.depth > 0) {
+        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(options.depth)) {
+            report.transitionRelationConsistent = false;
+            report.trConflictCycle = *trConflict;
+            std::string msg = "transition relation is unsatisfiable at cycle " +
+                              std::to_string(*trConflict) +
+                              " (e.g. combinational loop or contradictory signal definitions)";
+            report.warnings.push_back(msg);
+            report.results.reserve(targets.size());
+            for (const auto* prop : targets) {
+                report.results.push_back({
+                    .kind = prop->kind,
+                    .name = prop->name,
+                    .location = prop->location,
+                    .status = CheckStatus::Unknown,
+                    .detail = msg,
+                });
+            }
+            return report;
+        }
+    }
+
     if (targets.empty()) {
         if (options.checkVacuity && options.depth > 0 && !ts.assumes().empty()) {
-            if (auto conflict = VacuityChecker(ts).checkAssumptions(options.depth, options.enableCoi)) {
+            if (auto conflict =
+                    VacuityChecker(ts).checkAssumptions(options.depth, options.enableCoi)) {
                 report.assumptionsConsistent = false;
                 report.assumeConflictCycle = *conflict;
                 report.warnings.push_back(
@@ -181,41 +245,30 @@ BmcReport BmcEngine::check(const ir::TransitionSystem& ts, const BmcOptions& opt
 
         report.results.reserve(targets.size());
         for (const auto* prop : targets) {
-            PropertyResult res =
-                checkSinglePropertyCoi(ts, *prop, options, report.assumeConflictCycle);
-            if (!res.isCover() && res.vacuous)
-                report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-            report.results.push_back(std::move(res));
+            report.results.push_back(checkSinglePropertyCoi(ts, *prop, options,
+                                                            report.assumeConflictCycle,
+                                                            report.warnings));
         }
         return report;
     }
 
     // Non-COI path: shared incremental BMC unrolling over the full TransitionSystem.
-    report.results.resize(targets.size());
+    std::vector<PropertyCheckState> states;
+    states.reserve(targets.size());
     std::vector<size_t> active;
     active.reserve(targets.size());
-    std::vector<bool> triggered(targets.size(), false);
     for (size_t i = 0; i < targets.size(); ++i) {
-        report.results[i].kind = targets[i]->kind;
-        report.results[i].name = targets[i]->name;
-        report.results[i].location = targets[i]->location;
-        report.results[i].status = (targets[i]->kind == ir::Property::Kind::Cover)
-                                       ? CheckStatus::Unreachable
-                                       : CheckStatus::Pass;
+        states.push_back(makeInitialState(*targets[i]));
         active.push_back(i);
     }
 
-    if (options.depth == 0)
+    if (options.depth == 0) {
+        for (auto& st : states)
+            report.results.push_back(std::move(st.result));
         return report;
-
-    bool hasState = false;
-    for (const auto& sig : ts.signals) {
-        if (sig.kind == ir::SignalKind::State) {
-            hasState = true;
-            break;
-        }
     }
-    const uint32_t effectiveDepth = hasState ? options.depth : std::min(options.depth, 1u);
+
+    const uint32_t effectiveDepth = ts.hasState() ? options.depth : std::min(options.depth, 1u);
 
     z3::context ctx;
     z3::solver solver(ctx, z3::solver::simple{});
@@ -243,80 +296,19 @@ BmcReport BmcEngine::check(const ir::TransitionSystem& ts, const BmcOptions& opt
         stillActive.reserve(active.size());
 
         for (size_t idx : active) {
-            const auto* prop = targets[idx];
-            if (prop->kind == ir::Property::Kind::Cover) {
-                z3::expr hit = encoder.encodeCoverHit(t, *prop);
-                encoder.flushAux(solver);
-
-                solver.push();
-                solver.add(hit);
-
-                z3::check_result res = solver.check();
-                if (res == z3::sat) {
-                    report.results[idx].status = CheckStatus::Covered;
-                    report.results[idx].cex = extractor.extract(solver.get_model(), t);
-                } else if (res == z3::unknown) {
-                    report.results[idx].status = CheckStatus::Unknown;
-                    report.results[idx].detail = solver.reason_unknown();
-                } else {
-                    stillActive.push_back(idx);
-                }
-
-                solver.pop();
-                continue;
-            }
-
-            z3::expr viol = encoder.encodePropertyViolation(t, *prop);
-            encoder.flushAux(solver);
-
-            solver.push();
-            solver.add(viol);
-
-            z3::check_result res = solver.check();
-            if (res == z3::sat) {
-                report.results[idx].status = CheckStatus::Fail;
-                report.results[idx].cex = extractor.extract(solver.get_model(), t);
-                triggered[idx] = true;
-            } else if (res == z3::unknown) {
-                report.results[idx].status = CheckStatus::Unknown;
-                report.results[idx].detail = solver.reason_unknown();
-            } else {
+            stepPropertyAtCycle(solver, encoder, extractor, t, *targets[idx], options, states[idx],
+                                /*origTs=*/nullptr, /*coi=*/nullptr, report.warnings);
+            if (!states[idx].decided)
                 stillActive.push_back(idx);
-            }
-
-            solver.pop();
-
-            if (res == z3::unsat && options.checkVacuity && !triggered[idx]) {
-                z3::expr trig = encoder.encodePropertyTrigger(t, *prop);
-                encoder.flushAux(solver);
-                solver.push();
-                solver.add(trig);
-                if (solver.check() == z3::sat)
-                    triggered[idx] = true;
-                solver.pop();
-            }
         }
 
         active = std::move(stillActive);
     }
 
-    for (size_t i = 0; i < targets.size(); ++i) {
-        auto& r = report.results[i];
-        if (r.isCover() && r.status == CheckStatus::Unreachable) {
-            r.detail = "not reached within depth " + std::to_string(options.depth);
-        } else if (options.checkVacuity && !r.isCover() && r.status == CheckStatus::Pass &&
-                   !triggered[i]) {
-            r.vacuous = true;
-            if (!report.assumptionsConsistent && report.assumeConflictCycle) {
-                r.detail = "precondition never triggered before assumptions became unsatisfiable "
-                           "at cycle " +
-                           std::to_string(*report.assumeConflictCycle);
-            } else {
-                r.detail = "precondition never triggered within depth " +
-                           std::to_string(options.depth);
-            }
-            report.warnings.push_back("property '" + r.name + "' is vacuous: " + r.detail);
-        }
+    report.results.reserve(targets.size());
+    for (auto& st : states) {
+        finalizePropertyState(st, options, report.assumeConflictCycle, report.warnings);
+        report.results.push_back(std::move(st.result));
     }
 
     return report;

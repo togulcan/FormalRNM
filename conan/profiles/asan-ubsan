@@ -1,0 +1,11 @@
+include(default)
+
+[settings]
+build_type=Release
+&:build_type=RelWithDebInfo
+compiler.cppstd=20
+
+[conf]
+&:tools.build:cxxflags+=["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"]
+&:tools.build:exelinkflags+=["-fsanitize=address,undefined"]
+&:tools.build:sharedlinkflags+=["-fsanitize=address,undefined"]

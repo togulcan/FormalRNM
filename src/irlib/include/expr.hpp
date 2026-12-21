@@ -136,6 +136,34 @@ inline ExprPtr mkVar(SignalId id, Sort sort) {
 }
 
 inline ExprPtr mkExtract(ExprPtr a, uint32_t hi, uint32_t lo) {
+    if (a && a->sort.isBV()) {
+        if (lo == 0 && hi + 1 == a->sort.width && !a->sort.isSigned)
+            return a;
+        if (a->op == Op::Extract && a->args.size() == 1)
+            return mkExtract(a->args[0], a->lo + hi, a->lo + lo);
+        if (a->op == Op::Concat && !a->args.empty()) {
+            std::vector<ExprPtr> slices;
+            uint32_t curHi = a->sort.width - 1;
+            for (const auto& part : a->args) {
+                uint32_t pw = part->sort.width;
+                if (pw == 0 || curHi + 1 < pw)
+                    break;
+                uint32_t partLo = curHi + 1 - pw;
+                uint32_t partHi = curHi;
+                uint32_t ovLo = lo > partLo ? lo : partLo;
+                uint32_t ovHi = hi < partHi ? hi : partHi;
+                if (ovLo <= ovHi)
+                    slices.push_back(mkExtract(part, ovHi - partLo, ovLo - partLo));
+                if (partLo == 0)
+                    break;
+                curHi = partLo - 1;
+            }
+            if (slices.size() == 1)
+                return slices[0];
+            if (slices.size() > 1)
+                return mkExpr(Op::Concat, Sort::bv(hi - lo + 1, false), std::move(slices));
+        }
+    }
     auto e = std::make_shared<Expr>();
     e->op = Op::Extract;
     e->sort = Sort::bv(hi - lo + 1, false);

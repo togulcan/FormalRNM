@@ -1144,3 +1144,502 @@ TEST_CASE("convert handles complex const-eval loop ops, zero repeat, and uwire c
     )";
     CHECK_THROWS_AS(convertInline(multiUwire), ConvertError);
 }
+
+TEST_CASE("convert validates single global clock and rejects unsupported timing controls",
+          "[convert][clock][error]") {
+    // 1. Multiple clocks across always_ff blocks.
+    const std::string twoClks = R"(
+        module two_clks (
+            input  logic clk1,
+            input  logic clk2,
+            input  logic d,
+            output logic q1,
+            output logic q2
+        );
+          always_ff @(posedge clk1) q1 <= d;
+          always_ff @(posedge clk2) q2 <= d;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(twoClks), ConvertError);
+
+    // 2. Assertion clock mismatching sequential clock.
+    const std::string assertClkMismatch = R"(
+        module assert_clk_mismatch (
+            input  logic clk1,
+            input  logic clk2,
+            input  logic d,
+            output logic q
+        );
+          always_ff @(posedge clk1) q <= d;
+          p_bad: assert property (@(posedge clk2) q == q);
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(assertClkMismatch), ConvertError);
+
+    // 3. Mixed posedge and negedge on the same clock.
+    const std::string mixedEdge = R"(
+        module mixed_edge (
+            input  logic clk,
+            input  logic d,
+            output logic q1,
+            output logic q2
+        );
+          always_ff @(posedge clk) q1 <= d;
+          always_ff @(negedge clk) q2 <= d;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(mixedEdge), ConvertError);
+
+    // 4. Event-driven / derived combinational clock @(posedge comp_out).
+    const std::string derivedCombClk = R"(
+        module derived_comb_clk (
+            input  real  vin,
+            output logic comp_out,
+            output logic [3:0] cnt
+        );
+          assign comp_out = (vin > 1.0);
+          always @(posedge comp_out) cnt <= cnt + 4'd1;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(derivedCombClk), ConvertError);
+
+    // 5. Derived sequential (divided) clock.
+    const std::string derivedSeqClk = R"(
+        module derived_seq_clk (
+            input  logic clk,
+            output logic clk_div,
+            output logic q
+        );
+          always_ff @(posedge clk) clk_div <= ~clk_div;
+          always_ff @(posedge clk_div) q <= ~q;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(derivedSeqClk), ConvertError);
+
+    // 6. Level-sensitive event control @(vin).
+    const std::string levelEvent = R"(
+        module level_ev (
+            input  real vin,
+            output real vout
+        );
+          always @(vin) vout = vin + 1.0;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(levelEvent), ConvertError);
+
+    // 7. Delay-triggered always #10.
+    const std::string delayAlways = R"(
+        module delay_always (
+            output logic osc
+        );
+          always #10 osc = ~osc;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(delayAlways), ConvertError);
+
+    // 8. Intra-procedural delay #5 inside clocked always block (and initial block).
+    const std::string intraProcDelay = R"(
+        module intra_delay (
+            input  logic clk,
+            input  logic a,
+            output logic y
+        );
+          always @(posedge clk) begin
+            #5 y <= a;
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(intraProcDelay), ConvertError);
+
+    // 9. always_latch rejected.
+    const std::string latchSv = R"(
+        module latch_m (
+            input  logic en,
+            input  logic d,
+            output logic q
+        );
+          always_latch begin
+            if (en) q <= d;
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(latchSv), ConvertError);
+
+    // 10. Multi-event sensitivity list without matching async reset branch.
+    const std::string badMultiEv = R"(
+        module bad_multi_ev (
+            input  logic clk1,
+            input  logic clk2,
+            input  logic d,
+            output logic q
+        );
+          always_ff @(posedge clk1 or posedge clk2) q <= d;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(badMultiEv), ConvertError);
+
+    // 11. Reversed async reset order @(negedge rst_n or posedge clk) and `rst_n == 1'b0` succeed.
+    const std::string revReset = R"(
+        module rev_reset (
+            input  logic clk,
+            input  logic rst_n,
+            input  logic d,
+            output logic q
+        );
+          always_ff @(negedge rst_n or posedge clk) begin
+            if (rst_n == 1'b0)
+              q <= 1'b0;
+            else
+              q <= d;
+          end
+          p_ok: assert property (@(posedge clk) q == q);
+        endmodule
+    )";
+    auto tsRev = convertInline(revReset);
+    auto idQ = tsRev.find("q");
+    REQUIRE(idQ.has_value());
+    CHECK(tsRev.signals[*idQ].kind == SignalKind::State);
+    CHECK(tsRev.signals[*idQ].init != nullptr);
+
+    // 12. Ignored continuous/net/intra-assignment delays emit warnings (not silent!).
+    const std::string delayWarnSv = R"(
+        module delay_warn (
+            input  logic clk,
+            input  logic a,
+            output logic y,
+            output logic q
+        );
+          wire #2 w = a;
+          assign #5 y = w;
+          always_ff @(posedge clk) q <= #1 a;
+        endmodule
+    )";
+    auto tsWarn = convertInline(delayWarnSv);
+    CHECK(tsWarn.warnings.size() == 3);
+}
+
+TEST_CASE("convert preserves blocking assignments in clocked blocks as State next-state",
+          "[convert][blocking]") {
+    const std::string sv = R"(
+        module blocking_seq (
+            input  logic clk,
+            input  logic rst_n,
+            input  real  vin,
+            output real  vout
+        );
+          always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) begin
+              vout = 0.25;
+            end else begin
+              real tmp;
+              tmp = vin + 1.0;
+              vout = tmp * 2.0;
+            end
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    auto idVout = ts.find("vout");
+    REQUIRE(idVout.has_value());
+    CHECK(ts.signals[*idVout].kind == SignalKind::State);
+    CHECK(ts.signals[*idVout].init != nullptr);
+    CHECK(ts.signals[*idVout].next != nullptr);
+    CHECK_FALSE(ts.find("tmp").has_value());
+}
+
+TEST_CASE("convert rejects 4-state X/Z literals and casez/casex", "[convert][xstate][error]") {
+    const std::string litX = R"(
+        module x_lit (output logic [3:0] y);
+          assign y = 4'b1x0z;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(litX), ConvertError);
+
+    const std::string unbasedX = R"(
+        module unbased_x (output logic [7:0] y);
+          assign y = 'x;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(unbasedX), ConvertError);
+
+    const std::string unbasedZ = R"(
+        module unbased_z (output logic [7:0] y);
+          assign y = 'z;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(unbasedZ), ConvertError);
+
+    const std::string paramX = R"(
+        module param_x (output logic [3:0] y);
+          localparam logic [3:0] P = 4'b10x1;
+          assign y = P;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(paramX), ConvertError);
+
+    const std::string casezSv = R"(
+        module casez_m (input logic [1:0] s, output logic y);
+          always_comb begin
+            casez (s)
+              2'b10: y = 1'b1;
+              default: y = 1'b0;
+            endcase
+          end
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(casezSv), ConvertError);
+}
+
+TEST_CASE("convert does not infer synchronous reset initial state from signal names",
+          "[convert][reset]") {
+    const std::string sv = R"(
+        module name_not_reset (
+            input  logic       clk,
+            input  logic       burst,
+            input  logic       first,
+            input  logic       worst,
+            input  logic       sync_rst,
+            output logic [3:0] q_burst,
+            output logic [3:0] q_first,
+            output logic [3:0] q_worst,
+            output logic [3:0] q_sync
+        );
+          always_ff @(posedge clk) begin
+            if (burst) q_burst <= 4'd0;
+            else       q_burst <= q_burst + 4'd1;
+          end
+          always_ff @(posedge clk) begin
+            if (first) q_first <= 4'd0;
+            else       q_first <= q_first + 4'd1;
+          end
+          always_ff @(posedge clk) begin
+            if (worst) q_worst <= 4'd0;
+            else       q_worst <= q_worst + 4'd1;
+          end
+          always_ff @(posedge clk) begin
+            if (sync_rst) q_sync <= 4'd0;
+            else          q_sync <= q_sync + 4'd1;
+          end
+        endmodule
+    )";
+
+    auto ts = convertInline(sv);
+    for (const char* name : {"q_burst", "q_first", "q_worst", "q_sync"}) {
+        auto id = ts.find(name);
+        REQUIRE(id.has_value());
+        CHECK(ts.signals[*id].kind == SignalKind::State);
+        CHECK(ts.signals[*id].init == nullptr);
+        CHECK(ts.signals[*id].next != nullptr);
+    }
+}
+
+TEST_CASE("convert rejects combinational and cyclic-init loops, allows acyclic bit-slice chains",
+          "[convert][loop][error]") {
+    const std::string selfLoop = R"(
+        module osc_m (output logic osc);
+          assign osc = ~osc;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(selfLoop), ConvertError);
+
+    const std::string delayedOsc = R"(
+        module delay_osc_m (output logic osc);
+          assign #5 osc = ~osc;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(delayedOsc), ConvertError);
+
+    const std::string mutualLoop = R"(
+        module mutual_loop (output logic a, output logic b);
+          assign a = b;
+          assign b = ~a;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(mutualLoop), ConvertError);
+
+    const std::string combSelfLoop = R"(
+        module comb_self (output logic a);
+          always_comb a = ~a;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(combSelfLoop), ConvertError);
+
+    const std::string realSelfLoop = R"(
+        module real_loop (output real x);
+          assign x = x + 1.0;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(realSelfLoop), ConvertError);
+
+    const std::string bitSliceLoop = R"(
+        module slice_loop (output logic [1:0] c);
+          assign c[0] = c[1];
+          assign c[1] = ~c[0];
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(bitSliceLoop), ConvertError);
+
+    // Acyclic ripple-carry bit-slice chain is valid combinational logic.
+    const std::string acyclicSlices = R"(
+        module acyclic_slices (input logic cin, output logic [2:0] c);
+          assign c[0] = cin;
+          assign c[1] = c[0];
+          assign c[2] = c[1];
+        endmodule
+    )";
+    auto tsOk = convertInline(acyclicSlices);
+    REQUIRE(tsOk.find("c").has_value());
+    CHECK(tsOk.signals[*tsOk.find("c")].kind == SignalKind::Wire);
+}
+
+TEST_CASE("convert lowers restrict property to Assume, handles gated $past, and rejects multiple drivers",
+          "[convert][sva][drivers][error]") {
+    // 1. restrict property -> Assume.
+    const std::string restrictSv = R"(
+        module restrict_m (input logic clk, input real vin);
+          r_range: restrict property (@(posedge clk) vin >= 0.0 && vin <= 3.3);
+          p_check: assert property (@(posedge clk) vin >= 0.0);
+        endmodule
+    )";
+    auto tsR = convertInline(restrictSv);
+    REQUIRE(tsR.assumes().size() == 1);
+    CHECK(tsR.assumes()[0]->name == "r_range");
+    REQUIRE(tsR.asserts().size() == 1);
+
+    // 2. Gated $past(x, n, gating) synthesizes gated history monitor & validates clocking arg.
+    const std::string gatedPastSv = R"(
+        module gated_past_m (input logic clk, input logic en, input real x);
+          p_gp: assert property (@(posedge clk) $past(x, 2, en) >= 0.0);
+        endmodule
+    )";
+    auto tsG = convertInline(gatedPastSv);
+    size_t gatedHasPast = 0;
+    for (const auto& s : tsG.signals) {
+        if (s.isMonitor && s.name.find("__mon_has_past_g_") == 0)
+            ++gatedHasPast;
+    }
+    CHECK(gatedHasPast == 2);
+
+    const std::string badPastClk = R"(
+        module bad_past_clk (input logic clk1, input logic clk2, input logic en, input real x);
+          p_bad: assert property (@(posedge clk1) $past(x, 1, en, @(posedge clk2)) >= 0.0);
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(badPastClk), ConvertError);
+
+    // 3. Multiple procedural/continuous/overlapping-slice/initial drivers rejected.
+    const std::string multiComb = R"(
+        module multi_comb (input logic a, input logic b, output logic y);
+          always @* y = a;
+          always @* y = b;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiComb), ConvertError);
+
+    const std::string multiSeq = R"(
+        module multi_seq (input logic clk, input logic a, input logic b, output logic q);
+          always @(posedge clk) q <= a;
+          always @(posedge clk) q <= b;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiSeq), ConvertError);
+
+    const std::string combAndSeq = R"(
+        module comb_and_seq (input logic clk, input logic a, output logic x);
+          always @* x = a;
+          always @(posedge clk) x <= ~a;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(combAndSeq), ConvertError);
+
+    const std::string multiAssignVar = R"(
+        module multi_assign_var (input logic a, input logic b, output logic x);
+          assign x = a;
+          assign x = b;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiAssignVar), ConvertError);
+
+    const std::string overlapSlice = R"(
+        module overlap_slice (input logic [1:0] a, input logic [1:0] b, output logic [2:0] y);
+          assign y[2:1] = a;
+          assign y[1:0] = b;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(overlapSlice), ConvertError);
+
+    const std::string multiInit = R"(
+        module multi_init (output logic x);
+          initial x = 1'b0;
+          initial x = 1'b1;
+        endmodule
+    )";
+    CHECK_THROWS_AS(convertInline(multiInit), ConvertError);
+}
+
+TEST_CASE("convert handles initial + always @* order-independently and applies module var initializers",
+          "[convert][init]") {
+    const std::string initBefore = R"(
+        module init_before (input logic a, output logic x);
+          initial x = 1'b0;
+          always @* x = a;
+        endmodule
+    )";
+    const std::string initAfter = R"(
+        module init_after (input logic a, output logic x);
+          always @* x = a;
+          initial x = 1'b0;
+        endmodule
+    )";
+    auto tsBefore = convertInline(initBefore);
+    auto tsAfter = convertInline(initAfter);
+    CHECK(tsBefore.signals[*tsBefore.find("x")].kind == SignalKind::Wire);
+    CHECK(tsAfter.signals[*tsAfter.find("x")].kind == SignalKind::Wire);
+    CHECK_FALSE(tsBefore.warnings.empty());
+    CHECK_FALSE(tsAfter.warnings.empty());
+
+    const std::string varInitSv = R"(
+        module var_init_m (
+            input  logic clk,
+            output real  v_reg,
+            output real  v_const
+        );
+          real v_reg_i = 1.25;
+          real k_const = 2.5;
+          always_ff @(posedge clk) v_reg_i <= v_reg_i + 0.25;
+          assign v_reg = v_reg_i;
+          assign v_const = k_const;
+        endmodule
+    )";
+    auto tsVar = convertInline(varInitSv);
+    auto idReg = tsVar.find("v_reg_i");
+    auto idConst = tsVar.find("k_const");
+    REQUIRE(idReg.has_value());
+    REQUIRE(idConst.has_value());
+    CHECK(tsVar.signals[*idReg].kind == SignalKind::State);
+    CHECK(tsVar.signals[*idReg].init != nullptr);
+    CHECK(tsVar.signals[*idConst].kind == SignalKind::Wire);
+    CHECK(tsVar.signals[*idConst].def != nullptr);
+
+    // Unsigned >>> in constant-folded loop bound (`8'h80 >>> 1 == 64`, NOT 192!).
+    const std::string constUnsignedAshr = R"(
+        module const_ashr_m (output logic [7:0] res);
+          always_comb begin
+            if ((8'h80 >>> 1) == 8'h40)
+              res = 8'hAA;
+            else
+              res = 8'h55;
+          end
+        endmodule
+    )";
+    auto tsAshr = convertInline(constUnsignedAshr);
+    auto def = tsAshr.signals[*tsAshr.find("res")].def;
+    REQUIRE(def != nullptr);
+    CHECK(def->op == Op::ConstBV);
+    // 8'hAA = 0b10101010 -> LSB is 0, MSB is 1.
+    REQUIRE(def->bits.size() == 8);
+    CHECK(def->bits[0] == false);
+    CHECK(def->bits[1] == true);
+    CHECK(def->bits[7] == true);
+}

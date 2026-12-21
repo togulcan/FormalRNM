@@ -941,3 +941,235 @@ TEST_CASE("KInductionEngine and CoiPruner handle depth=0 and empty TransitionSys
     REQUIRE(kZero.results.size() == 1);
     CHECK(kZero.results[0].status == CheckStatus::Pass);
 }
+
+TEST_CASE("BMC handles unsigned AShr, wide shift amounts, and BV div/mod by zero soundly",
+          "[bmc][bv]") {
+    SECTION("unsigned AShr zero-fills and wide shift amounts saturate instead of wrapping") {
+        TransitionSystem ts;
+        ts.top = "shift_edges";
+
+        auto idD = ts.addSignal({.name = "d", .sort = Sort::bv(8, false), .kind = SignalKind::Input});
+        auto idSD =
+            ts.addSignal({.name = "sd", .sort = Sort::bv(8, true), .kind = SignalKind::Input});
+        auto idSh =
+            ts.addSignal({.name = "sh", .sort = Sort::bv(32, false), .kind = SignalKind::Input});
+
+        // Unsigned 8'h80 >>> 1 == 8'h40 (NOT 8'hC0).
+        auto unsAshr = mkExpr(Op::AShr, Sort::bv(8, false), {mkBV(0x80, 8, false), mkBV(1, 32)});
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_uns_ashr_zero_fill",
+            .cond = mkExpr(Op::Eq, Sort::boolean(), {unsAshr, mkBV(0x40, 8, false)}),
+            .enable = mkTrue(),
+        });
+
+        // Signed 8'sh80 >>> 1 == 8'shC0.
+        auto sgnAshr = mkExpr(Op::AShr, Sort::bv(8, true), {mkBV(0x80, 8, true), mkBV(1, 32)});
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_sgn_ashr_sign_fill",
+            .cond = mkExpr(Op::Eq, Sort::boolean(), {sgnAshr, mkBV(0xC0, 8, true)}),
+            .enable = mkTrue(),
+        });
+
+        // Wide shift amount: d >> 32'd256 == 0, d << 32'd256 == 0, sd >>> 32'd256 == sign-fill.
+        auto sh256 = mkBV(256, 32, false);
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_lshr_wide_256",
+            .cond = mkExpr(Op::Eq, Sort::boolean(),
+                           {mkExpr(Op::LShr, Sort::bv(8, false), {ts.ref(idD), sh256}),
+                            mkBV(0, 8, false)}),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_shl_wide_256",
+            .cond = mkExpr(Op::Eq, Sort::boolean(),
+                           {mkExpr(Op::Shl, Sort::bv(8, false), {ts.ref(idD), sh256}),
+                            mkBV(0, 8, false)}),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_uns_ashr_wide_256",
+            .cond = mkExpr(Op::Eq, Sort::boolean(),
+                           {mkExpr(Op::AShr, Sort::bv(8, false), {ts.ref(idD), sh256}),
+                            mkBV(0, 8, false)}),
+            .enable = mkTrue(),
+        });
+        auto signFill = mkIte(mkExpr(Op::Lt, Sort::boolean(), {ts.ref(idSD), mkBV(0, 8, true)}),
+                              mkBV(0xFF, 8, true), mkBV(0x00, 8, true));
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_sgn_ashr_wide_256",
+            .cond = mkExpr(Op::Eq, Sort::boolean(),
+                           {mkExpr(Op::AShr, Sort::bv(8, true), {ts.ref(idSD), sh256}), signFill}),
+            .enable = mkTrue(),
+        });
+
+        // Symbolic wide shift amount >= 8 must also yield 0 (not wrap mod 256).
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_sym_sh_ge_256",
+            .cond = mkImplies(mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idSh), mkBV(256, 32, false)}),
+                              mkExpr(Op::Eq, Sort::boolean(),
+                                     {mkExpr(Op::LShr, Sort::bv(8, false), {ts.ref(idD), ts.ref(idSh)}),
+                                      mkBV(0, 8, false)})),
+            .enable = mkTrue(),
+        });
+
+        auto rep = check(ts, {.depth = 1, .engine = Engine::KInduction});
+        CHECK(rep.allProven());
+    }
+
+    SECTION("BV divide and modulo by zero are unconstrained (not Z3 fixed ~0 / dividend)") {
+        TransitionSystem ts;
+        ts.top = "div_mod_zero";
+
+        auto idA = ts.addSignal({.name = "a", .sort = Sort::bv(8, false), .kind = SignalKind::Input});
+        auto idB = ts.addSignal({.name = "b", .sort = Sort::bv(8, false), .kind = SignalKind::Input});
+        auto idSA = ts.addSignal({.name = "sa", .sort = Sort::bv(8, true), .kind = SignalKind::Input});
+        auto idSB = ts.addSignal({.name = "sb", .sort = Sort::bv(8, true), .kind = SignalKind::Input});
+
+        auto uq = mkExpr(Op::Div, Sort::bv(8, false), {ts.ref(idA), ts.ref(idB)});
+        auto ur = mkExpr(Op::Mod, Sort::bv(8, false), {ts.ref(idA), ts.ref(idB)});
+        auto sq = mkExpr(Op::Div, Sort::bv(8, true), {ts.ref(idSA), ts.ref(idSB)});
+        auto sr = mkExpr(Op::Mod, Sort::bv(8, true), {ts.ref(idSA), ts.ref(idSB)});
+
+        // Under Z3's default totalization, b==0 => udiv(a,0)==8'hFF and urem(a,0)==a.
+        // With unconstrained div/mod-by-zero, ALL FOUR fixed-value claims MUST FAIL!
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_udiv0_is_ff_fail",
+            .cond = mkImplies(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idB), mkBV(0, 8)}),
+                              mkExpr(Op::Eq, Sort::boolean(), {uq, mkBV(0xFF, 8)})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_udiv0_nonzero_fail",
+            .cond = mkImplies(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idB), mkBV(0, 8)}),
+                              mkExpr(Op::Ne, Sort::boolean(), {uq, mkBV(0, 8)})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_urem0_is_dividend_fail",
+            .cond = mkImplies(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idB), mkBV(0, 8)}),
+                              mkExpr(Op::Eq, Sort::boolean(), {ur, ts.ref(idA)})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_sdiv0_is_neg1_fail",
+            .cond = mkImplies(
+                mkAnd(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idSB), mkBV(0, 8, true)}),
+                      mkExpr(Op::Ge, Sort::boolean(), {ts.ref(idSA), mkBV(0, 8, true)})),
+                mkExpr(Op::Eq, Sort::boolean(), {sq, mkBV(0xFF, 8, true)})),
+            .enable = mkTrue(),
+        });
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_srem0_is_dividend_fail",
+            .cond = mkImplies(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idSB), mkBV(0, 8, true)}),
+                              mkExpr(Op::Eq, Sort::boolean(), {sr, ts.ref(idSA)})),
+            .enable = mkTrue(),
+        });
+        // Nonzero divisor still satisfies Euclidean identity!
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_udiv_nonzero_ok",
+            .cond = mkImplies(
+                mkExpr(Op::Ne, Sort::boolean(), {ts.ref(idB), mkBV(0, 8)}),
+                mkExpr(Op::Eq, Sort::boolean(),
+                       {mkExpr(Op::Add, Sort::bv(8),
+                               {mkExpr(Op::Mul, Sort::bv(8), {uq, ts.ref(idB)}), ur}),
+                        ts.ref(idA)})),
+            .enable = mkTrue(),
+        });
+
+        auto rep = check(ts, {.depth = 1});
+        CHECK(findResult(rep, "p_udiv0_is_ff_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(rep, "p_udiv0_nonzero_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(rep, "p_urem0_is_dividend_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(rep, "p_sdiv0_is_neg1_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(rep, "p_srem0_is_dividend_fail")->status == CheckStatus::Fail);
+        CHECK(findResult(rep, "p_udiv_nonzero_ok")->status == CheckStatus::Pass);
+    }
+}
+
+TEST_CASE("Unsatisfiable transition relation is reported as an error on all paths",
+          "[bmc][kinduction]") {
+    SECTION("combinational loop osc = ~osc with no assumptions") {
+        TransitionSystem ts;
+        ts.top = "comb_loop_ir";
+        auto idOsc = ts.addSignal({.name = "osc", .sort = Sort::boolean(), .kind = SignalKind::Wire});
+        ts.signals[idOsc].def = mkNot(ts.ref(idOsc));
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_false_claim",
+            .cond = mkFalse(),
+            .enable = mkTrue(),
+        });
+
+        for (Engine eng : {Engine::Bmc, Engine::KInduction}) {
+            for (bool coi : {true, false}) {
+                for (bool vac : {true, false}) {
+                    auto rep = check(ts, {.depth = 4, .engine = eng, .enableCoi = coi,
+                                          .checkVacuity = vac, .strictVacuity = false});
+                    CHECK_FALSE(rep.transitionRelationConsistent);
+                    CHECK(rep.trConflictCycle == 0);
+                    CHECK_FALSE(rep.allPassed());
+                    CHECK_FALSE(rep.allProven());
+                    REQUIRE(rep.results.size() == 1);
+                    CHECK(rep.results[0].status == CheckStatus::Unknown);
+                    CHECK_FALSE(rep.warnings.empty());
+                }
+            }
+        }
+    }
+
+    SECTION("delayed state-gated combinational loop osc = (cnt == 3) ? ~osc : 0") {
+        TransitionSystem ts;
+        ts.top = "delayed_loop_ir";
+        auto idCnt = ts.addSignal({.name = "cnt", .sort = Sort::bv(4), .kind = SignalKind::State});
+        ts.signals[idCnt].init = mkBV(0, 4);
+        ts.signals[idCnt].next = mkExpr(Op::Add, Sort::bv(4), {ts.ref(idCnt), mkBV(1, 4)});
+        auto idOsc = ts.addSignal({.name = "osc", .sort = Sort::boolean(), .kind = SignalKind::Wire});
+        ts.signals[idOsc].def = mkIte(mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idCnt), mkBV(3, 4)}),
+                                      mkNot(ts.ref(idOsc)), mkFalse());
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_cnt_small",
+            .cond = mkExpr(Op::Lt, Sort::boolean(), {ts.ref(idCnt), mkBV(10, 4)}),
+            .enable = mkTrue(),
+        });
+
+        auto rep = check(ts, {.depth = 6, .engine = Engine::Bmc, .enableCoi = true});
+        CHECK_FALSE(rep.transitionRelationConsistent);
+        CHECK(rep.trConflictCycle == 3);
+        CHECK_FALSE(rep.allPassed());
+        REQUIRE(rep.results.size() == 1);
+        CHECK(rep.results[0].status == CheckStatus::Unknown);
+    }
+
+    SECTION("real contradictory wire x = x + 1.0") {
+        TransitionSystem ts;
+        ts.top = "real_loop_ir";
+        auto idX = ts.addSignal({.name = "x", .sort = Sort::real(), .kind = SignalKind::Wire});
+        ts.signals[idX].def = mkExpr(Op::Add, Sort::real(), {ts.ref(idX), mkReal("1.0")});
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_any",
+            .cond = mkFalse(),
+            .enable = mkTrue(),
+        });
+
+        auto rep = check(ts, {.depth = 2, .engine = Engine::KInduction});
+        CHECK_FALSE(rep.transitionRelationConsistent);
+        CHECK(rep.trConflictCycle == 0);
+        CHECK_FALSE(rep.allPassed());
+        CHECK(rep.results[0].status == CheckStatus::Unknown);
+    }
+}

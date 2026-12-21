@@ -109,7 +109,8 @@ private:
                               ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv);
     void mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env& thenEnv,
                    const ConvertContext::Env& elseEnv, ConvertContext::Env& outEnv,
-                   const ConvertContext::Env& fallbackReadEnv);
+                   const ConvertContext::Env& thenFallbackEnv,
+                   const ConvertContext::Env& elseFallbackEnv);
     void mergeReturnState(const ir::ExprPtr& cond, const ReturnState& thenRet,
                           const ReturnState& elseRet, ReturnState& outRet);
 

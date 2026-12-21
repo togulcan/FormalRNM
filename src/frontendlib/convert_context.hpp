@@ -21,7 +21,9 @@ namespace slang::ast {
 class Expression;
 class InstanceSymbol;
 class RangeSelectExpression;
+class SignalEventControl;
 class Symbol;
+class TimingControl;
 class Type;
 } // namespace slang::ast
 
@@ -58,6 +60,24 @@ public:
         std::vector<LeafValueList> drivers;
     };
 
+    struct GatedPastReq {
+        uint32_t ticks = 0;
+        ir::ExprPtr gate;
+    };
+
+    struct PastReqs {
+        uint32_t ticks = 0;
+        std::vector<GatedPastReq> gated;
+
+        bool empty() const { return ticks == 0 && gated.empty(); }
+
+        void merge(const PastReqs& o) {
+            if (o.ticks > ticks)
+                ticks = o.ticks;
+            gated.insert(gated.end(), o.gated.begin(), o.gated.end());
+        }
+    };
+
     /// RAII scope guard binding the concrete element count of a dynamic array formal parameter.
     class DynamicArrayScope {
     public:
@@ -81,24 +101,26 @@ public:
         std::optional<uint32_t> prev_;
     };
 
-    /// RAII scope guard for tracking max `$past` / sampled-value tick depth within a single SVA
-    /// simple expression (1 for `$rose`/`$fell`/`$stable`/`$changed`/`$past(x)`, N for `$past(x, N)`).
+    /// RAII scope guard for tracking max `$past` / sampled-value tick depth (both ungated
+    /// and gated `$past(x, N, gating)`) within a single SVA simple expression.
     class PastScope {
     public:
-        explicit PastScope(ConvertContext& ctx) : ctx_(ctx), prev_(ctx.activePastTicks()) {
-            ctx_.setActivePastTicks(0);
+        explicit PastScope(ConvertContext& ctx) :
+            ctx_(ctx), prev_(ctx.activePastReqs()) {
+            ctx_.setActivePastReqs({});
         }
-        ~PastScope() { ctx_.setActivePastTicks(prev_); }
+        ~PastScope() { ctx_.setActivePastReqs(std::move(prev_)); }
 
         PastScope(const PastScope&) = delete;
         PastScope& operator=(const PastScope&) = delete;
 
-        uint32_t pastTicks() const { return ctx_.activePastTicks(); }
-        bool usedPast() const { return ctx_.activePastTicks() > 0; }
+        const PastReqs& pastReqs() const { return ctx_.activePastReqs(); }
+        uint32_t pastTicks() const { return ctx_.activePastReqs().ticks; }
+        bool usedPast() const { return !ctx_.activePastReqs().empty(); }
 
     private:
         ConvertContext& ctx_;
-        uint32_t prev_;
+        PastReqs prev_;
     };
 
     /// RAII scope guard binding the active LHS value for slang's `LValueReferenceExpression`
@@ -126,6 +148,8 @@ public:
     ir::TransitionSystem takeTransitionSystem() { return std::move(ts_); }
     const slang::ast::InstanceSymbol& topInstance() const;
 
+    void addWarning(std::string msg);
+
     std::string locString(slang::SourceLocation loc) const;
     std::optional<int64_t> evalConstInt(const slang::ast::Expression& expr) const;
     std::pair<uint32_t, uint32_t> evalRangeBounds(const slang::ast::RangeSelectExpression& sel) const;
@@ -139,10 +163,22 @@ public:
     ir::ExprPtr readSymbol(const slang::ast::Symbol& sym, const Env& blockingEnv,
                            const std::string& path = "") const;
 
-    void bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs);
-    void bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo, const ir::ExprPtr& rhs);
-    void bindStateInit(ir::SignalId id, const ir::ExprPtr& val);
-    void bindStateNext(ir::SignalId id, const ir::ExprPtr& val);
+    void bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs, const std::string& loc = {});
+    void bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo, const ir::ExprPtr& rhs,
+                             const std::string& loc = {});
+    void bindStateNext(ir::SignalId id, const ir::ExprPtr& val, const std::string& loc = {});
+    void bindResetInit(ir::SignalId id, const ir::ExprPtr& val, const std::string& loc = {});
+    void bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bool fromVarDecl,
+                          const std::string& loc = {});
+
+    ir::SignalId validateClockSignalEvent(const slang::ast::SignalEventControl& ev,
+                                          bool& isPosEdge) const;
+    void recordSingleClockEvent(const slang::ast::TimingControl& timing);
+    void recordClockUse(ir::SignalId sigId, bool isPosEdge, std::string location);
+
+    /// Pass 4: resolve deferred initializers independent of source order, validate
+    /// single global clock domain/edge, and reject combinational/init loops.
+    void finalizeAndValidate();
 
     ir::SignalId synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
                                    const ir::ExprPtr& init, const ir::ExprPtr& next);
@@ -152,11 +188,14 @@ public:
     void addProperty(ir::Property prop);
 
     void markUsedPast(uint32_t ticks = 1) {
-        if (ticks > activePastTicks_)
-            activePastTicks_ = ticks;
+        if (ticks > activePastReqs_.ticks)
+            activePastReqs_.ticks = ticks;
     }
-    uint32_t activePastTicks() const { return activePastTicks_; }
-    void setActivePastTicks(uint32_t ticks) { activePastTicks_ = ticks; }
+    void markUsedGatedPast(uint32_t ticks, ir::ExprPtr gate) {
+        activePastReqs_.gated.push_back({ticks, std::move(gate)});
+    }
+    const PastReqs& activePastReqs() const { return activePastReqs_; }
+    void setActivePastReqs(PastReqs reqs) { activePastReqs_ = std::move(reqs); }
 
     const ir::ExprPtr& activeLValue() const { return activeLValue_; }
     void setActiveLValue(ir::ExprPtr val) { activeLValue_ = std::move(val); }
@@ -176,9 +215,38 @@ public:
     const std::vector<NetDriverGroup>& netDrivers() const { return netDrivers_; }
 
 private:
+    struct SignalDriverInfo {
+        bool hasWholeWireDriver = false;
+        std::vector<bool> drivenWireBits;
+        bool hasStateNextDriver = false;
+        bool hasResetInit = false;
+        bool hasVarInit = false;
+        bool hasInitialBlockInit = false;
+        ir::ExprPtr resetInit;
+        ir::ExprPtr explicitInit;
+        std::string wireDriverLoc;
+        std::string stateDriverLoc;
+        std::string initLoc;
+    };
+
+    struct ClockUse {
+        ir::SignalId sigId = 0;
+        bool isPosEdge = true;
+        std::string location;
+    };
+
+    SignalDriverInfo& driverInfo(ir::SignalId id);
+    static bool anyBitDriven(const std::vector<bool>& bits);
+    ir::SignalId resolveCanonicalClockSignal(ir::SignalId id) const;
+    void finalizeInitializers();
+    void validateClocks() const;
+    void validateCombinationalLoops() const;
+
     Design& design_;
     const slang::SourceManager& sm_;
     ir::TransitionSystem ts_;
+    std::vector<SignalDriverInfo> driverInfos_;
+    std::vector<ClockUse> clockUses_;
     std::unordered_map<EnvKey, ir::SignalId, EnvKeyHash> symToSig_;
     std::unordered_map<const slang::ast::Symbol*, uint32_t> dynArraySizes_;
     std::unordered_map<const slang::ast::Symbol*, EnvKey> inOutAliasMap_;
@@ -187,7 +255,7 @@ private:
     std::vector<NetDriverGroup> netDrivers_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
-    uint32_t activePastTicks_ = 0;
+    PastReqs activePastReqs_;
     ir::ExprPtr activeLValue_;
 };
 

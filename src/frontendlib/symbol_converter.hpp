@@ -52,24 +52,27 @@ private:
     void convertInstance(const slang::ast::InstanceSymbol& inst);
     void convertScope(const slang::ast::Scope& scope);
     void convertChildPortConnections(const slang::ast::InstanceSymbol& child);
-    void convertContinuousAssign(const slang::ast::Expression& expr);
-    void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs);
+    void convertContinuousAssign(const slang::ast::Expression& expr, const std::string& loc);
+    void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs,
+                             const std::string& loc);
     void assignContinuousAggregateLhs(const slang::ast::Expression& lhs,
-                                      const ConvertContext::LeafValueList& values);
+                                      const ConvertContext::LeafValueList& values,
+                                      const std::string& loc);
     void recordContinuousDriver(const slang::ast::Symbol* rootSym, const std::string& basePath,
                                 const slang::ast::Type& lhsType,
-                                const ConvertContext::LeafValueList& values);
+                                const ConvertContext::LeafValueList& values,
+                                const std::string& loc);
 
     void convertProceduralBlock(const slang::ast::ProceduralBlockSymbol& proc);
-    void convertCombinationalBlock(const slang::ast::Statement& body);
-    void convertSequentialBlock(const slang::ast::Statement& body, bool initiallyClocked);
-    void convertInitialBlock(const slang::ast::Statement& body);
+    void convertCombinationalBlock(const slang::ast::Statement& body, const std::string& loc);
+    void convertSequentialBlock(const slang::ast::Statement& body, bool initiallyClocked,
+                                const std::string& loc);
+    void convertInitialBlock(const slang::ast::Statement& body, const std::string& loc);
 
-    static std::optional<ResetInfo> detectAsyncReset(const slang::ast::TimingControl& timing);
-    static bool matchesResetCond(const slang::ast::Expression& condExpr,
-                                 const std::optional<ResetInfo>& rstInfo);
-    static const slang::ast::Statement* findResetBranch(const slang::ast::Statement& stmt,
-                                                        const std::optional<ResetInfo>& rstInfo);
+    bool matchesResetCond(const slang::ast::Expression& condExpr,
+                          const ResetInfo& rstInfo) const;
+    const slang::ast::Statement* findResetBranch(const slang::ast::Statement& stmt,
+                                                 const ResetInfo& rstInfo) const;
 
     ExprConverter& exprConverter_;
     StmtConverter& stmtConverter_;

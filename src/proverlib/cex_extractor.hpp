@@ -9,6 +9,8 @@
 #include <z3++.h>
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace formalrnm::prover {
 
@@ -24,8 +26,11 @@ public:
 
     /// Lifts a counterexample extracted from a COI-pruned TransitionSystem back
     /// into the full original signal space so pruned wires/states remain consistent.
+    /// If reconstruction fails and falls back to zero-filling, appends a diagnostic
+    /// warning to `warnings` (when non-null).
     static Counterexample lift(const Counterexample& prunedCex,
-                               const ir::TransitionSystem& origTs, const CoiResult& coi);
+                               const ir::TransitionSystem& origTs, const CoiResult& coi,
+                               std::vector<std::string>* warnings = nullptr);
 
 private:
     Z3TsEncoder& encoder_;

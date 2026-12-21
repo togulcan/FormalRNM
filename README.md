@@ -80,29 +80,34 @@ More complete examples—including a UVLO monitor, LDO regulator, DAC ramp check
 ### Prerequisites
 
 - A C++20 compiler (GCC, Clang, or MSVC)
-- CMake 3.20+ and Ninja (or Make)
-- Z3 development libraries (`libz3-dev`)
-- Optional: `tcl-dev` (for Tcl scripting/shell) and `python3-dev` (for Python bindings)
+- CMake 3.28+ (and Ninja, recommended)
+- [Conan 2](https://conan.io/) (`pipx install conan`, or `pip install conan` inside a virtual environment)
+- Python 3.10+ development headers (only if building Python bindings)
 
-Other build dependencies are fetched automatically by CMake.
-
-### Build
+### Build with Conan
 
 ```bash
-cmake -S . -B build -G Ninja
-cmake --build build -j
+conan profile detect --exist-ok
+conan install . -pr:h conan/profiles/release --build=missing
+cmake --preset conan-release
+cmake --build --preset conan-release --parallel
 ```
 
-This builds the `formalrnm` executable at `build/src/formalrnm`.
+This builds `formalrnm` at `build/Release/src/formalrnm` and the Python package under `build/Release/python`.
 
-Common CMake options:
+Optional flags for `conan install`:
 
-- `-DZ3_ROOT=<dir>` / `-DTCL_ROOT=<dir>` — specify custom Z3 or Tcl locations
-- `-DFORMALRNM_ENABLE_TCL=OFF` — disable Tcl support
-- `-DFORMALRNM_BUILD_PYTHON=OFF` — disable Python bindings
-- `-DFORMALRNM_BUILD_TESTS=OFF` — skip building the test suite
+- `-o with_tcl=False` — disable Tcl scripting/shell support
+- `-o with_python=False` — disable Python bindings
+- `-c tools.build:skip_test=True` — skip building tests
 
 ## Usage
+
+After building, add `build/Release/src` to your `PATH` (or invoke `./build/Release/src/formalrnm` directly):
+
+```bash
+export PATH="$PWD/build/Release/src:$PATH"
+```
 
 ### Command Line
 
@@ -152,10 +157,10 @@ Common Tcl commands (run `help` inside `formalrnm shell` for all options):
 
 ### Python
 
-After building with Python support enabled, you can script verification runs and plot counterexamples directly from Python:
+Point `PYTHONPATH` to `build/Release/python` to script verification runs and plot counterexamples directly from Python:
 
 ```bash
-PYTHONPATH=build/python python3 examples/sweep_uvlo.py
+PYTHONPATH=build/Release/python python3 examples/sweep_uvlo.py
 ```
 
 ```python
@@ -171,10 +176,16 @@ for res in report.results:
         fr.plot_cex(wf, signals=["vdd", "comp_low", "uvlo_rst_n"], save_path="cex.png")
 ```
 
+## Formal Semantics & Limitations
+
+FormalRNM models `real` signals as **exact mathematical rationals** (not IEEE-754 doubles), verifies designs under a **single synchronous global clock**, models asynchronous resets synchronously (starting cycle 0 in the reset state), rejects 4-state `X`/`Z` literals and unsupported timing constructs rather than silently coercing them, guards `$past` assertions until enough history exists, and implements strong k-induction without simple-path constraints. Linear real arithmetic (`QF_LRA`) decidability applies to constant-coefficient expressions; nonlinear real multiplication/division may yield `UNKNOWN`.
+
+See [docs/SEMANTICS.md](docs/SEMANTICS.md) for the complete semantic specification and design choices.
+
 ## Running Tests
 
 ```bash
-ctest --test-dir build --output-on-failure -j$(nproc)
+ctest --preset conan-release --output-on-failure -j$(nproc)
 ```
 
 For contributor guidelines and advanced testing workflows, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).

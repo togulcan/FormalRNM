@@ -70,7 +70,8 @@ Counterexample CounterexampleExtractor::extract(const z3::model& model, uint32_t
 
 Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                                              const ir::TransitionSystem& origTs,
-                                             const CoiResult& coi) {
+                                             const CoiResult& coi,
+                                             std::vector<std::string>* warnings) {
     if (coi.removedSignalCount() == 0)
         return prunedCex;
 
@@ -78,6 +79,7 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     // with trace depth (O(depth)) instead of accumulating multi-cycle BV/LIA bridges.
     // Soundness: CoiPruner preserves every Assume and its full backward cone, so no
     // pruned signal can constrain any COI signal or assumption at later cycles.
+    std::string fallbackReason;
     try {
         Counterexample lifted;
         lifted.failCycle = prunedCex.failCycle;
@@ -96,7 +98,11 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                     pinSignalValue(ctx, solver, enc.sigVar(0, coi.prunedToOrig[pId]),
                                    pRow.values[pId]);
                 }
-                if (solver.check() != z3::sat) {
+                z3::check_result chk = solver.check();
+                if (chk != z3::sat) {
+                    fallbackReason = "solver returned " +
+                                     std::string(chk == z3::unsat ? "unsat" : "unknown") +
+                                     " at cycle 0";
                     ok = false;
                     break;
                 }
@@ -111,7 +117,11 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                                    pRow.values[pId]);
                 }
                 enc.assertCycleConstraints(solver, 1, /*constrainInit=*/false);
-                if (solver.check() != z3::sat) {
+                z3::check_result chk = solver.check();
+                if (chk != z3::sat) {
+                    fallbackReason = "solver returned " +
+                                     std::string(chk == z3::unsat ? "unsat" : "unknown") +
+                                     " at cycle " + std::to_string(t);
                     ok = false;
                     break;
                 }
@@ -121,8 +131,15 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
         }
         if (ok)
             return lifted;
+    } catch (const std::exception& ex) {
+        fallbackReason = ex.what();
     } catch (...) {
-        // Fall through to zero-fill fallback if reconstruction fails.
+        fallbackReason = "unexpected exception";
+    }
+
+    if (warnings) {
+        warnings->push_back("COI counterexample lifting failed (" + fallbackReason +
+                            "); pruned signals were zero-filled");
     }
 
     Counterexample lifted;

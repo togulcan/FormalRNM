@@ -7,6 +7,8 @@
 
 #include <slang/ast/EvalContext.h>
 #include <slang/ast/Expression.h>
+#include <slang/ast/TimingControl.h>
+#include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/expressions/SelectExpressions.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
 #include <slang/ast/types/Type.h>
@@ -17,10 +19,138 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
+#include <unordered_set>
 
 namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
+
+namespace {
+
+bool exprReferencesAnyVar(const ir::ExprPtr& e, std::unordered_set<const ir::Expr*>& visited) {
+    if (!e || !visited.insert(e.get()).second)
+        return false;
+    if (e->op == ir::Op::Var)
+        return true;
+    for (const auto& arg : e->args) {
+        if (exprReferencesAnyVar(arg, visited))
+            return true;
+    }
+    return false;
+}
+
+bool isPureConstExpr(const ir::ExprPtr& e) {
+    std::unordered_set<const ir::Expr*> visited;
+    return e && !exprReferencesAnyVar(e, visited);
+}
+
+bool exprSameConst(const ir::ExprPtr& a, const ir::ExprPtr& b) {
+    if (a == b)
+        return true;
+    if (!a || !b || a->op != b->op || !(a->sort == b->sort))
+        return false;
+    if (a->op == ir::Op::ConstBV)
+        return a->bits == b->bits;
+    if (a->op == ir::Op::ConstReal)
+        return a->text == b->text;
+    return false;
+}
+
+void collectExprVars(const ir::ExprPtr& e, std::vector<ir::SignalId>& out,
+                     std::unordered_set<const ir::Expr*>& visited) {
+    if (!e || !visited.insert(e.get()).second)
+        return;
+    if (e->op == ir::Op::Var) {
+        out.push_back(e->var);
+        return;
+    }
+    for (const auto& arg : e->args)
+        collectExprVars(arg, out, visited);
+}
+
+void collectSelfRefsInSubexpr(const ir::ExprPtr& e, ir::SignalId selfId, uint32_t totalW,
+                              uint32_t outLo, uint32_t outHi,
+                              std::vector<std::vector<uint32_t>>& bitDeps,
+                              std::unordered_set<const ir::Expr*>& visited) {
+    if (!e || !visited.insert(e.get()).second)
+        return;
+    if (e->op == ir::Op::Extract && e->args.size() == 1 && e->args[0] &&
+        e->args[0]->op == ir::Op::Var && e->args[0]->var == selfId) {
+        for (uint32_t ob = outLo; ob <= outHi && ob < totalW; ++ob) {
+            for (uint32_t ib = e->lo; ib <= e->hi && ib < totalW; ++ib)
+                bitDeps[ob].push_back(ib);
+        }
+        return;
+    }
+    if (e->op == ir::Op::Var && e->var == selfId) {
+        for (uint32_t ob = outLo; ob <= outHi && ob < totalW; ++ob) {
+            for (uint32_t ib = 0; ib < totalW; ++ib)
+                bitDeps[ob].push_back(ib);
+        }
+        return;
+    }
+    for (const auto& arg : e->args)
+        collectSelfRefsInSubexpr(arg, selfId, totalW, outLo, outHi, bitDeps, visited);
+}
+
+void collectConcatBitDeps(const ir::ExprPtr& e, ir::SignalId selfId, uint32_t totalW,
+                          uint32_t outLo, uint32_t outHi,
+                          std::vector<std::vector<uint32_t>>& bitDeps) {
+    if (!e)
+        return;
+    if (e->op == ir::Op::Concat) {
+        // Concat args are MSB-first.
+        uint32_t curHi = outHi;
+        for (const auto& part : e->args) {
+            uint32_t pw = part->sort.width;
+            if (pw == 0 || curHi + 1 < pw)
+                break;
+            uint32_t partLo = curHi + 1 - pw;
+            collectConcatBitDeps(part, selfId, totalW, partLo, curHi, bitDeps);
+            if (partLo == 0)
+                break;
+            curHi = partLo - 1;
+        }
+        return;
+    }
+    std::unordered_set<const ir::Expr*> visited;
+    collectSelfRefsInSubexpr(e, selfId, totalW, outLo, outHi, bitDeps, visited);
+}
+
+bool hasBitLevelSelfLoop(const ir::Signal& sig, ir::SignalId selfId) {
+    if (!sig.sort.isBV() || sig.sort.width == 0 || sig.sort.width > 128 || !sig.def)
+        return true;
+    const uint32_t w = sig.sort.width;
+    std::vector<std::vector<uint32_t>> bitDeps(w);
+    collectConcatBitDeps(sig.def, selfId, w, 0, w - 1, bitDeps);
+
+    std::vector<uint8_t> color(w, 0);
+    std::function<bool(uint32_t)> dfs = [&](uint32_t u) -> bool {
+        color[u] = 1;
+        for (uint32_t v : bitDeps[u]) {
+            if (v >= w)
+                continue;
+            if (color[v] == 1)
+                return true;
+            if (color[v] == 0 && dfs(v))
+                return true;
+        }
+        color[u] = 2;
+        return false;
+    };
+    for (uint32_t b = 0; b < w; ++b) {
+        if (color[b] == 0 && dfs(b))
+            return true;
+    }
+    return false;
+}
+
+std::string formatLocSuffix(const std::string& loc) {
+    return loc.empty() ? std::string{} : (" at " + loc);
+}
+
+} // namespace
 
 ConvertContext::ConvertContext(Design& design) :
     design_(design), sm_(design.driver().sourceManager) {
@@ -29,6 +159,10 @@ ConvertContext::ConvertContext(Design& design) :
 
 const ast::InstanceSymbol& ConvertContext::topInstance() const {
     return design_.top();
+}
+
+void ConvertContext::addWarning(std::string msg) {
+    ts_.warnings.push_back(std::move(msg));
 }
 
 std::string ConvertContext::locString(slang::SourceLocation loc) const {
@@ -87,8 +221,23 @@ std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBounds(
     return evalRangeBoundsFromInts(sel, *lOpt, *rOpt);
 }
 
+ConvertContext::SignalDriverInfo& ConvertContext::driverInfo(ir::SignalId id) {
+    if (driverInfos_.size() <= id)
+        driverInfos_.resize(static_cast<size_t>(id) + 1);
+    return driverInfos_[id];
+}
+
+bool ConvertContext::anyBitDriven(const std::vector<bool>& bits) {
+    for (bool b : bits) {
+        if (b)
+            return true;
+    }
+    return false;
+}
+
 ir::SignalId ConvertContext::registerSignal(EnvKey key, ir::Signal sig) {
     auto id = ts_.addSignal(std::move(sig));
+    driverInfos_.resize(ts_.signals.size());
     symToSig_[std::move(key)] = id;
     return id;
 }
@@ -117,36 +266,329 @@ ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blocki
     throw ConvertError("reference to unknown symbol: " + std::string(sym.name) + path);
 }
 
-void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs) {
+void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs,
+                                    const std::string& loc) {
     auto& sig = ts_.signals[id];
+    auto& info = driverInfo(id);
+    if (info.hasWholeWireDriver || anyBitDriven(info.drivenWireBits) || info.hasStateNextDriver) {
+        throw ConvertError("multiple drivers for signal '" + sig.name + "'" + formatLocSuffix(loc));
+    }
+    info.hasWholeWireDriver = true;
+    info.wireDriverLoc = loc;
     sig.kind = ir::SignalKind::Wire;
     sig.def = TypeConverter::coerceSort(rhs, sig.sort);
 }
 
 void ConvertContext::bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo,
-                                         const ir::ExprPtr& rhs) {
+                                         const ir::ExprPtr& rhs, const std::string& loc) {
     auto& sig = ts_.signals[id];
+    auto& info = driverInfo(id);
+    if (info.hasWholeWireDriver || info.hasStateNextDriver) {
+        throw ConvertError("multiple drivers for signal '" + sig.name + "'" + formatLocSuffix(loc));
+    }
+    if (info.drivenWireBits.size() < sig.sort.width)
+        info.drivenWireBits.resize(sig.sort.width, false);
+    for (uint32_t b = lo; b <= hi && b < sig.sort.width; ++b) {
+        if (info.drivenWireBits[b]) {
+            throw ConvertError("multiple drivers on overlapping bit slice of signal '" + sig.name +
+                               "'" + formatLocSuffix(loc));
+        }
+        info.drivenWireBits[b] = true;
+    }
+    if (info.wireDriverLoc.empty())
+        info.wireDriverLoc = loc;
     sig.kind = ir::SignalKind::Wire;
     ir::ExprPtr base = sig.def ? sig.def : TypeConverter::defaultZero(sig.sort);
     sig.def = TypeConverter::replaceSlice(base, sig.sort.width, hi, lo, rhs);
 }
 
-void ConvertContext::bindStateInit(ir::SignalId id, const ir::ExprPtr& val) {
+void ConvertContext::bindStateNext(ir::SignalId id, const ir::ExprPtr& val,
+                                   const std::string& loc) {
     auto& sig = ts_.signals[id];
-    sig.kind = ir::SignalKind::State;
-    sig.init = TypeConverter::coerceSort(val, sig.sort);
-}
-
-void ConvertContext::bindStateNext(ir::SignalId id, const ir::ExprPtr& val) {
-    auto& sig = ts_.signals[id];
+    auto& info = driverInfo(id);
+    if (info.hasStateNextDriver || info.hasWholeWireDriver || anyBitDriven(info.drivenWireBits)) {
+        throw ConvertError("multiple drivers for signal '" + sig.name + "'" + formatLocSuffix(loc));
+    }
+    info.hasStateNextDriver = true;
+    info.stateDriverLoc = loc;
     sig.kind = ir::SignalKind::State;
     sig.next = TypeConverter::coerceSort(val, sig.sort);
+}
+
+void ConvertContext::bindResetInit(ir::SignalId id, const ir::ExprPtr& val,
+                                   const std::string& loc) {
+    auto& sig = ts_.signals[id];
+    auto& info = driverInfo(id);
+    if (info.hasResetInit) {
+        throw ConvertError("multiple reset initializers for signal '" + sig.name + "'" +
+                           formatLocSuffix(loc));
+    }
+    info.hasResetInit = true;
+    info.resetInit = TypeConverter::coerceSort(val, sig.sort);
+}
+
+void ConvertContext::bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bool fromVarDecl,
+                                      const std::string& loc) {
+    auto& sig = ts_.signals[id];
+    auto& info = driverInfo(id);
+    ir::ExprPtr coerced = TypeConverter::coerceSort(val, sig.sort);
+
+    if (fromVarDecl) {
+        if (info.hasVarInit) {
+            throw ConvertError("multiple variable initializers for signal '" + sig.name + "'" +
+                               formatLocSuffix(loc));
+        }
+        info.hasVarInit = true;
+        if (info.hasInitialBlockInit) {
+            if (!exprSameConst(coerced, info.explicitInit)) {
+                addWarning("initial block overrides variable declaration initializer for signal '" +
+                           sig.name + "'" + formatLocSuffix(loc));
+            }
+            return; // IEEE 1800 §6.8: initial block executes after variable declaration init
+        }
+        info.explicitInit = std::move(coerced);
+        info.initLoc = loc;
+    } else {
+        if (info.hasInitialBlockInit) {
+            throw ConvertError("multiple initial blocks driving signal '" + sig.name + "'" +
+                               formatLocSuffix(loc));
+        }
+        info.hasInitialBlockInit = true;
+        if (info.hasVarInit && !exprSameConst(coerced, info.explicitInit)) {
+            addWarning("initial block overrides variable declaration initializer for signal '" +
+                       sig.name + "'" + formatLocSuffix(loc));
+        }
+        info.explicitInit = std::move(coerced);
+        info.initLoc = loc;
+    }
+}
+
+ir::SignalId ConvertContext::validateClockSignalEvent(const ast::SignalEventControl& ev,
+                                                      bool& isPosEdge) const {
+    if (ev.iffCondition != nullptr) {
+        throw ConvertError("event control 'iff' clause is not supported" +
+                           formatLocSuffix(locString(ev.sourceRange.start())));
+    }
+    if (ev.edge != ast::EdgeKind::PosEdge && ev.edge != ast::EdgeKind::NegEdge) {
+        throw ConvertError(
+            "level-sensitive or dual-edge event control is not supported (FormalRNM models a "
+            "single synchronous clock edge; use always_comb / always @* for combinational logic)" +
+            formatLocSuffix(locString(ev.sourceRange.start())));
+    }
+    const auto* nv = ev.expr.as_if<ast::ValueExpressionBase>();
+    if (!nv) {
+        throw ConvertError("complex expression in clock/reset event control is not supported" +
+                           formatLocSuffix(locString(ev.sourceRange.start())));
+    }
+    if (!ev.expr.type->isIntegral() || ev.expr.type->getBitWidth() != 1) {
+        throw ConvertError("clock/reset event signal must be a 1-bit integral signal: '" +
+                           std::string(nv->symbol.name) + "'" +
+                           formatLocSuffix(locString(ev.sourceRange.start())));
+    }
+    auto id = findSignal(&nv->symbol);
+    if (!id) {
+        throw ConvertError("unknown signal in clock/reset event control: '" +
+                           std::string(nv->symbol.name) + "'" +
+                           formatLocSuffix(locString(ev.sourceRange.start())));
+    }
+    isPosEdge = (ev.edge == ast::EdgeKind::PosEdge);
+    return *id;
+}
+
+void ConvertContext::recordSingleClockEvent(const ast::TimingControl& timing) {
+    if (timing.kind != ast::TimingControlKind::SignalEvent) {
+        throw ConvertError("unsupported clocking event (expected single posedge/negedge clock)" +
+                           formatLocSuffix(locString(timing.sourceRange.start())));
+    }
+    bool isPosEdge = true;
+    ir::SignalId sigId =
+        validateClockSignalEvent(timing.as<ast::SignalEventControl>(), isPosEdge);
+    recordClockUse(sigId, isPosEdge, locString(timing.sourceRange.start()));
+}
+
+void ConvertContext::recordClockUse(ir::SignalId sigId, bool isPosEdge, std::string location) {
+    clockUses_.push_back({sigId, isPosEdge, std::move(location)});
+}
+
+ir::SignalId ConvertContext::resolveCanonicalClockSignal(ir::SignalId id) const {
+    ir::SignalId cur = id;
+    for (uint32_t hop = 0; hop < 64 && cur < ts_.signals.size(); ++hop) {
+        const auto& sig = ts_.signals[cur];
+        if (sig.kind != ir::SignalKind::Wire || !sig.def || sig.def->op != ir::Op::Var)
+            break;
+        if (sig.def->var == cur)
+            break;
+        cur = sig.def->var;
+    }
+    return cur;
+}
+
+void ConvertContext::finalizeInitializers() {
+    for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
+        if (id >= driverInfos_.size())
+            break;
+        auto& sig = ts_.signals[id];
+        const auto& info = driverInfos_[id];
+        const bool hasWireDriver = info.hasWholeWireDriver || anyBitDriven(info.drivenWireBits);
+
+        if (hasWireDriver) {
+            if (info.explicitInit) {
+                addWarning("initial value on combinational signal '" + sig.name + "'" +
+                           formatLocSuffix(info.initLoc) +
+                           " is superseded by its combinational driver");
+            }
+            continue;
+        }
+
+        if (info.hasStateNextDriver) {
+            if (info.explicitInit && info.resetInit) {
+                if (!exprSameConst(info.explicitInit, info.resetInit)) {
+                    addWarning("signal '" + sig.name + "' has both an explicit initializer" +
+                               formatLocSuffix(info.initLoc) +
+                               " and a different async reset value; using explicit initializer for "
+                               "initial state");
+                }
+                sig.init = info.explicitInit;
+            } else if (info.resetInit) {
+                sig.init = info.resetInit;
+            } else if (info.explicitInit) {
+                sig.init = info.explicitInit;
+            }
+            continue;
+        }
+
+        // Neither wire driver nor sequential next-state driver: only initializer(s).
+        if (info.explicitInit) {
+            if (isPureConstExpr(info.explicitInit)) {
+                sig.kind = ir::SignalKind::Wire;
+                sig.def = info.explicitInit;
+            } else {
+                sig.kind = ir::SignalKind::State;
+                sig.init = info.explicitInit;
+                sig.next = nullptr;
+            }
+        } else if (info.resetInit) {
+            sig.kind = ir::SignalKind::State;
+            sig.init = info.resetInit;
+            sig.next = nullptr;
+        }
+    }
+}
+
+void ConvertContext::validateClocks() const {
+    if (clockUses_.empty())
+        return;
+
+    std::optional<ir::SignalId> globalClock;
+    bool globalPosEdge = true;
+    std::string firstLoc;
+
+    auto edgeName = [](bool pos) -> const char* { return pos ? "posedge" : "negedge"; };
+
+    for (const auto& use : clockUses_) {
+        ir::SignalId canon = resolveCanonicalClockSignal(use.sigId);
+        const auto& canonSig = ts_.signals.at(canon);
+        if (canonSig.kind != ir::SignalKind::Input) {
+            throw ConvertError(
+                "derived or internally driven clock '" + canonSig.name + "'" +
+                formatLocSuffix(use.location) +
+                " is not supported; FormalRNM models a single top-level synchronous clock "
+                "(event-driven triggers like @(posedge comp_out) cannot be lowered to the global "
+                "tick)");
+        }
+
+        if (!globalClock) {
+            globalClock = canon;
+            globalPosEdge = use.isPosEdge;
+            firstLoc = use.location;
+        } else if (*globalClock != canon || globalPosEdge != use.isPosEdge) {
+            const auto& firstSig = ts_.signals.at(*globalClock);
+            throw ConvertError(
+                "multiple clock domains or mixed clock edges are not supported: '@(" +
+                std::string(edgeName(globalPosEdge)) + " " + firstSig.name + ")'" +
+                formatLocSuffix(firstLoc) + " vs '@(" + std::string(edgeName(use.isPosEdge)) +
+                " " + canonSig.name + ")'" + formatLocSuffix(use.location));
+        }
+    }
+}
+
+void ConvertContext::validateCombinationalLoops() const {
+    const size_t n = ts_.signals.size();
+    std::vector<std::vector<ir::SignalId>> adj(n);
+    for (ir::SignalId id = 0; id < n; ++id) {
+        const auto& sig = ts_.signals[id];
+        ir::ExprPtr root;
+        if (sig.kind == ir::SignalKind::Wire)
+            root = sig.def;
+        else if (sig.kind == ir::SignalKind::State)
+            root = sig.init;
+        if (!root)
+            continue;
+
+        std::vector<ir::SignalId> deps;
+        std::unordered_set<const ir::Expr*> visited;
+        collectExprVars(root, deps, visited);
+
+        // Deduplicate outgoing edges and check bit-slice acyclicity for BV wire self-edges.
+        std::unordered_set<ir::SignalId> seen;
+        for (ir::SignalId v : deps) {
+            if (v >= n || !seen.insert(v).second)
+                continue;
+            if (v == id && sig.kind == ir::SignalKind::Wire) {
+                if (!hasBitLevelSelfLoop(sig, id))
+                    continue;
+            }
+            adj[id].push_back(v);
+        }
+    }
+
+    std::vector<uint8_t> color(n, 0);
+    std::vector<ir::SignalId> stack;
+    std::function<void(ir::SignalId)> dfs = [&](ir::SignalId u) {
+        color[u] = 1;
+        stack.push_back(u);
+        for (ir::SignalId v : adj[u]) {
+            if (color[v] == 1) {
+                std::string cycleStr;
+                bool inCycle = false;
+                for (ir::SignalId s : stack) {
+                    if (s == v)
+                        inCycle = true;
+                    if (inCycle) {
+                        if (!cycleStr.empty())
+                            cycleStr += " -> ";
+                        cycleStr += ts_.signals[s].name;
+                    }
+                }
+                cycleStr += " -> " + ts_.signals[v].name;
+                const char* kindLabel =
+                    (ts_.signals[v].kind == ir::SignalKind::State) ? "cyclic initial value"
+                                                                   : "combinational loop";
+                throw ConvertError(std::string(kindLabel) + " detected: " + cycleStr);
+            }
+            if (color[v] == 0)
+                dfs(v);
+        }
+        stack.pop_back();
+        color[u] = 2;
+    };
+
+    for (ir::SignalId id = 0; id < n; ++id) {
+        if (color[id] == 0 && !adj[id].empty())
+            dfs(id);
+    }
+}
+
+void ConvertContext::finalizeAndValidate() {
+    finalizeInitializers();
+    validateClocks();
+    validateCombinationalLoops();
 }
 
 ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
                                                const ir::ExprPtr& init, const ir::ExprPtr& next) {
     std::string name = "__mon_" + prefix + "_" + std::to_string(monCounter_++);
-    return ts_.addSignal({
+    auto id = ts_.addSignal({
         .name = std::move(name),
         .sort = sort,
         .kind = ir::SignalKind::State,
@@ -154,6 +596,8 @@ ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const 
         .init = init,
         .isMonitor = true,
     });
+    driverInfos_.resize(ts_.signals.size());
+    return id;
 }
 
 std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concurrent,

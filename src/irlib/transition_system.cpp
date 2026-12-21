@@ -36,4 +36,12 @@ std::vector<const Property*> TransitionSystem::checkables() const {
     return out;
 }
 
+bool TransitionSystem::hasState() const {
+    for (const auto& sig : signals) {
+        if (sig.kind == SignalKind::State)
+            return true;
+    }
+    return false;
+}
+
 } // namespace formalrnm::ir

@@ -16,6 +16,15 @@
 #include "frontend.hpp"
 #include "ir.hpp"
 
+#include <slang/ast/EvalContext.h>
+#include <slang/ast/Expression.h>
+#include <slang/ast/expressions/AssignmentExpressions.h>
+#include <slang/ast/expressions/MiscExpressions.h>
+#include <slang/ast/symbols/InstanceSymbols.h>
+#include <slang/ast/symbols/MemberSymbols.h>
+#include <slang/numeric/ConstantValue.h>
+#include <slang/numeric/SVInt.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -730,18 +739,17 @@ public:
                 auto r = eval(e->args[1], row);
                 if (!l || !r)
                     return std::nullopt;
-                // Match Z3 encoder: shift amount is zero-extended/truncated to LHS width.
-                std::vector<bool> shBits(l->bits.size(), false);
-                for (size_t i = 0; i < shBits.size() && i < r->bits.size(); ++i)
-                    shBits[i] = r->bits[i];
-                BigInt shAmt = BigInt::fromBits(shBits, /*isSigned=*/false);
+                // IEEE 1800 §11.4.10: shift amount is unsigned (full width, never truncated to
+                // LHS width) and `>>>` sign-fills ONLY when the left operand is signed.
+                BigInt shAmt = BigInt::fromBits(r->bits, /*isSigned=*/false);
                 uint32_t w = e->sort.width;
+                bool isSignedArith = (e->op == Op::AShr) && e->args[0]->sort.isSigned;
                 bool signBit = !l->bits.empty() && l->bits.back();
-                std::vector<bool> out(w, (e->op == Op::AShr) ? signBit : false);
+                std::vector<bool> out(w, isSignedArith ? signBit : false);
                 if (shAmt < BigInt::fromUint64(w)) {
                     uint32_t shift = 0;
-                    for (uint32_t i = 0; i < 32 && i < shBits.size(); ++i) {
-                        if (shBits[i])
+                    for (uint32_t i = 0; i < 32 && i < r->bits.size(); ++i) {
+                        if (r->bits[i])
                             shift |= (uint32_t{1} << i);
                     }
                     if (e->op == Op::Shl) {
@@ -1602,6 +1610,441 @@ TEST_CASE("Verification audit: differential oracle testing of domain bridges, BV
         for (const auto& r : rep.results) {
             INFO("Extra ops oracle prop: " << r.name);
             CHECK(r.status == CheckStatus::Proven);
+        }
+    }
+}
+
+TEST_CASE("Verification audit: differential expression encoder test against slang EvalContext",
+          "[audit][oracle][differential]") {
+    std::mt19937_64 rng(0xD1FF2026ULL);
+
+    const std::vector<uint32_t> widths = {1, 4, 7, 8, 12, 16, 32};
+    const std::vector<uint32_t> shiftAmounts = {
+        0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 255, 256, 257, 0xFFFFu, 0xFFFFFFFFu,
+    };
+
+    auto fmtLit = [](uint64_t val, uint32_t w, bool isSigned) -> std::string {
+        uint64_t mask = (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+        uint64_t v = val & mask;
+        std::ostringstream os;
+        os << w << (isSigned ? "'sh" : "'h") << std::hex << v;
+        return os.str();
+    };
+
+    struct ExprSpec {
+        std::string name;
+        uint32_t outW = 8;
+        bool outSigned = false;
+    };
+
+    std::ostringstream sv;
+    sv << "module slang_diff_oracle (\n"
+       << "  input logic clk";
+
+    // Pre-declare symbolic inputs for each trial so we test BOTH constant AST nodes AND
+    // symbolic Z3 expressions constrained via assume.
+    constexpr int kNumTrials = 64;
+    struct TrialData {
+        uint32_t w = 8;
+        bool isSigned = false;
+        uint64_t a = 0;
+        uint64_t b = 0;
+        uint32_t sh = 0;
+        int opKind = 0;
+    };
+    std::vector<TrialData> trials;
+    trials.reserve(kNumTrials);
+
+    for (int t = 0; t < kNumTrials; ++t) {
+        TrialData td;
+        td.w = widths[rng() % widths.size()];
+        td.isSigned = (rng() % 2) != 0;
+        uint64_t mask = (td.w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << td.w) - 1);
+        // Bias toward corner cases (0, 1, MSB-only, all-ones) as well as uniform random values.
+        auto pickVal = [&]() -> uint64_t {
+            switch (rng() % 8) {
+                case 0: return 0;
+                case 1: return 1;
+                case 2: return uint64_t{1} << (td.w - 1); // MSB set (INT_MIN if signed!)
+                case 3: return mask;                       // all 1s (-1 if signed!)
+                default: return rng() & mask;
+            }
+        };
+        td.a = pickVal();
+        td.b = pickVal();
+        td.sh = shiftAmounts[rng() % shiftAmounts.size()];
+        td.opKind = t % 21; // guarantee every operator family is exercised multiple times!
+        // Keep divisor nonzero for div/mod differential tests (div-by-zero tested separately).
+        if ((td.opKind == 3 || td.opKind == 4) && td.b == 0)
+            td.b = 1;
+        trials.push_back(td);
+
+        std::string sgn = td.isSigned ? "signed " : "";
+        sv << ",\n  input logic " << sgn << "[" << (td.w - 1) << ":0] a" << t
+           << ",\n  input logic " << sgn << "[" << (td.w - 1) << ":0] b" << t
+           << ",\n  input logic [31:0] sh" << t;
+    }
+    sv << "\n);\n";
+
+    // Explicit edge-case canaries that specifically catch Review #3 and #4.
+    sv << "  logic [7:0] c_u8_ashr, d_u8_ashr;\n"
+       << "  logic signed [7:0] c_s8_ashr, d_s8_ashr;\n"
+       << "  logic [7:0] c_wide_lshr, d_wide_lshr, c_wide_shl, d_wide_shl, c_neg_sh, d_neg_sh;\n"
+       << "  assign c_u8_ashr   = 8'h80 >>> 1;\n"
+       << "  assign c_s8_ashr   = 8'sh80 >>> 1;\n"
+       << "  assign c_wide_lshr = 8'hFF >> 32'd256;\n"
+       << "  assign c_wide_shl  = 8'hFF << 32'd256;\n"
+       << "  assign c_neg_sh    = 8'hFF >> -32'sd1;\n";
+
+    std::vector<ExprSpec> specs;
+    specs.push_back({"c_u8_ashr", 8, false});
+    specs.push_back({"c_s8_ashr", 8, true});
+    specs.push_back({"c_wide_lshr", 8, false});
+    specs.push_back({"c_wide_shl", 8, false});
+    specs.push_back({"c_neg_sh", 8, false});
+
+    std::vector<std::pair<std::string, std::string>> constToDyn;
+
+    for (int t = 0; t < kNumTrials; ++t) {
+        const auto& td = trials[t];
+        std::string la = fmtLit(td.a, td.w, td.isSigned);
+        std::string lb = fmtLit(td.b, td.w, td.isSigned);
+        std::string lsh = fmtLit(td.sh, 32, false);
+        std::string va = "a" + std::to_string(t);
+        std::string vb = "b" + std::to_string(t);
+        std::string vsh = "sh" + std::to_string(t);
+
+        uint32_t outW = td.w;
+        bool outSigned = td.isSigned;
+        auto mkExprText = [&](const std::string& x, const std::string& y,
+                              const std::string& sh) -> std::string {
+            switch (td.opKind) {
+                case 0: return "(" + x + " + " + y + ")";
+                case 1: return "(" + x + " - " + y + ")";
+                case 2: return "(" + x + " * " + y + ")";
+                case 3: return "(" + x + " / " + y + ")";
+                case 4: return "(" + x + " % " + y + ")";
+                case 5: return "(" + x + " & " + y + ")";
+                case 6: return "(" + x + " | " + y + ")";
+                case 7: return "(" + x + " ^ " + y + ")";
+                case 8: return "(" + x + " ~^ " + y + ")";
+                case 9: return "(" + x + " << " + sh + ")";
+                case 10: return "(" + x + " >> " + sh + ")";
+                case 11: return "(" + x + " >>> " + sh + ")"; // exercises BOTH signed & unsigned!
+                case 12: return "(~" + x + ")";
+                case 13: return "(-" + x + ")";
+                case 14: outW = 1; outSigned = false; return "(" + x + " < " + y + ")";
+                case 15: outW = 1; outSigned = false; return "(" + x + " <= " + y + ")";
+                case 16: outW = 1; outSigned = false; return "(" + x + " == " + y + ")";
+                case 17: outW = 1; outSigned = false; return "(&" + x + ")";
+                case 18: outW = 1; outSigned = false; return "(|" + x + ")";
+                case 19: outW = 1; outSigned = false; return "(^" + x + ")";
+                case 20:
+                    outW = td.w * 2;
+                    outSigned = false;
+                    return "{" + x + ", " + y + "}";
+                default: return x;
+            }
+        };
+
+        std::string cExpr = mkExprText(la, lb, lsh);
+        std::string dExpr = mkExprText(va, vb, vsh);
+
+        std::string cName = "oc_" + std::to_string(t);
+        std::string dName = "od_" + std::to_string(t);
+        std::string outSgn = outSigned ? "signed " : "";
+        sv << "  logic " << outSgn << "[" << (outW - 1) << ":0] " << cName << ", " << dName
+           << ";\n"
+           << "  assign " << cName << " = " << cExpr << ";\n"
+           << "  assign " << dName << " = " << dExpr << ";\n";
+
+        specs.push_back({cName, outW, outSigned});
+        constToDyn.emplace_back(cName, dName);
+    }
+
+    sv << "  always_comb begin\n";
+    for (int t = 0; t < kNumTrials; ++t) {
+        const auto& td = trials[t];
+        sv << "    assume (a" << t << " == " << fmtLit(td.a, td.w, td.isSigned) << ");\n"
+           << "    assume (b" << t << " == " << fmtLit(td.b, td.w, td.isSigned) << ");\n"
+           << "    assume (sh" << t << " == " << fmtLit(td.sh, 32, false) << ");\n";
+    }
+    sv << "  end\n";
+    sv << "endmodule\n";
+
+    AuditTempSv tmp(sv.str());
+    FrontendOptions fopts;
+    fopts.files = {tmp.path.string()};
+    auto elab = elaborate(fopts);
+    INFO("Diagnostics:\n" << elab.diagnostics);
+    REQUIRE(elab.ok());
+
+    // Step 1: Evaluate every constant continuous assignment RHS directly via slang's EvalContext.
+    std::unordered_map<std::string, slang::SVInt> slangGroundTruth;
+    slang::ast::EvalContext evalCtx(elab.design->top());
+    for (const auto& member : elab.design->top().body.members()) {
+        if (member.kind != slang::ast::SymbolKind::ContinuousAssign)
+            continue;
+        const auto& ca = member.as<slang::ast::ContinuousAssignSymbol>();
+        const auto* assign = ca.getAssignment().as_if<slang::ast::AssignmentExpression>();
+        if (!assign)
+            continue;
+        const auto* nv = assign->left().as_if<slang::ast::ValueExpressionBase>();
+        if (!nv)
+            continue;
+        std::string name(nv->symbol.name);
+        if (name.rfind("c_", 0) != 0 && name.rfind("oc_", 0) != 0)
+            continue;
+        auto cv = assign->right().eval(evalCtx);
+        INFO("Slang eval failed for " << name);
+        REQUIRE(cv);
+        REQUIRE(cv.isInteger());
+        REQUIRE_FALSE(cv.integer().hasUnknown());
+        slangGroundTruth.emplace(std::move(name), cv.integer());
+    }
+    REQUIRE(slangGroundTruth.size() == specs.size());
+
+    // Step 2: Convert the exact same elaborated AST to IR, attach assertions comparing BOTH
+    // `oc_t` (const AST) and `od_t` (symbolic AST) against slang's exact ground-truth SVInt,
+    // and cross-check via BOTH Z3 AND the Z3-free TraceValidator!
+    TransitionSystem ts = convert(*elab.design);
+    std::unordered_map<std::string, std::string> dynOf(constToDyn.begin(), constToDyn.end());
+
+    TraceCycle emptyRow;
+    emptyRow.cycle = 0;
+    emptyRow.values.resize(ts.signals.size());
+    TraceValidator validator(ts);
+
+    for (const auto& sp : specs) {
+        const auto& gt = slangGroundTruth.at(sp.name);
+        std::vector<bool> gtBits(sp.outW, false);
+        for (uint32_t i = 0; i < sp.outW; ++i)
+            gtBits[i] = (gt[static_cast<int32_t>(i)].value == 1);
+        ExprPtr expectedBv = mkBV(gtBits, sp.outSigned);
+
+        auto cId = ts.find(sp.name);
+        REQUIRE(cId.has_value());
+        REQUIRE(ts.signals[*cId].kind == SignalKind::Wire);
+
+        // Cross-check Z3-free TraceValidator on the constant IR expression directly.
+        auto evalVal = validator.eval(ts.signals[*cId].def, emptyRow);
+        INFO("TraceValidator mismatch on " << sp.name);
+        REQUIRE(evalVal.has_value());
+        CHECK(evalVal->bits == gtBits);
+
+        // Assert FormalRNM Z3 encoder == slang EvalContext for const expr.
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_diff_" + sp.name,
+            .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(*cId), expectedBv}),
+            .enable = mkTrue(),
+        });
+
+        // Also assert symbolic (constrained-input) expr == slang EvalContext!
+        if (auto it = dynOf.find(sp.name); it != dynOf.end()) {
+            auto dId = ts.find(it->second);
+            REQUIRE(dId.has_value());
+            ts.properties.push_back({
+                .kind = Property::Kind::Assert,
+                .name = "p_diff_" + it->second,
+                .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(*dId), expectedBv}),
+                .enable = mkTrue(),
+            });
+        }
+    }
+
+    auto rep = check(ts, {.depth = 1, .engine = Engine::Bmc, .enableCoi = true,
+                          .checkVacuity = false});
+    REQUIRE(rep.results.size() == specs.size() + constToDyn.size());
+    for (const auto& r : rep.results) {
+        INFO("Differential mismatch for " << r.name);
+        CHECK(r.status == CheckStatus::Pass);
+    }
+    CHECK(rep.allPassed());
+}
+
+TEST_CASE("Verification audit: end-to-end semantic tests for review fixes",
+          "[audit][semantics]") {
+    // 1. Blocking assignments in clocked blocks + reversed async reset order.
+    {
+        const std::string sv = R"(
+            module blocking_and_rev_rst (
+                input  logic       clk,
+                input  logic       rst_n,
+                input  logic       sel,
+                input  real        vin,
+                output real        vout,
+                output logic [3:0] q_mix
+            );
+              always @(negedge rst_n or posedge clk) begin
+                if (rst_n == 1'b0) begin
+                  vout  = 0.5;
+                  q_mix = 4'd0;
+                end else begin
+                  real tmp;
+                  tmp  = vin + 1.0;
+                  vout = tmp * 2.0;
+                  if (sel)
+                    q_mix = 4'd3;
+                  else
+                    q_mix <= 4'd5;
+                end
+              end
+
+              always_comb assume (vin >= 0.0 && vin <= 1.0);
+
+              p_vout_bounds: assert property (@(posedge clk) disable iff (!rst_n)
+                  vout >= 0.5 && vout <= 4.0);
+              p_vout_step: assert property (@(posedge clk) disable iff (!rst_n)
+                  $past(rst_n) |-> (vout == ($past(vin) + 1.0) * 2.0));
+              p_qmix_val: assert property (@(posedge clk) disable iff (!rst_n)
+                  $past(rst_n) |-> (q_mix == ($past(sel) ? 4'd3 : 4'd5)));
+              p_wrong_vout_fail: assert property (@(posedge clk) disable iff (!rst_n)
+                  vout <= 3.0);
+            endmodule
+        )";
+
+        auto ts = compileInlineAudit(sv);
+        TraceValidator validator(ts);
+        auto rep = check(ts, {.depth = 4, .engine = Engine::KInduction, .checkVacuity = false});
+        for (const auto& r : rep.results) {
+            INFO("Prop: " << r.name);
+            if (r.name == "p_wrong_vout_fail") {
+                CHECK(r.status == CheckStatus::Fail);
+                REQUIRE(r.cex.has_value());
+                CHECK(validator.validate(*r.cex, *findPropertyByName(ts, r.name),
+                                         TraceValidator::TraceKind::AssertFail)
+                          .empty());
+            } else {
+                CHECK((r.status == CheckStatus::Proven || r.status == CheckStatus::Pass));
+            }
+        }
+    }
+
+    // 2. Gated $past(x, n, gating) semantics verified against exact cycles + trace replay.
+    {
+        const std::string sv = R"(
+            module gated_past_e2e (
+                input  logic       clk,
+                output logic [3:0] cyc,
+                output logic       en,
+                output logic [3:0] x
+            );
+              initial cyc = 4'd0;
+              always_ff @(posedge clk) cyc <= cyc + 4'd1;
+
+              // Waveform:
+              //   t=0: en=1, x=1
+              //   t=1: en=0, x=9  (gated off -> shift reg holds 1)
+              //   t=2: en=1, x=2  (at t=2: $past(x,1,en)==1; shifts 2 in)
+              //   t=3: en=0, x=8  (at t=3: $past(x,1,en)==2, $past(x,2,en)==1)
+              //   t=4: en=1, x=3  (at t=4: $past(x,1,en)==2, $past(x,2,en)==1)
+              always_comb begin
+                case (cyc)
+                  4'd0: begin en = 1'b1; x = 4'd1; end
+                  4'd1: begin en = 1'b0; x = 4'd9; end
+                  4'd2: begin en = 1'b1; x = 4'd2; end
+                  4'd3: begin en = 1'b0; x = 4'd8; end
+                  4'd4: begin en = 1'b1; x = 4'd3; end
+                  default: begin en = 1'b0; x = 4'd0; end
+                endcase
+              end
+
+              // At t=2, $past(x,1,en) must be 1 (from t=0), NOT 9 (from ungated t=1)!
+              p_gp1_at_t2: assert property (@(posedge clk) (cyc == 4'd2) |-> ($past(x, 1, en) == 4'd1));
+              // At t=3 & t=4, $past(x,2,en) must be 1 (from t=0) and $past(x,1,en) must be 2 (from t=2).
+              p_gp2_at_t4: assert property (@(posedge clk) (cyc == 4'd4) |->
+                  ($past(x, 1, en) == 4'd2 && $past(x, 2, en) == 4'd1));
+              // Negative canary: claiming $past(x,1,en) == 9 at t=2 MUST FAIL at cycle 2!
+              p_gp1_ungated_fail: assert property (@(posedge clk) (cyc == 4'd2) |->
+                  ($past(x, 1, en) == 4'd9));
+            endmodule
+        )";
+
+        auto ts = compileInlineAudit(sv);
+        TraceValidator validator(ts);
+        auto rep = check(ts, {.depth = 6, .engine = Engine::Bmc, .checkVacuity = false});
+        for (const auto& r : rep.results) {
+            INFO("Gated $past prop: " << r.name);
+            if (r.name == "p_gp1_ungated_fail") {
+                CHECK(r.status == CheckStatus::Fail);
+                REQUIRE(r.cex.has_value());
+                CHECK(r.cex->failCycle == 2);
+                CHECK(validator.validate(*r.cex, *findPropertyByName(ts, r.name),
+                                         TraceValidator::TraceKind::AssertFail)
+                          .empty());
+            } else {
+                CHECK(r.status == CheckStatus::Pass);
+            }
+        }
+    }
+
+    // 3. `restrict property`, `initial` + `always @*` order independence, module var initializers,
+    //    no name-based reset on `burst`, and acyclic bit-slice chain.
+    {
+        const std::string sv = R"(
+            module misc_review_fixes (
+                input  logic       clk,
+                input  logic       burst,
+                input  logic       a,
+                input  real        vin,
+                output logic       x_before,
+                output logic       x_after,
+                output logic [3:0] cnt_burst,
+                output real        v_init_reg,
+                output real        v_init_const,
+                output logic [2:0] chain
+            );
+              restrict property (@(posedge clk) vin >= 1.0 && vin <= 2.0);
+
+              initial x_before = 1'b0;
+              always @* x_before = a;
+
+              always @* x_after = a;
+              initial x_after = 1'b0;
+
+              always_ff @(posedge clk) begin
+                if (burst) cnt_burst <= 4'd0;
+                else       cnt_burst <= cnt_burst + 4'd1;
+              end
+
+              real v_reg = 1.25;
+              real k_val = 2.5;
+              always_ff @(posedge clk) v_reg <= v_reg + 0.25;
+              assign v_init_reg   = v_reg;
+              assign v_init_const = k_val;
+
+              assign chain[0] = a;
+              assign chain[1] = chain[0];
+              assign chain[2] = chain[1];
+
+              p_restrict_works:   assert property (@(posedge clk) vin >= 1.0 && vin <= 2.0);
+              p_init_order_indep: assert property (@(posedge clk) x_before == a && x_after == a);
+              p_var_init_const:   assert property (@(posedge clk) v_init_const == 2.5);
+              p_var_init_reg:     assert property (@(posedge clk) v_init_reg >= 1.25);
+              p_chain_ok:         assert property (@(posedge clk) chain[2] == a);
+              // `burst` is NOT a reset, so `cnt_burst` is unconstrained at cycle 0 -> MUST FAIL!
+              p_burst_not_reset_fail: assert property (@(posedge clk) cnt_burst == 4'd0);
+            endmodule
+        )";
+
+        auto ts = compileInlineAudit(sv);
+        CHECK(ts.warnings.size() == 2); // x_before and x_after combinational-supersedes-init warnings
+        TraceValidator validator(ts);
+        auto rep = check(ts, {.depth = 4, .engine = Engine::KInduction, .checkVacuity = false});
+        CHECK(rep.warnings.size() >= 2);
+        for (const auto& r : rep.results) {
+            INFO("Misc fix prop: " << r.name);
+            if (r.name == "p_burst_not_reset_fail") {
+                CHECK(r.status == CheckStatus::Fail);
+                REQUIRE(r.cex.has_value());
+                CHECK(r.cex->failCycle == 0);
+                CHECK(validator.validate(*r.cex, *findPropertyByName(ts, r.name),
+                                         TraceValidator::TraceKind::AssertFail)
+                          .empty());
+            } else {
+                CHECK(r.status == CheckStatus::Proven);
+            }
         }
     }
 }

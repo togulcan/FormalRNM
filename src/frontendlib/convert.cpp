@@ -33,6 +33,9 @@ ir::TransitionSystem AstConverter::convert() {
     // Pass 3: Resolve multi-driver/user-defined nets and connect inout port aliases.
     symbolConverter.resolveNets();
 
+    // Pass 4: Finalize deferred initializers, validate single global clock, and detect loops.
+    ctx.finalizeAndValidate();
+
     return ctx.takeTransitionSystem();
 }
 

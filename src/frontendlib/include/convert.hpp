@@ -2,15 +2,18 @@
 //
 // Conversion: slang elaborated AST -> formalrnm::ir::TransitionSystem.
 //
-// Supported synthesizable subset (Phase 1):
-//   * Module hierarchy (flattened), ports, generate-if/for blocks
-//   * `logic`/`bit`/integral types (2-state bit-vectors) and `real`
-//   * `assign`, `always_comb`, `always @*`, `always_ff` (single global clock;
-//     reset branches provide initial values), `initial` constant init
-//   * if/else, case, blocking + nonblocking assignments, bit/part selects
-//   * $itor, $rtoi, $signed, $unsigned, $past
-//   * Immediate `assert`/`assume` (with path conditions) and concurrent
-//     `assert/assume property` with clocking, `disable iff`, `|->`, `|=>`
+// Supported synthesizable subset:
+//   * Module hierarchy (flattened), ports, generate-if/for blocks, user-defined nettypes
+//   * 2-state `logic`/`bit`/integral bit-vectors (X/Z literals rejected) and exact rational `real`
+//   * `assign`, `always_comb`, `always @*`, single-global-clock `always_ff` / `always @(edge clk)`
+//     (explicit async reset branch supplies initial state; blocking + nonblocking updates
+//     supported), `initial` and module-level variable initializers
+//   * if/else, normal case, loops (static unroll), user functions, bit/part selects, aggregates
+//   * $itor, $rtoi, $signed, $unsigned, $past (including gating), $rose/$fell/$stable/$changed
+//   * Immediate & concurrent `assert`/`assume`/`restrict`/`cover` properties with clocking,
+//     `disable iff`, `|->`, `|=>`, `##N`, `##[m:n]`
+//
+// See docs/SEMANTICS.md for exact semantic choices and rejected constructs.
 #pragma once
 
 #include "ir.hpp"

@@ -15,11 +15,13 @@ public:
 private:
     static PropertyResult proveSingleProperty(const ir::TransitionSystem& origTs,
                                               const ir::Property& origProp,
-                                              const BmcOptions& options);
+                                              const BmcOptions& options,
+                                              std::vector<std::string>& warnings);
 
     static PropertyResult checkSingleCover(const ir::TransitionSystem& origTs,
                                            const ir::Property& origProp,
-                                           const BmcOptions& options);
+                                           const BmcOptions& options,
+                                           std::vector<std::string>& warnings);
 };
 
 } // namespace formalrnm

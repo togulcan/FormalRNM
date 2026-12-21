@@ -126,6 +126,7 @@ struct PropertyResult {
     std::optional<Counterexample> cex; ///< Counterexample (Fail) or witness (Covered).
     std::optional<uint32_t> inductionK; ///< Induction depth k when status == Proven.
     bool vacuous = false;               ///< True when an assertion's trigger was never reachable.
+    bool vacuityUnknown = false;        ///< True when Z3 returned unknown during trigger check.
     std::string detail;
 
     bool isCover() const { return kind == ir::Property::Kind::Cover; }
@@ -141,6 +142,8 @@ struct BmcReport {
     uint32_t depth = 0;
     Engine engine = Engine::Bmc;
     std::vector<PropertyResult> results;
+    bool transitionRelationConsistent = true;
+    std::optional<uint32_t> trConflictCycle;
     bool assumptionsConsistent = true;
     std::optional<uint32_t> assumeConflictCycle;
     bool strictVacuity = false;
@@ -155,6 +158,8 @@ struct BmcReport {
     }
 
     bool allPassed() const {
+        if (!transitionRelationConsistent)
+            return false;
         if (strictVacuity && (!assumptionsConsistent || hasVacuousProperties()))
             return false;
         for (const auto& r : results) {
@@ -165,6 +170,8 @@ struct BmcReport {
     }
 
     bool allProven() const {
+        if (!transitionRelationConsistent)
+            return false;
         if (results.empty())
             return true;
         if (strictVacuity && (!assumptionsConsistent || hasVacuousProperties()))
@@ -188,25 +195,41 @@ struct PropertyVacuity {
     std::string name;
     std::string location;
     bool triggered = false;
+    bool triggerUnknown = false;
     std::optional<uint32_t> firstTriggerCycle;
     std::optional<Counterexample> witness;
+    std::string detail;
 };
 
 struct VacuityReport {
     uint32_t depth = 0;
+    bool transitionRelationConsistent = true;
+    std::optional<uint32_t> trConflictCycle;
     bool assumptionsConsistent = true;
     std::optional<uint32_t> assumeConflictCycle;
     std::vector<PropertyVacuity> properties;
+    std::vector<std::string> warnings;
 
     bool hasVacuousProperties() const {
         for (const auto& p : properties) {
-            if (!p.triggered)
+            if (!p.triggered && !p.triggerUnknown)
                 return true;
         }
         return false;
     }
 
-    bool ok() const { return assumptionsConsistent && !hasVacuousProperties(); }
+    bool hasUnknownVacuity() const {
+        for (const auto& p : properties) {
+            if (p.triggerUnknown)
+                return true;
+        }
+        return false;
+    }
+
+    bool ok() const {
+        return transitionRelationConsistent && assumptionsConsistent && !hasVacuousProperties() &&
+               !hasUnknownVacuity();
+    }
 };
 
 } // namespace formalrnm
