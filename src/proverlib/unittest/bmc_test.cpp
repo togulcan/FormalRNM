@@ -12,6 +12,18 @@
 #include <cmath>
 #include <string>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define FORMALRNM_ASAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FORMALRNM_ASAN_ENABLED 1
+#else
+#define FORMALRNM_ASAN_ENABLED 0
+#endif
+#else
+#define FORMALRNM_ASAN_ENABLED 0
+#endif
+
 using namespace formalrnm;
 using namespace formalrnm::ir;
 
@@ -834,6 +846,17 @@ TEST_CASE("ModelChecker::create dispatches polymorphic BmcEngine and KInductionE
 
 TEST_CASE("BMC encodes >64-bit Real<->BV conversions and wide BitVec arithmetic accurately",
           "[bmc][mixed][wide]") {
+#if FORMALRNM_ASAN_ENABLED
+    // Skipped under ASan/LSan due to an upstream Z3 4.16.0 memory leak (fixed in
+    // Z3Prover/z3 PR #10199): `lp::dioph_eq::imp::undo_fixed_column` stores an unused
+    // `rational m_fixed_val` inside `lar_solver`'s region-backed trail stack, and
+    // `trail_stack::~trail_stack()` frees the region without calling `undo()` or
+    // `~undo_fixed_column()`. Any >= 32-bit `bv2int` (`smt::theory_bv::assert_bv2int_axiom`)
+    // produces bit weights >= 2^31 whose heap-allocated `mpz_cell`s leak at solver teardown.
+    // Re-enable once ConanCenter packages a Z3 release containing PR #10199.
+    SKIP("Upstream Z3 4.16.0 leak in lp::dioph_eq::imp::undo_fixed_column on >=32-bit bv2int "
+         "(fixed in Z3Prover/z3 PR #10199)");
+#else
     TransitionSystem ts;
     ts.top = "wide_bv_real";
 
@@ -914,6 +937,7 @@ TEST_CASE("BMC encodes >64-bit Real<->BV conversions and wide BitVec arithmetic 
     for (const auto& r : report.results)
         CHECK(r.status == CheckStatus::Pass);
     CHECK(report.allPassed());
+#endif
 }
 
 TEST_CASE("KInductionEngine and CoiPruner handle depth=0 and empty TransitionSystem cleanly",
@@ -1181,11 +1205,17 @@ TEST_CASE("Formal SMT equivalence stress: IrSimplifier preserves bit-exact seman
          mkExpr(Op::Ite, Sort::real(), {c1, mkExpr(Op::Add, Sort::real(), {r1, r2}), r1})},
         {"accum_factor_bv_sub",
          mkExpr(Op::Ite, Sort::bv(4), {c1, u4, mkExpr(Op::Sub, Sort::bv(4), {u4, v4})})},
+#if !FORMALRNM_ASAN_ENABLED
+        // Skipped under ASan/LSan: these two unsimplified 32-bit RealToInt cases emit 32-bit
+        // `bv2int` (bit weight 2^31) and trigger the upstream Z3 4.16.0 leak in
+        // `lp::dioph_eq::imp::undo_fixed_column` (fixed in Z3Prover/z3 PR #10199).
+        // Re-enable once ConanCenter packages a Z3 release containing PR #10199.
         {"extract_rtoi32_to_8",
          mkExtract(mkExpr(Op::RealToIntTrunc, Sort::bv(32, true), {r1}), 7, 0)},
         {"narrow_r2i_round32_to_4",
          mkExpr(Op::ZExt, Sort::bv(4, false),
                 {mkExpr(Op::RealToIntRound, Sort::bv(32, true), {r1})})},
+#endif
     };
 
     IrSimplifier simplifier;
