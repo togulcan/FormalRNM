@@ -143,18 +143,7 @@ set_depth 10
 prove -property p_reset_when_low -vcd uvlo_cex.vcd
 ```
 
-Common Tcl commands (run `help` inside `formalrnm shell` for all options):
-
-| Command | Description |
-| :--- | :--- |
-| `read [-define M[=V]] [-incdir D] <files...>` | Load SystemVerilog source files |
-| `elaborate [-top M] [-param N=V]` | Elaborate the design with optional parameter overrides |
-| `set_depth <N>` / `set_engine <bmc\|kinduction>` | Configure verification depth and engine |
-| `select_property <P>` / `clear_property` | Target a single property or prove all properties |
-| `prove [-depth N] [-property P] [-engine E] [-vcd F]` | Run verification and print results |
-| `check_assumes` / `check_vacuity` | Check for conflicting assumptions or vacuous assertions |
-| `write_vcd <file> [-property P]` | Save a counterexample trace to VCD |
-| `reset` / `help` / `quit` | Reset the session, show help, or exit |
+run `help` inside `formalrnm shell` for all options.
 
 ### Python
 
@@ -176,13 +165,6 @@ for res in report.results:
         wf = fr.cex_to_waveforms(session.signal_names(), res.cex)
         fr.plot_cex(wf, signals=["vdd", "comp_low", "uvlo_rst_n"], save_path="cex.png")
 ```
-
-## Formal Semantics & Limitations
-
-FormalRNM models `real` signals as **exact mathematical rationals** (not IEEE-754 doubles), verifies designs under a **single synchronous global clock**, models asynchronous resets synchronously (starting cycle 0 in the reset state), rejects 4-state `X`/`Z` literals and unsupported timing constructs rather than silently coercing them, guards `$past` assertions until enough history exists, and implements strong k-induction without simple-path constraints. Linear real arithmetic (`QF_LRA`) decidability applies to constant-coefficient expressions; nonlinear real multiplication/division may yield `UNKNOWN`.
-
-See [docs/SEMANTICS.md](docs/SEMANTICS.md) for the complete semantic specification and design choices.
-
 ## Running Tests
 
 ```bash
