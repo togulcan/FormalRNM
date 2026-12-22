@@ -334,6 +334,107 @@ public:
     }
 };
 
+class WriteSmtCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"write_smt2"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        if (objc < 2) {
+            return setError(ip,
+                            "usage: write_smt2 <path> [-format smt2|vmt|chc] [-depth N] "
+                            "[-property P] [-no_coi] [-logic L] [-get_model]");
+        }
+        std::string path(objView(objv[1]));
+        SmtExportOptions opts;
+        opts.depth = ctx.session.checkOptions().depth;
+        opts.enableCoi = ctx.session.checkOptions().enableCoi;
+        opts.property = ctx.session.checkOptions().property;
+
+        for (int i = 2; i < objc; ++i) {
+            auto arg = objView(objv[i]);
+            if (arg == "-format") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -format");
+                opts.format = parseSmtFormat(objView(objv[i]));
+            } else if (arg == "-depth") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -depth");
+                opts.depth = parsePositiveUint(objView(objv[i]), "depth");
+            } else if (arg == "-property") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -property");
+                opts.property = std::string(objView(objv[i]));
+            } else if (arg == "-no_coi") {
+                opts.enableCoi = false;
+            } else if (arg == "-logic") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -logic");
+                opts.logic = std::string(objView(objv[i]));
+            } else if (arg == "-get_model") {
+                opts.includeGetModel = true;
+            } else {
+                return setError(ip,
+                                "usage: write_smt2 <path> [-format smt2|vmt|chc] [-depth N] "
+                                "[-property P] [-no_coi] [-logic L] [-get_model]");
+            }
+        }
+
+        ctx.session.writeSmt(path, opts.format, opts.property, opts);
+        return setStringResult(ip, path);
+    }
+};
+
+class ExportSmtCommand final : public TclCommand {
+public:
+    std::vector<std::string_view> names() const override { return {"export_smt2"}; }
+
+    int execute(Tcl_Interp* ip, int objc, Tcl_Obj* const objv[],
+                TclCommandContext& ctx) override {
+        SmtExportOptions opts;
+        opts.depth = ctx.session.checkOptions().depth;
+        opts.enableCoi = ctx.session.checkOptions().enableCoi;
+        opts.property = ctx.session.checkOptions().property;
+        bool doPrint = false;
+
+        for (int i = 1; i < objc; ++i) {
+            auto arg = objView(objv[i]);
+            if (arg == "-format") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -format");
+                opts.format = parseSmtFormat(objView(objv[i]));
+            } else if (arg == "-depth") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -depth");
+                opts.depth = parsePositiveUint(objView(objv[i]), "depth");
+            } else if (arg == "-property") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -property");
+                opts.property = std::string(objView(objv[i]));
+            } else if (arg == "-no_coi") {
+                opts.enableCoi = false;
+            } else if (arg == "-logic") {
+                if (++i >= objc)
+                    return setError(ip, "missing value for -logic");
+                opts.logic = std::string(objView(objv[i]));
+            } else if (arg == "-get_model") {
+                opts.includeGetModel = true;
+            } else if (arg == "-print") {
+                doPrint = true;
+            } else {
+                return setError(ip,
+                                "usage: export_smt2 [-format smt2|vmt|chc] [-depth N] "
+                                "[-property P] [-no_coi] [-logic L] [-get_model] [-print]");
+            }
+        }
+
+        std::string text = ctx.session.exportSmt(opts.format, opts.property, opts);
+        if (doPrint)
+            ctx.out << text;
+        return setStringResult(ip, text);
+    }
+};
+
 } // namespace
 
 void registerProverCommands(TclCommandList& cmds) {
@@ -349,6 +450,8 @@ void registerProverCommands(TclCommandList& cmds) {
     cmds.push_back(std::make_unique<CheckVacuityCommand>());
     cmds.push_back(std::make_unique<ProveCommand>());
     cmds.push_back(std::make_unique<WriteVcdCommand>());
+    cmds.push_back(std::make_unique<WriteSmtCommand>());
+    cmds.push_back(std::make_unique<ExportSmtCommand>());
 }
 
 } // namespace formalrnm::tcl

@@ -62,6 +62,7 @@ void CliParser::printUsage(std::ostream& os) {
        << "  formalrnm tcl <script.tcl>              Run a Tcl verification script\n"
        << "  formalrnm shell | -i                    Start interactive Tcl shell\n"
        << "  formalrnm check <file.sv>... [options]  One-shot BMC check\n"
+       << "  formalrnm export <file.sv>... [options] Export SMT-LIB2, VMT, or CHC-SMT2\n"
        << "  formalrnm run <job.toml|script.tcl> [override options]\n"
        << "  formalrnm elaborate <file.sv>... [--top <mod>] [-D <def>] [-I <dir>]\n"
        << "  formalrnm --help | --version\n\n"
@@ -88,6 +89,10 @@ void CliParser::printUsage(std::ostream& os) {
        << "  -I, --include <dir>   Add include search directory\n"
        << "  -G, --param <N=V>     Override top-level SV parameter\n"
        << "  --vcd <path>          Write first counterexample trace to VCD file\n"
+       << "  --format <F>          Export format for 'export': smt2 (default), vmt, or chc\n"
+       << "  -o, --output <path>   Output path for 'export' (default: stdout)\n"
+       << "  --logic <L>           Override (set-logic L) for 'export' (default: auto)\n"
+       << "  --get-model           Emit (get-model) for 'export --format smt2'\n"
        << "  --dump-ir             Print converted TransitionSystem IR before checking\n"
        << "  --show-monitors       Include internal monitor signals in traces/VCD\n"
        << "  -h, --help            Show this help message\n"
@@ -144,6 +149,10 @@ bool CliParser::parseSubcommand(int argc, const char* const* argv, CliCommand& c
         cmd.kind = CliCommand::Kind::Check;
         return false;
     }
+    if (sub == "export") {
+        cmd.kind = CliCommand::Kind::Export;
+        return false;
+    }
     if (sub == "run") {
         cmd.kind = CliCommand::Kind::RunJob;
         return false;
@@ -155,7 +164,7 @@ bool CliParser::parseSubcommand(int argc, const char* const* argv, CliCommand& c
 
     throw std::runtime_error(
         "unknown command '" + std::string(sub) +
-        "' (expected 'check', 'run', 'elaborate', 'tcl', 'shell', or '<script.tcl>')");
+        "' (expected 'check', 'export', 'run', 'elaborate', 'tcl', 'shell', or '<script.tcl>')");
 }
 
 bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliCommand& cmd) {
@@ -203,8 +212,8 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         else
             cmd.job.check.depth = d;
     } else if (arg == "--engine" || arg == "--kinduction") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for this command");
         Engine eng = (arg == "--engine") ? parseEngine(requireValue(argc, argv, i, arg))
                                          : Engine::KInduction;
         if (cmd.kind == CliCommand::Kind::RunJob)
@@ -219,45 +228,45 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         else
             cmd.job.check.enableCoi = false;
     } else if (arg == "--no-vacuity") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--no-vacuity' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--no-vacuity' is not valid for this command");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideCheckVacuity = false;
         else
             cmd.job.check.checkVacuity = false;
     } else if (arg == "--strict-vacuity") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--strict-vacuity' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--strict-vacuity' is not valid for this command");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideStrictVacuity = true;
         else
             cmd.job.check.strictVacuity = true;
     } else if (arg == "--no-simple-path") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--no-simple-path' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--no-simple-path' is not valid for this command");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideSimplePath = false;
         else
             cmd.job.check.simplePath = false;
     } else if (arg == "--timeout" || arg == "--timeout-ms") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for this command");
         uint32_t ms = parseNonNegUint32(requireValue(argc, argv, i, arg), "--timeout", 86400000);
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideTimeoutMs = ms;
         else
             cmd.job.check.timeoutMs = ms;
     } else if (arg == "--rlimit") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--rlimit' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--rlimit' is not valid for this command");
         uint64_t rl = parseNonNegUint64(requireValue(argc, argv, i, arg), "--rlimit");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideRlimit = rl;
         else
             cmd.job.check.rlimit = rl;
     } else if (arg == "--jobs" || arg == "-j") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'" + std::string(arg) + "' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'" + std::string(arg) + "' is not valid for this command");
         uint32_t j = parseNonNegUint32(requireValue(argc, argv, i, arg), "--jobs", 1024);
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideJobs = j;
@@ -290,16 +299,32 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
         else
             cmd.job.check.property = std::move(p);
     } else if (arg == "--vcd") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--vcd' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--vcd' is not valid for this command");
         std::string v = requireValue(argc, argv, i, arg);
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideVcd = std::move(v);
         else
             cmd.job.vcdPath = std::move(v);
+    } else if (arg == "--format") {
+        if (cmd.kind != CliCommand::Kind::Export)
+            throw std::runtime_error("'--format' is only valid for 'export'");
+        cmd.exportFormat = parseSmtFormat(requireValue(argc, argv, i, arg));
+    } else if (arg == "-o" || arg == "--output") {
+        if (cmd.kind != CliCommand::Kind::Export)
+            throw std::runtime_error("'" + std::string(arg) + "' is only valid for 'export'");
+        cmd.exportOutput = requireValue(argc, argv, i, arg);
+    } else if (arg == "--logic") {
+        if (cmd.kind != CliCommand::Kind::Export)
+            throw std::runtime_error("'--logic' is only valid for 'export'");
+        cmd.exportLogic = requireValue(argc, argv, i, arg);
+    } else if (arg == "--get-model") {
+        if (cmd.kind != CliCommand::Kind::Export)
+            throw std::runtime_error("'--get-model' is only valid for 'export'");
+        cmd.exportGetModel = true;
     } else if (arg == "--dump-ir") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--dump-ir' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--dump-ir' is not valid for this command");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideDumpIr = true;
         else
@@ -337,8 +362,8 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
             cmd.job.convert.autoAsyncReset = false;
         }
     } else if (arg == "--show-monitors") {
-        if (cmd.kind == CliCommand::Kind::Elaborate)
-            throw std::runtime_error("'--show-monitors' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::Elaborate || cmd.kind == CliCommand::Kind::Export)
+            throw std::runtime_error("'--show-monitors' is not valid for this command");
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideShowMonitors = true;
         else
@@ -392,7 +417,8 @@ void CliParser::validateCommand(CliCommand& cmd) {
         cmd.job.convert.reset->activeLow = *cmd.pendingResetActiveLow;
     }
 
-    if ((cmd.kind == CliCommand::Kind::Check || cmd.kind == CliCommand::Kind::Elaborate) &&
+    if ((cmd.kind == CliCommand::Kind::Check || cmd.kind == CliCommand::Kind::Elaborate ||
+         cmd.kind == CliCommand::Kind::Export) &&
         cmd.job.frontend.files.empty()) {
         throw std::runtime_error("at least one SystemVerilog input file is required");
     }

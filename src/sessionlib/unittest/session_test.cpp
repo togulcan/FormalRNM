@@ -7,6 +7,7 @@
 #include <slang/ast/symbols/InstanceSymbols.h>
 
 #include <filesystem>
+#include <fstream>
 
 using namespace formalrnm;
 
@@ -407,4 +408,30 @@ depth = 10
     CHECK_THROWS_AS(s.setOption("nonexistent_opt", "1"), std::invalid_argument);
     CHECK_THROWS_AS(s.getOption("nonexistent_opt"), std::invalid_argument);
     CHECK(sessionOptionSpecs().size() >= 12);
+}
+
+TEST_CASE("Session exportSmt and writeSmt auto-convert and emit SMT2, VMT, and CHC",
+          "[session][smt]") {
+    Session s;
+    s.read(FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv").setTop("uvlo_monitor").setDepth(4);
+
+    std::string smt2 = s.exportSmt(SmtFormat::Smt2, "p_no_glitch_reset");
+    CHECK(s.state() == Session::State::Converted);
+    CHECK(smt2.find("(check-sat)") != std::string::npos);
+
+    std::string vmt = s.exportSmt(SmtFormat::Vmt, "p_no_glitch_reset");
+    CHECK(vmt.find(":init true") != std::string::npos);
+    CHECK(vmt.find(":trans true") != std::string::npos);
+
+    auto outPath = std::filesystem::temp_directory_path() / "formalrnm_session_export_test.smt2";
+    std::error_code ec;
+    std::filesystem::remove(outPath, ec);
+    s.writeSmt(outPath.string(), SmtFormat::Chc, "p_no_glitch_reset");
+    REQUIRE(std::filesystem::exists(outPath));
+    {
+        std::ifstream is(outPath);
+        std::string text((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        CHECK(text.find("(set-logic HORN)") != std::string::npos);
+    }
+    std::filesystem::remove(outPath, ec);
 }

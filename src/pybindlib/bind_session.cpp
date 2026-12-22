@@ -211,6 +211,41 @@ void bindSessionTypes(nb::module_& m) {
              "Check assumption consistency and assertion trigger reachability.")
         .def("write_vcd", &Session::writeVcd, nb::arg("path"), nb::arg("property") = std::nullopt,
              "Write counterexample trace to a VCD file.")
+        .def("export_smt",
+             [](Session& s, SmtFormat fmt, std::optional<std::string> property,
+                std::optional<uint32_t> depth, std::optional<bool> enableCoi, std::string logic,
+                bool getModel) {
+                 SmtExportOptions opts;
+                 opts.format = fmt;
+                 opts.depth = depth.value_or(s.checkOptions().depth);
+                 opts.enableCoi = enableCoi.value_or(s.checkOptions().enableCoi);
+                 opts.property = property ? std::move(property) : s.checkOptions().property;
+                 opts.logic = std::move(logic);
+                 opts.includeGetModel = getModel;
+                 return s.exportSmt(fmt, opts.property, opts);
+             },
+             nb::arg("format") = SmtFormat::Smt2, nb::arg("property") = std::nullopt,
+             nb::arg("depth") = std::nullopt, nb::arg("enable_coi") = std::nullopt,
+             nb::arg("logic") = "", nb::arg("get_model") = false,
+             "Export the converted design to SMT-LIB2, VMT, or CHC-SMT2 text.")
+        .def("write_smt",
+             [](Session& s, const std::string& path, SmtFormat fmt,
+                std::optional<std::string> property, std::optional<uint32_t> depth,
+                std::optional<bool> enableCoi, std::string logic, bool getModel) {
+                 SmtExportOptions opts;
+                 opts.format = fmt;
+                 opts.depth = depth.value_or(s.checkOptions().depth);
+                 opts.enableCoi = enableCoi.value_or(s.checkOptions().enableCoi);
+                 opts.property = property ? std::move(property) : s.checkOptions().property;
+                 opts.logic = std::move(logic);
+                 opts.includeGetModel = getModel;
+                 s.writeSmt(path, fmt, opts.property, opts);
+             },
+             nb::arg("path"), nb::arg("format") = SmtFormat::Smt2,
+             nb::arg("property") = std::nullopt, nb::arg("depth") = std::nullopt,
+             nb::arg("enable_coi") = std::nullopt, nb::arg("logic") = "",
+             nb::arg("get_model") = false,
+             "Write the converted design to an SMT-LIB2, VMT, or CHC-SMT2 file.")
         .def("format_trace",
              [](const Session& s, const Counterexample& cex, std::optional<bool> includeMonitors) {
                  const auto* ts = s.transitionSystem();

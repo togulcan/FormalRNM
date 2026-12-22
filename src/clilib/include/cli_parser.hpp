@@ -19,15 +19,20 @@ struct CliCommand {
         Version,
         Elaborate,
         Check,
+        Export,
         RunJob,
         RunTcl,
         TclShell,
     };
 
     Kind kind = Kind::Help;
-    JobConfig job;        ///< Populated for Elaborate and Check.
+    JobConfig job;        ///< Populated for Elaborate, Check, and Export.
     std::string jobFile;  ///< Populated for RunJob (.toml).
     std::string tclFile;  ///< Populated for RunTcl (.tcl).
+    SmtFormat exportFormat = SmtFormat::Smt2;
+    std::optional<std::string> exportOutput;
+    std::string exportLogic;
+    bool exportGetModel = false;
     std::optional<uint32_t> overrideDepth;
     std::optional<Engine> overrideEngine;
     std::optional<bool> overrideEnableCoi;

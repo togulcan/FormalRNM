@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import tempfile
 import unittest
 
 import formalrnm as fr
@@ -404,6 +405,29 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         rep_restored = s.clear_reset().set_depth(6).prove()
         self.assertEqual(rep_restored["p_hier_cnt_bound"].status, fr.CheckStatus.PROVEN)
         self.assertEqual(rep_restored["p_arst_cnt_bound"].status, fr.CheckStatus.PROVEN)
+
+    def test_smt_vmt_chc_export(self):
+        sv = str(EXAMPLES_DIR / "uvlo_monitor.sv")
+        s = fr.Session().read(sv).set_top("uvlo_monitor").set_depth(4)
+
+        smt2 = s.export_smt(fr.SmtFormat.SMT2, property="p_no_glitch_reset")
+        self.assertIn("(set-logic ", smt2)
+        self.assertIn("(check-sat)", smt2)
+
+        vmt = s.export_smt(fr.SmtFormat.VMT, property="p_no_glitch_reset")
+        self.assertIn(":init true", vmt)
+        self.assertIn(":trans true", vmt)
+        self.assertIn(":invar-property 0", vmt)
+
+        chc = s.export_smt(fr.SmtFormat.CHC, property="p_no_glitch_reset")
+        self.assertIn("(set-logic HORN)", chc)
+        self.assertIn("(declare-fun Inv ", chc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "uvlo.vmt")
+            s.write_smt(out_path, fr.SmtFormat.VMT, property="p_no_glitch_reset")
+            with open(out_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), vmt)
 
 
 if __name__ == "__main__":

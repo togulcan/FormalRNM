@@ -385,3 +385,32 @@ TEST_CASE("TclShell stress: all registered SessionOptionSpecs and interleaved ch
         REQUIRE(shell.eval("::frnm::" + std::string(spec.tclCommand) + " " + curVal));
     }
 }
+
+TEST_CASE("TclShell export_smt2 and write_smt2 commands export SMT2, VMT, and CHC", "[tcl][smt]") {
+    std::ostringstream out, err;
+    TclShell shell(out, err);
+
+    REQUIRE(shell.eval("read_sv {" FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv}"));
+    REQUIRE(shell.eval("elaborate -top uvlo_monitor"));
+
+    REQUIRE(shell.eval("export_smt2 -depth 3 -property p_no_glitch_reset"));
+    CHECK(shell.lastResult().find("(check-sat)") != std::string::npos);
+
+    REQUIRE(shell.eval("export_smt2 -format vmt -property p_no_glitch_reset"));
+    CHECK(shell.lastResult().find(":invar-property 0") != std::string::npos);
+
+    auto chcPath = std::filesystem::temp_directory_path() / "formalrnm_tcl_export_test.smt2";
+    std::error_code ec;
+    std::filesystem::remove(chcPath, ec);
+
+    REQUIRE(shell.eval("write_smt2 {" + chcPath.string() +
+                       "} -format chc -property p_no_glitch_reset"));
+    REQUIRE(std::filesystem::exists(chcPath));
+    {
+        std::ifstream is(chcPath);
+        std::string contents((std::istreambuf_iterator<char>(is)),
+                             std::istreambuf_iterator<char>());
+        CHECK(contents.find("(set-logic HORN)") != std::string::npos);
+    }
+    std::filesystem::remove(chcPath, ec);
+}

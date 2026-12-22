@@ -11,6 +11,7 @@ add_library(
   kinduction_engine.cpp
   model_checker.cpp
   report_formatter.cpp
+  smt_exporter.cpp
   vcd.cpp)
 add_library(formalrnm::proverlib ALIAS proverlib)
 

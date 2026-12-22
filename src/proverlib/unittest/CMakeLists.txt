@@ -1,5 +1,6 @@
 add_executable(proverlib_tests coi_test.cpp bmc_test.cpp kinduction_test.cpp
-                               vacuity_cover_test.cpp vcd_test.cpp)
+                               vacuity_cover_test.cpp vcd_test.cpp
+                               smt_exporter_test.cpp)
 target_include_directories(proverlib_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(proverlib_tests PRIVATE formalrnm::proverlib
                                               Catch2::Catch2WithMain)
@@ -11,3 +12,4 @@ add_test(NAME "unit: kinduction" COMMAND proverlib_tests "[kinduction]")
 add_test(NAME "unit: cover" COMMAND proverlib_tests "[cover]")
 add_test(NAME "unit: vacuity" COMMAND proverlib_tests "[vacuity]")
 add_test(NAME "unit: vcd" COMMAND proverlib_tests "[vcd]")
+add_test(NAME "unit: smt_export" COMMAND proverlib_tests "[smt]")

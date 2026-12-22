@@ -26,6 +26,7 @@ public:
 private:
     int runElaborate(const JobConfig& job);
     int runCheck(const JobConfig& job);
+    int runExport(const CliCommand& cmd);
     int runJob(const CliCommand& cmd);
     int runTcl(const std::string& path);
     int runShell();

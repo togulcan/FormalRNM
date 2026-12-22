@@ -13,6 +13,7 @@
 #include "ir.hpp"
 #include "job_config.hpp"
 #include "session_options.hpp"
+#include "smt_exporter.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -100,6 +101,17 @@ public:
     /// Throws if no report exists yet or on file I/O error.
     bool writeVcd(const std::string& path,
                   const std::optional<std::string>& propertyName = std::nullopt) const;
+
+    /// Exports the converted transition system as an SMT-LIB2, VMT, or CHC string.
+    /// Automatically calls `convert()` if not yet converted.
+    std::string exportSmt(SmtFormat format = SmtFormat::Smt2,
+                          const std::optional<std::string>& propertyName = std::nullopt,
+                          const std::optional<SmtExportOptions>& overrideOptions = std::nullopt);
+
+    /// Writes the exported SMT-LIB2, VMT, or CHC encoding to `path`.
+    void writeSmt(const std::string& path, SmtFormat format = SmtFormat::Smt2,
+                  const std::optional<std::string>& propertyName = std::nullopt,
+                  const std::optional<SmtExportOptions>& overrideOptions = std::nullopt);
 
     // --- Inspection & lifecycle ---------------------------------------------
     State state() const { return state_; }

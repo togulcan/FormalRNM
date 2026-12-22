@@ -417,3 +417,47 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         std::filesystem::remove(tomlPath, ec);
     }
 }
+
+TEST_CASE("CLI `export` subcommand emits SMT-LIB2, VMT, and CHC to stdout and files",
+          "[cli][smt]") {
+    auto rSmt = invoke({"formalrnm", "export", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                        "--depth", "4", "--property", "p_no_glitch_reset"});
+    INFO("stderr:\n" << rSmt.err);
+    CHECK(rSmt.code == 0);
+    CHECK(rSmt.out.find("(set-logic ") != std::string::npos);
+    CHECK(rSmt.out.find("(check-sat)") != std::string::npos);
+
+    auto rVmt = invoke({"formalrnm", "export", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                        "--format", "vmt", "--property", "p_no_glitch_reset"});
+    CHECK(rVmt.code == 0);
+    CHECK(rVmt.out.find(":init true") != std::string::npos);
+    CHECK(rVmt.out.find(":trans true") != std::string::npos);
+    CHECK(rVmt.out.find(":invar-property 0") != std::string::npos);
+
+    auto chcPath = std::filesystem::temp_directory_path() / "formalrnm_cli_export_test.smt2";
+    std::error_code ec;
+    std::filesystem::remove(chcPath, ec);
+    const std::string chcStr = chcPath.string();
+    auto rChc = invoke({"formalrnm", "export", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                        "--format", "chc", "--property", "p_no_glitch_reset", "-o",
+                        chcStr.c_str()});
+    CHECK(rChc.code == 0);
+    CHECK(rChc.out.find("Wrote chc export to") != std::string::npos);
+    REQUIRE(std::filesystem::exists(chcPath));
+    {
+        std::ifstream is(chcPath);
+        std::string contents((std::istreambuf_iterator<char>(is)),
+                             std::istreambuf_iterator<char>());
+        CHECK(contents.find("(set-logic HORN)") != std::string::npos);
+        CHECK(contents.find("(declare-fun Inv ") != std::string::npos);
+    }
+    std::filesystem::remove(chcPath, ec);
+
+    // Export-only options rejected on `check`, and prover-only options rejected on `export`.
+    auto rBad1 = invoke({"formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                         "--format", "vmt"});
+    CHECK(rBad1.code == 2);
+    auto rBad2 = invoke({"formalrnm", "export", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
+                         "--engine", "kinduction"});
+    CHECK(rBad2.code == 2);
+}

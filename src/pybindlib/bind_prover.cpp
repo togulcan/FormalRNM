@@ -2,6 +2,7 @@
 #include "bindings_internal.hpp"
 
 #include "bmc.hpp"
+#include "smt_exporter.hpp"
 
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -18,6 +19,12 @@ void bindProverTypes(nb::module_& m) {
         .value("BMC", Engine::Bmc)
         .value("KINDUCTION", Engine::KInduction)
         .def("__str__", [](Engine e) { return std::string(toString(e)); });
+
+    nb::enum_<SmtFormat>(m, "SmtFormat")
+        .value("SMT2", SmtFormat::Smt2)
+        .value("VMT", SmtFormat::Vmt)
+        .value("CHC", SmtFormat::Chc)
+        .def("__str__", [](SmtFormat f) { return std::string(toString(f)); });
 
     nb::enum_<CheckStatus>(m, "CheckStatus")
         .value("PASS", CheckStatus::Pass)

@@ -288,6 +288,39 @@ bool Session::writeVcd(const std::string& path,
     return false;
 }
 
+std::string Session::exportSmt(SmtFormat format, const std::optional<std::string>& propertyName,
+                               const std::optional<SmtExportOptions>& overrideOptions) {
+    if (state_ < State::Converted)
+        convert();
+    SmtExportOptions opts;
+    if (overrideOptions) {
+        opts = *overrideOptions;
+    } else {
+        opts.format = format;
+        opts.depth = check_.depth;
+        opts.enableCoi = check_.enableCoi;
+        opts.property = propertyName ? propertyName : check_.property;
+    }
+    return SmtExporter(*ts_).exportString(opts);
+}
+
+void Session::writeSmt(const std::string& path, SmtFormat format,
+                       const std::optional<std::string>& propertyName,
+                       const std::optional<SmtExportOptions>& overrideOptions) {
+    if (state_ < State::Converted)
+        convert();
+    SmtExportOptions opts;
+    if (overrideOptions) {
+        opts = *overrideOptions;
+    } else {
+        opts.format = format;
+        opts.depth = check_.depth;
+        opts.enableCoi = check_.enableCoi;
+        opts.property = propertyName ? propertyName : check_.property;
+    }
+    SmtExporter(*ts_).writeFile(path, opts);
+}
+
 void Session::reset() {
     frontend_ = {};
     convert_ = {};

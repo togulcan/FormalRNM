@@ -51,6 +51,34 @@ int CliRunner::runCheck(const JobConfig& job) {
     return report.allPassed() ? 0 : 1;
 }
 
+int CliRunner::runExport(const CliCommand& cmd) {
+    Session session;
+    session.applyJob(cmd.job);
+
+    if (!session.elaborate()) {
+        err_ << session.lastDiagnostics();
+        return 2;
+    }
+    if (!session.lastDiagnostics().empty())
+        err_ << session.lastDiagnostics();
+
+    SmtExportOptions opts;
+    opts.format = cmd.exportFormat;
+    opts.depth = cmd.job.check.depth;
+    opts.enableCoi = cmd.job.check.enableCoi;
+    opts.property = cmd.job.check.property;
+    opts.logic = cmd.exportLogic;
+    opts.includeGetModel = cmd.exportGetModel;
+
+    if (cmd.exportOutput) {
+        session.writeSmt(*cmd.exportOutput, opts.format, opts.property, opts);
+        out_ << "Wrote " << toString(opts.format) << " export to " << *cmd.exportOutput << '\n';
+    } else {
+        out_ << session.exportSmt(opts.format, opts.property, opts);
+    }
+    return 0;
+}
+
 int CliRunner::runJob(const CliCommand& cmd) {
     auto job = JobConfigLoader::loadFile(cmd.jobFile);
     if (cmd.overrideDepth)
@@ -128,6 +156,8 @@ int CliRunner::execute(const CliCommand& cmd) {
             return runElaborate(cmd.job);
         case CliCommand::Kind::Check:
             return runCheck(cmd.job);
+        case CliCommand::Kind::Export:
+            return runExport(cmd);
         case CliCommand::Kind::RunJob:
             return runJob(cmd);
         case CliCommand::Kind::RunTcl:
