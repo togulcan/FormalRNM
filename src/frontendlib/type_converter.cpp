@@ -74,6 +74,11 @@ std::string TypeConverter::doubleToExactRealText(double v) {
 }
 
 ir::ExprPtr TypeConverter::svIntToIr(const slang::SVInt& sv) {
+    if (sv.hasUnknown()) {
+        throw ConvertError("4-state literal containing X/Z bits is not supported in 2-state "
+                           "FormalRNM IR: " +
+                           sv.toString());
+    }
     uint32_t w = static_cast<uint32_t>(sv.getBitWidth());
     std::vector<bool> bits(w, false);
     for (uint32_t i = 0; i < w; ++i) {
@@ -219,7 +224,7 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
                 int64_t sl = signExtend(*l, e->args[0]->sort.width);
                 int64_t sr = signExtend(*r, e->args[1]->sort.width);
                 if (sr == -1 && sl == std::numeric_limits<int64_t>::min())
-                    return std::nullopt;
+                    return maskWidth(static_cast<uint64_t>(sl), w);
                 return maskWidth(static_cast<uint64_t>(sl / sr), w);
             }
             return maskWidth(*l / *r, w);
@@ -258,7 +263,7 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
             auto r = evalConstBits(e->args[1]);
             if (!l || !r)
                 return std::nullopt;
-            if (*r >= 64)
+            if (*r >= w)
                 return 0;
             return maskWidth(*l << *r, w);
         }
@@ -267,7 +272,7 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
             auto r = evalConstBits(e->args[1]);
             if (!l || !r)
                 return std::nullopt;
-            if (*r >= 64)
+            if (*r >= w)
                 return 0;
             return maskWidth(*l >> *r, w);
         }
@@ -276,8 +281,13 @@ std::optional<uint64_t> evalConstBits(const ir::ExprPtr& e) {
             auto r = evalConstBits(e->args[1]);
             if (!l || !r)
                 return std::nullopt;
+            if (!e->args[0]->sort.isSigned) {
+                if (*r >= w)
+                    return 0;
+                return maskWidth(*l >> *r, w);
+            }
             int64_t sl = signExtend(*l, e->args[0]->sort.width);
-            if (*r >= 64)
+            if (*r >= w)
                 return maskWidth(sl < 0 ? ~uint64_t{0} : uint64_t{0}, w);
             return maskWidth(static_cast<uint64_t>(sl >> *r), w);
         }
@@ -486,7 +496,7 @@ ir::ExprPtr TypeConverter::replaceSlice(const ir::ExprPtr& base, uint32_t totalW
         return coerceSort(val, base->sort);
 
     std::vector<ir::ExprPtr> parts;
-    auto pushFlat = [&](const ir::ExprPtr& part) {
+    auto pushFlattened = [&](const ir::ExprPtr& part) {
         if (part->op == ir::Op::Concat) {
             for (const auto& sub : part->args)
                 parts.push_back(sub);
@@ -495,10 +505,10 @@ ir::ExprPtr TypeConverter::replaceSlice(const ir::ExprPtr& base, uint32_t totalW
         }
     };
     if (hi + 1 < totalW)
-        pushFlat(ir::mkExtract(base, totalW - 1, hi + 1));
-    pushFlat(val);
+        pushFlattened(ir::mkExtract(base, totalW - 1, hi + 1));
+    pushFlattened(val);
     if (lo > 0)
-        pushFlat(ir::mkExtract(base, lo - 1, 0));
+        pushFlattened(ir::mkExtract(base, lo - 1, 0));
 
     return ir::mkExpr(ir::Op::Concat, ir::Sort::bv(totalW, base->sort.isSigned), std::move(parts));
 }

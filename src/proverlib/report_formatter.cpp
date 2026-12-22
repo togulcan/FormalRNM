@@ -98,7 +98,13 @@ std::string ReportFormatter::formatReport(const CheckReport& report) const {
 
 std::string ReportFormatter::formatVacuityReport(const VacuityReport& report) const {
     std::ostringstream out;
-    if (report.assumptionsConsistent) {
+    for (const auto& w : report.warnings)
+        out << "[WARN] " << w << '\n';
+
+    if (!report.transitionRelationConsistent) {
+        out << "[ERROR] Transition relation unsatisfiable at cycle "
+            << report.trConflictCycle.value_or(0) << '\n';
+    } else if (report.assumptionsConsistent) {
         out << "[OK] Assumptions consistent up to depth " << report.depth << '\n';
     } else {
         out << "[UNSAT] Assumptions conflict at cycle "
@@ -106,11 +112,20 @@ std::string ReportFormatter::formatVacuityReport(const VacuityReport& report) co
     }
 
     for (const auto& p : report.properties) {
-        out << (p.triggered ? "[NON-VACUOUS] " : "[VACUOUS] ") << p.name;
+        if (p.triggered) {
+            out << "[NON-VACUOUS] " << p.name;
+        } else if (p.triggerUnknown) {
+            out << "[UNKNOWN] " << p.name;
+        } else {
+            out << "[VACUOUS] " << p.name;
+        }
         if (!p.location.empty())
             out << " (" << p.location << ')';
         if (p.triggered && p.firstTriggerCycle)
             out << " — first triggered at cycle " << *p.firstTriggerCycle;
+        else if (p.triggerUnknown)
+            out << " — trigger check inconclusive"
+                << (p.detail.empty() ? "" : " (" + p.detail + ")");
         else
             out << " — precondition never triggered within depth " << report.depth;
         out << '\n';

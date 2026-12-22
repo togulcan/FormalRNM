@@ -34,13 +34,16 @@ ir::TransitionSystem AstConverter::convert() {
     // Pass 2: Convert port connections, continuous assigns, procedural blocks, and properties.
     symbolConverter.convertHierarchy(top);
 
-    // Pass 3: Resolve multi-driver/user-defined nets, inout aliases, and variable initializers.
+    // Pass 3: Resolve multi-driver/user-defined nets and inout aliases.
     symbolConverter.resolveNets();
-    symbolConverter.applyVariableInitializers();
+
+    // Pass 4: Finalize deferred initializers independent of source order, validate
+    // single global clock domain/edge, and detect combinational/initializer loops.
+    ctx.finalizeAndValidate();
 
     ir::TransitionSystem ts = ctx.takeTransitionSystem();
 
-    // Pass 4: Validate structural, sort, and combinational-acyclicity invariants BEFORE
+    // Pass 5: Validate structural, sort, and combinational-acyclicity invariants BEFORE
     // simplification so algebraic identities (e.g. `x * 0 -> 0`) never mask combinational loops.
     try {
         ir::validateOrThrow(ts);
@@ -48,7 +51,7 @@ ir::TransitionSystem AstConverter::convert() {
         throw ConvertError(err.what());
     }
 
-    // Pass 5: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
+    // Pass 6: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
     ir::simplify(ts);
 
     // Re-verify invariants after simplification.

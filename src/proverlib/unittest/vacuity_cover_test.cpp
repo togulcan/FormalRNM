@@ -479,3 +479,70 @@ TEST_CASE("Delayed enable monitor (|=> pattern) cover hit, vacuity, and COI pari
         }
     }
 }
+
+TEST_CASE("VacuityChecker reports UNSAT transition relation, unknown vacuity, and TS warnings",
+          "[vacuity]") {
+    SECTION("unsatisfiable transition relation in VacuityChecker") {
+        TransitionSystem ts;
+        ts.top = "unsat_tr_vac";
+        auto idOsc = ts.addSignal({.name = "osc", .sort = Sort::boolean(), .kind = SignalKind::Wire});
+        ts.signals[idOsc].def = mkNot(ts.ref(idOsc));
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_any",
+            .cond = mkTrue(),
+            .enable = mkTrue(),
+        });
+
+        CHECK(VacuityChecker::hasCombinationalOrInitCycle(ts));
+        CHECK(VacuityChecker(ts).checkTransitionRelation(4) == 0);
+        auto vrep = VacuityChecker(ts).check({.depth = 4});
+        CHECK_FALSE(vrep.transitionRelationConsistent);
+        CHECK(vrep.trConflictCycle == 0);
+        CHECK_FALSE(vrep.ok());
+        auto formatted = formatVacuityReport(ts, vrep);
+        CHECK(formatted.find("[ERROR] Transition relation unsatisfiable at cycle 0") !=
+              std::string::npos);
+    }
+
+    SECTION("TransitionSystem warnings propagate into BmcReport and formatReport") {
+        TransitionSystem ts;
+        ts.top = "warn_prop";
+        ts.warnings.push_back("delay on continuous assignment at dut.sv:4 is ignored");
+        auto idX = ts.addSignal({.name = "x", .sort = Sort::bv(4), .kind = SignalKind::Input});
+        ts.properties.push_back({
+            .kind = Property::Kind::Assert,
+            .name = "p_id",
+            .cond = mkExpr(Op::Eq, Sort::boolean(), {ts.ref(idX), ts.ref(idX)}),
+            .enable = mkTrue(),
+        });
+
+        for (Engine eng : {Engine::Bmc, Engine::KInduction}) {
+            auto rep = check(ts, {.depth = 2, .engine = eng});
+            REQUIRE(rep.warnings.size() == 1);
+            CHECK(rep.warnings[0].find("delay on continuous assignment") != std::string::npos);
+            auto formatted = formatReport(ts, rep);
+            CHECK(formatted.find("[WARN] delay on continuous assignment") != std::string::npos);
+        }
+    }
+
+    SECTION("VacuityReport distinguishes unknown trigger from vacuous trigger") {
+        TransitionSystem ts;
+        ts.top = "unk_vac_fmt";
+        VacuityReport vrep;
+        vrep.depth = 5;
+        vrep.properties.push_back({
+            .name = "p_unk",
+            .location = "nl.sv:10",
+            .triggered = false,
+            .triggerUnknown = true,
+            .detail = "incomplete",
+        });
+        CHECK_FALSE(vrep.hasVacuousProperties());
+        CHECK(vrep.hasUnknownVacuity());
+        CHECK_FALSE(vrep.ok());
+        auto txt = formatVacuityReport(ts, vrep);
+        CHECK(txt.find("[UNKNOWN] p_unk (nl.sv:10)") != std::string::npos);
+        CHECK(txt.find("[VACUOUS]") == std::string::npos);
+    }
+}

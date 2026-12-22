@@ -35,6 +35,11 @@ if(FORMALRNM_BUILD_PYTHON)
   set(SLANG_USE_MIMALLOC OFF CACHE BOOL "" FORCE)
 endif()
 
+if(CMAKE_CXX_FLAGS MATCHES "fsanitize=address")
+  # mimalloc's malloc override conflicts with AddressSanitizer interception.
+  set(SLANG_USE_MIMALLOC OFF CACHE BOOL "" FORCE)
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(FetchContent)
@@ -54,6 +59,20 @@ function(formalrnm_apply_warnings target)
     target_compile_options(${target} PRIVATE /W4 /permissive-)
   endif()
 endfunction()
+
+# ---------------------------------------------------------------------------
+# Dependency: tomlplusplus (resolved first so slang can reuse Conan's package)
+# ---------------------------------------------------------------------------
+find_package(tomlplusplus 3.4 CONFIG QUIET)
+if(NOT tomlplusplus_FOUND)
+  FetchContent_Declare(
+    tomlplusplus
+    GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
+    GIT_TAG v3.4.0
+    GIT_SHALLOW ON
+    SYSTEM)
+  FetchContent_MakeAvailable(tomlplusplus)
+endif()
 
 # ---------------------------------------------------------------------------
 # Dependency: slang (IEEE 1800 SystemVerilog frontend)
@@ -79,22 +98,6 @@ if(NOT slang_FOUND)
   FetchContent_MakeAvailable(slang)
 else()
   message(STATUS "slang: using installed package ${slang_VERSION}")
-endif()
-
-# ---------------------------------------------------------------------------
-# Dependency: tomlplusplus (reused from slang if already populated)
-# ---------------------------------------------------------------------------
-if(NOT TARGET tomlplusplus::tomlplusplus)
-  find_package(tomlplusplus 3.4 CONFIG QUIET)
-  if(NOT tomlplusplus_FOUND)
-    FetchContent_Declare(
-      tomlplusplus
-      GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
-      GIT_TAG v3.4.0
-      GIT_SHALLOW ON
-      SYSTEM)
-    FetchContent_MakeAvailable(tomlplusplus)
-  endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -125,7 +128,7 @@ if(FORMALRNM_BUILD_TESTS)
     FetchContent_MakeAvailable(Catch2)
     list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
   endif()
-  include(Catch)
+  include(Catch OPTIONAL)
 endif()
 
 # ---------------------------------------------------------------------------

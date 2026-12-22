@@ -426,3 +426,42 @@ TEST_CASE("SmallRat exact arithmetic and IrSimplifier Real/ITE pruning rules",
     // Live 0.0 / 0.0 remained symbolic Div.
     CHECK(ts.signals[idLive0].def->op == Op::Div);
 }
+
+TEST_CASE("TransitionSystem::hasState detects State signals", "[ir]") {
+    TransitionSystem withState;
+    withState.addSignal({.name = "q", .sort = Sort::bv(4), .kind = SignalKind::State});
+    CHECK(withState.hasState());
+
+    TransitionSystem combOnly;
+    combOnly.addSignal({.name = "a", .sort = Sort::bv(4), .kind = SignalKind::Input});
+    combOnly.addSignal({.name = "b", .sort = Sort::bv(4), .kind = SignalKind::Wire});
+    CHECK_FALSE(combOnly.hasState());
+}
+
+TEST_CASE("mkExtract simplifies full-width, nested Extract, and Concat slices", "[ir]") {
+    auto a = mkVar(0, Sort::bv(4));
+    auto b = mkVar(1, Sort::bv(4));
+    auto cat = mkExpr(Op::Concat, Sort::bv(8), {a, b});
+
+    CHECK(mkExtract(a, 3, 0) == a);
+    CHECK(mkExtract(cat, 7, 4) == a);
+    CHECK(mkExtract(cat, 3, 0) == b);
+
+    auto mid = mkExtract(cat, 5, 2);
+    REQUIRE(mid->op == Op::Concat);
+    REQUIRE(mid->args.size() == 2);
+    CHECK(mid->args[0]->op == Op::Extract);
+    CHECK(mid->args[0]->args[0] == a);
+    CHECK(mid->args[0]->hi() == 1);
+    CHECK(mid->args[0]->lo() == 0);
+    CHECK(mid->args[1]->op == Op::Extract);
+    CHECK(mid->args[1]->args[0] == b);
+    CHECK(mid->args[1]->hi() == 3);
+    CHECK(mid->args[1]->lo() == 2);
+
+    auto nested = mkExtract(mkExtract(a, 3, 1), 1, 0);
+    CHECK(nested->op == Op::Extract);
+    CHECK(nested->args[0] == a);
+    CHECK(nested->hi() == 2);
+    CHECK(nested->lo() == 1);
+}

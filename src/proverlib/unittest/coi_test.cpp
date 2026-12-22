@@ -2,6 +2,7 @@
 // Unit tests for Cone-of-Influence (COI) pruning and counterexample lifting.
 
 #include "bmc.hpp"
+#include "cex_extractor.hpp"
 #include "coi.hpp"
 #include "ir.hpp"
 
@@ -230,26 +231,30 @@ TEST_CASE("COI counterexample lifting marks pruned signals unknown and warns whe
         .enable = mkTrue(),
     });
 
-    for (Engine eng : {Engine::Bmc, Engine::KInduction}) {
-        auto rep = check(ts, {.depth = 2, .engine = eng, .enableCoi = true, .checkVacuity = false});
-        REQUIRE(rep.results.size() == 1);
-        CHECK(rep.results[0].status == CheckStatus::Fail);
-        REQUIRE(rep.results[0].cex.has_value());
+    auto coi = CoiPruner(ts).prune({"p_x_zero"});
+    REQUIRE(coi.removedSignalCount() == 2);
 
-        const auto& cex = *rep.results[0].cex;
-        CHECK(cex.hasUnknownSignals);
-        CHECK_FALSE(cex.warning.empty());
-        CHECK_FALSE(rep.warnings.empty());
+    Counterexample prunedCex;
+    prunedCex.failCycle = 0;
+    prunedCex.cycles = {{.cycle = 0, .values = {TraceValue::bv("0101")}}};
 
-        REQUIRE(cex.cycles.size() == 1);
-        // Active COI signal `x` keeps its concrete failing value; pruned signals are marked '?' (NOT 0!).
-        CHECK_FALSE(cex.cycles[0].values[idX].isUnknown());
-        CHECK(cex.cycles[0].values[idBad].isUnknown());
-        CHECK(cex.cycles[0].values[idBad].str() == "?");
-        CHECK(cex.cycles[0].values[idBadReal].isUnknown());
-        CHECK(cex.cycles[0].values[idBadReal].str() == "?");
+    std::vector<std::string> warnings;
+    auto cex = prover::CounterexampleExtractor::lift(prunedCex, ts, coi, &warnings);
+    CHECK(cex.hasUnknownSignals);
+    CHECK_FALSE(cex.warning.empty());
+    REQUIRE(warnings.size() == 1);
+    CHECK(warnings[0] == cex.warning);
 
-        auto table = formatTrace(ts, cex);
-        CHECK(table.find('?') != std::string::npos);
-    }
+    REQUIRE(cex.cycles.size() == 1);
+    REQUIRE(cex.cycles[0].values.size() == 3);
+    // Active COI signal `x` keeps its concrete failing value; pruned signals are marked '?' (NOT 0!).
+    CHECK_FALSE(cex.cycles[0].values[idX].isUnknown());
+    CHECK(cex.cycles[0].values[idX].asUint64() == 5);
+    CHECK(cex.cycles[0].values[idBad].isUnknown());
+    CHECK(cex.cycles[0].values[idBad].str() == "?");
+    CHECK(cex.cycles[0].values[idBadReal].isUnknown());
+    CHECK(cex.cycles[0].values[idBadReal].str() == "?");
+
+    auto table = formatTrace(ts, cex);
+    CHECK(table.find('?') != std::string::npos);
 }

@@ -36,8 +36,8 @@ public:
     UnrollingSession(const ir::TransitionSystem& ts, uint32_t timeoutMs = 0, uint64_t rlimit = 0,
                      std::string symPrefix = "s");
 
-    /// Unrolls cycle `t` (wire defs, state init/next, assumptions, and aux constraints).
-    void step(uint32_t t, bool constrainInit);
+    /// Unrolls cycle `t` (wire defs, state init/next, optional assumptions, and aux constraints).
+    void step(uint32_t t, bool constrainInit, bool includeAssumes = true);
 
     /// Checks satisfiability of the accumulated transition + assumption constraints.
     z3::check_result checkConsistent();

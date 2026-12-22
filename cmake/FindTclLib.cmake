@@ -16,6 +16,18 @@ if(TARGET formalrnm::tcl)
   return()
 endif()
 
+# --- Strategy 1: Conan / upstream CMake config package (target tcl::tcl) ----
+find_package(TCL CONFIG QUIET)
+if(TCL_FOUND AND TARGET tcl::tcl)
+  add_library(formalrnm::tcl INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(formalrnm::tcl INTERFACE tcl::tcl)
+  set(TclLib_LIBRARY tcl::tcl)
+  message(STATUS "Tcl: using CMake package ${TCL_VERSION} (${TCL_DIR})")
+  find_package_handle_standard_args(TclLib REQUIRED_VARS TclLib_LIBRARY)
+  return()
+endif()
+
+# --- Strategy 2: manual search / built-in FindTCL fallback ------------------
 set(_tcl_hints ${TCL_ROOT} $ENV{TCL_ROOT})
 
 find_path(

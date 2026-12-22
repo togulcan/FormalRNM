@@ -32,8 +32,8 @@ UnrollingSession::UnrollingSession(const ir::TransitionSystem& ts, uint32_t time
     }
 }
 
-void UnrollingSession::step(uint32_t t, bool constrainInit) {
-    encoder_.assertCycleConstraints(solver_, t, constrainInit);
+void UnrollingSession::step(uint32_t t, bool constrainInit, bool includeAssumes) {
+    encoder_.assertCycleConstraints(solver_, t, constrainInit, includeAssumes);
 }
 
 z3::check_result UnrollingSession::checkConsistent() {

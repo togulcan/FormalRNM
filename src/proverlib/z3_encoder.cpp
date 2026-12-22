@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "z3_encoder.hpp"
 
+#include "ir_simplify.hpp"
+
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -35,7 +37,8 @@ z3::expr Z3TsEncoder::sigVar(uint32_t t, ir::SignalId id) {
     return cycleVars_[t][id];
 }
 
-void Z3TsEncoder::assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit) {
+void Z3TsEncoder::assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit,
+                                         bool includeAssumes) {
     ensureCycle(t);
     if (t > 0)
         ensureCycle(t - 1);
@@ -60,10 +63,12 @@ void Z3TsEncoder::assertCycleConstraints(z3::solver& solver, uint32_t t, bool co
         }
     }
 
-    for (const auto* prop : ts_.assumes()) {
-        z3::expr en = prop->enable ? toBool(encodeExpr(t, prop->enable)) : ctx_.bool_val(true);
-        z3::expr cond = toBool(encodeExpr(t, prop->cond));
-        solver.add(z3::implies(en, cond));
+    if (includeAssumes) {
+        for (const auto* prop : ts_.assumes()) {
+            z3::expr en = prop->enable ? toBool(encodeExpr(t, prop->enable)) : ctx_.bool_val(true);
+            z3::expr cond = toBool(encodeExpr(t, prop->cond));
+            solver.add(z3::implies(en, cond));
+        }
     }
 
     flushAux(solver);
@@ -247,6 +252,34 @@ z3::expr Z3TsEncoder::encodeUnary(uint32_t t, const ir::ExprPtr& e) {
     }
 }
 
+namespace {
+
+bool isNonZeroConstBV(const ir::ExprPtr& e) {
+    if (!e || e->op != ir::Op::ConstBV)
+        return false;
+    for (bool bit : e->bits()) {
+        if (bit)
+            return true;
+    }
+    return false;
+}
+
+bool isNonZeroConstReal(const ir::ExprPtr& e) {
+    if (!e || e->op != ir::Op::ConstReal || e->text().empty())
+        return false;
+    if (auto r = ir::parseSmallReal(e->text()))
+        return r->num != 0;
+    for (char c : e->text()) {
+        if (c >= '1' && c <= '9')
+            return true;
+        if (c == 'e' || c == 'E' || c == '/')
+            break;
+    }
+    return false;
+}
+
+} // namespace
+
 z3::expr Z3TsEncoder::encodeBinaryArith(uint32_t t, const ir::ExprPtr& e) {
     using ir::Op;
     z3::expr a = encodeExpr(t, e->args[0]);
@@ -255,12 +288,31 @@ z3::expr Z3TsEncoder::encodeBinaryArith(uint32_t t, const ir::ExprPtr& e) {
         case Op::Add: return a + b;
         case Op::Sub: return a - b;
         case Op::Mul: return a * b;
-        case Op::Div:
-            if (e->sort.isReal())
-                return a / b;
-            return e->sort.isSigned ? (a / b) : z3::udiv(a, b);
-        case Op::Mod:
-            return e->sort.isSigned ? z3::srem(a, b) : z3::urem(a, b);
+        case Op::Div: {
+            if (e->sort.isReal()) {
+                if (isNonZeroConstReal(e->args[1]))
+                    return a / b;
+                z3::expr undef = ctx_.real_const(
+                    ("__rdiv0_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str());
+                return z3::ite(b == ctx_.real_val(0), undef, a / b);
+            }
+            z3::expr divRes = e->sort.isSigned ? (a / b) : z3::udiv(a, b);
+            if (isNonZeroConstBV(e->args[1]))
+                return divRes;
+            uint32_t w = a.get_sort().bv_size();
+            z3::expr undef = ctx_.bv_const(
+                ("__div0_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str(), w);
+            return z3::ite(b == ctx_.bv_val(0, w), undef, divRes);
+        }
+        case Op::Mod: {
+            z3::expr remRes = e->sort.isSigned ? z3::srem(a, b) : z3::urem(a, b);
+            if (isNonZeroConstBV(e->args[1]))
+                return remRes;
+            uint32_t w = a.get_sort().bv_size();
+            z3::expr undef = ctx_.bv_const(
+                ("__mod0_" + symPrefix_ + "_" + std::to_string(auxCounter_++)).c_str(), w);
+            return z3::ite(b == ctx_.bv_val(0, w), undef, remRes);
+        }
         default:
             throw std::runtime_error("unexpected arithmetic operator in SMT encoder");
     }
@@ -275,11 +327,41 @@ z3::expr Z3TsEncoder::encodeBitwiseAndShift(uint32_t t, const ir::ExprPtr& e) {
         case Op::BitOr: return a | b;
         case Op::BitXor: return a ^ b;
         case Op::Shl:
-            return z3::shl(a, resizeBV(b, a.get_sort().bv_size(), false));
         case Op::LShr:
-            return z3::lshr(a, resizeBV(b, a.get_sort().bv_size(), false));
-        case Op::AShr:
-            return z3::ashr(a, resizeBV(b, a.get_sort().bv_size(), false));
+        case Op::AShr: {
+            const uint32_t aw = a.get_sort().bv_size();
+            const uint32_t bw = b.get_sort().bv_size();
+            // IEEE 1800 §11.4.10: `>>>` sign-fills ONLY when the left operand/result is signed;
+            // unsigned `>>>` fills with zeros identically to `>>`.
+            const bool isSignedArithRight =
+                (e->op == Op::AShr) && e->args[0]->sort.isSigned;
+
+            auto applyShift = [&](const z3::expr& shAmt) -> z3::expr {
+                if (e->op == Op::Shl)
+                    return z3::shl(a, shAmt);
+                if (isSignedArithRight)
+                    return z3::ashr(a, shAmt);
+                return z3::lshr(a, shAmt);
+            };
+
+            // When shift-amount width <= operand width, zero-extending preserves its exact
+            // unsigned value (IEEE 1800 shift RHS is always treated as unsigned).
+            if (bw <= aw)
+                return applyShift(resizeBV(b, aw, /*isSigned=*/false));
+
+            // When shift-amount width > operand width, truncating directly would wrap large
+            // shift counts (e.g. `8'hFF >> 32'd256` -> shift by 0). Any nonzero bit at or above
+            // bit `aw` guarantees unsigned shift >= 2^aw > aw, so saturate to zero or sign-fill.
+            z3::expr hiBits = b.extract(bw - 1, aw);
+            z3::expr loBits = b.extract(aw - 1, 0);
+            z3::expr shifted = applyShift(loBits);
+            z3::expr zero = ctx_.bv_val(0, aw);
+            z3::expr overflowVal =
+                isSignedArithRight
+                    ? z3::ite(a.extract(aw - 1, aw - 1) == ctx_.bv_val(1, 1), ~zero, zero)
+                    : zero;
+            return z3::ite(hiBits != ctx_.bv_val(0, bw - aw), overflowVal, shifted);
+        }
         default:
             throw std::runtime_error("unexpected bitwise/shift operator in SMT encoder");
     }

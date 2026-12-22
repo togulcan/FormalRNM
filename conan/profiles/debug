@@ -1,0 +1,6 @@
+include(default)
+
+[settings]
+build_type=Release
+&:build_type=Debug
+compiler.cppstd=20

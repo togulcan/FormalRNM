@@ -15,7 +15,7 @@ if(_nanobind_py_res EQUAL 0 AND EXISTS "${_nanobind_cmake_dir}")
 endif()
 
 find_package(nanobind CONFIG QUIET)
-if(NOT nanobind_FOUND)
+if(NOT nanobind_FOUND OR NOT COMMAND nanobind_add_module)
   set(FORMALRNM_NANOBIND_VERSION
       "v3.1.0"
       CACHE STRING "nanobind git tag to fetch when not installed")

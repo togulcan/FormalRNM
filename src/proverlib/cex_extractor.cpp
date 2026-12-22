@@ -70,7 +70,8 @@ Counterexample CounterexampleExtractor::extract(const z3::model& model, uint32_t
 
 Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                                              const ir::TransitionSystem& origTs,
-                                             const CoiResult& coi) {
+                                             const CoiResult& coi,
+                                             std::vector<std::string>* warnings) {
     if (coi.removedSignalCount() == 0)
         return prunedCex;
 
@@ -99,8 +100,9 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                 }
                 z3::check_result chk = solver.check();
                 if (chk != z3::sat) {
-                    failReason = (chk == z3::unsat) ? "unsat at cycle 0"
-                                                    : ("unknown at cycle 0: " + solver.reason_unknown());
+                    failReason = (chk == z3::unsat)
+                                     ? "unsat at cycle 0"
+                                     : ("unknown at cycle 0: " + solver.reason_unknown());
                     ok = false;
                     break;
                 }
@@ -144,6 +146,8 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     lifted.warning = "COI counterexample reconstruction failed (" +
                      (failReason.empty() ? "solver error" : failReason) +
                      "); pruned signals are marked '?' (unknown)";
+    if (warnings)
+        warnings->push_back(lifted.warning);
     lifted.cycles.reserve(prunedCex.cycles.size());
 
     for (const auto& pRow : prunedCex.cycles) {

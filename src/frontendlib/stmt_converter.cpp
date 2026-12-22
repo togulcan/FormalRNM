@@ -92,7 +92,8 @@ void StmtConverter::writeAggregateTarget(const ast::Expression& lhs, const LeafV
 
 void StmtConverter::mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env& thenEnv,
                               const ConvertContext::Env& elseEnv, ConvertContext::Env& outEnv,
-                              const ConvertContext::Env& fallbackReadEnv,
+                              const ConvertContext::Env& thenFallbackEnv,
+                              const ConvertContext::Env& elseFallbackEnv,
                               const ConvertContext::Env* initThenEnv,
                               const ConvertContext::Env* initElseEnv) {
     std::vector<ConvertContext::EnvKey> keys;
@@ -118,20 +119,21 @@ void StmtConverter::mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env
             if (tUnchanged && fUnchanged)
                 continue;
         }
-        auto findRaw = [&](const ConvertContext::Env& e) -> ir::ExprPtr {
+        auto findRaw = [&](const ConvertContext::Env& e,
+                           const ConvertContext::Env& fallback) -> ir::ExprPtr {
             if (auto it = e.find(key); it != e.end())
                 return it->second;
             if (auto it = outEnv.find(key); it != outEnv.end())
                 return it->second;
-            if (auto it = fallbackReadEnv.find(key); it != fallbackReadEnv.end())
+            if (auto it = fallback.find(key); it != fallback.end())
                 return it->second;
             if (auto id = ctx_.findSignal(key))
                 return ts().ref(*id);
             return nullptr;
         };
 
-        ir::ExprPtr tVal = findRaw(thenEnv);
-        ir::ExprPtr fVal = findRaw(elseEnv);
+        ir::ExprPtr tVal = findRaw(thenEnv, thenFallbackEnv);
+        ir::ExprPtr fVal = findRaw(elseEnv, elseFallbackEnv);
         if (!tVal && !fVal)
             continue;
         ir::Sort targetSort = tVal ? tVal->sort : fVal->sort;
@@ -183,9 +185,9 @@ void StmtConverter::convertGuardedForReturn(const ast::Statement& stmt,
     convert(stmt, childBlock, childNba, ir::mkAnd(pathCond, ir::mkNot(prevRet.returned)),
             isSequential, {}, &childRet);
 
-    mergeEnvs(prevRet.returned, prevBlock, childBlock, blockingEnv, prevBlock);
+    mergeEnvs(prevRet.returned, prevBlock, childBlock, blockingEnv, prevBlock, prevBlock);
     if (isSequential)
-        mergeEnvs(prevRet.returned, prevNba, childNba, nbaEnv, prevBlock);
+        mergeEnvs(prevRet.returned, prevNba, childNba, nbaEnv, prevBlock, childBlock);
     retState->returned = ir::mkOr(prevRet.returned, childRet.returned);
     for (size_t i = 0; i < retState->value.size(); ++i) {
         ir::Sort s = retState->value[i].second->sort;
@@ -274,7 +276,10 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
 
         case ast::StatementKind::Timed:
             throw ConvertError(
-                "intra-procedural timing controls (#delay / @event) are not supported");
+                "intra-procedural timing/delay control (#delay / @event) is not supported" +
+                (stmt.sourceRange.start()
+                     ? (" at " + ctx_.locString(stmt.sourceRange.start()))
+                     : std::string{}));
 
         default:
             throw ConvertError("unsupported statement kind in FormalRNM subset");
@@ -435,13 +440,23 @@ void StmtConverter::convertStepExpr(const ast::Expression& expr, ConvertContext:
                                     ConvertContext::Env& nbaEnv, bool isSequential) {
     if (expr.kind == ast::ExpressionKind::Assignment) {
         const auto& assign = expr.as<ast::AssignmentExpression>();
-        if (assign.timingControl)
-            throw ConvertError("intra-assignment timing controls (#delay) are not supported");
+        if (assign.timingControl != nullptr) {
+            if (assign.timingControl->kind == ast::TimingControlKind::Delay ||
+                assign.timingControl->kind == ast::TimingControlKind::Delay3) {
+                std::string loc = ctx_.locString(assign.sourceRange.start());
+                ctx_.addWarning("intra-assignment delay" +
+                                (loc.empty() ? std::string{} : (" at " + loc)) +
+                                " is ignored (zero-delay cycle model)");
+            } else {
+                throw ConvertError("intra-assignment event control is not supported");
+            }
+        }
         if (assign.isNonBlocking() && !isSequential) {
             throw ConvertError(
                 "non-blocking assignment (<=) is only supported inside clocked sequential blocks");
         }
-        ConvertContext::Env& target = assign.isNonBlocking() ? nbaEnv : blockingEnv;
+        ConvertContext::Env& target =
+            (assign.isNonBlocking() && isSequential) ? nbaEnv : blockingEnv;
 
         if (!assign.isCompound()) {
             auto lhsLeaves = TypeConverter::flattenLeaves(*assign.left().type);
@@ -532,9 +547,10 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
                 {}, retState ? &elseRet : nullptr);
     }
 
-    mergeEnvs(cond, thenBlock, elseBlock, blockingEnv, blockingEnv, &initThenBlock, &initElseBlock);
+    mergeEnvs(cond, thenBlock, elseBlock, blockingEnv, blockingEnv, blockingEnv, &initThenBlock,
+              &initElseBlock);
     if (isSequential)
-        mergeEnvs(cond, thenNba, elseNba, nbaEnv, blockingEnv);
+        mergeEnvs(cond, thenNba, elseNba, nbaEnv, thenBlock, elseBlock);
     if (retState)
         mergeReturnState(cond, thenRet, elseRet, *retState);
 }
@@ -542,6 +558,10 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
 void StmtConverter::convertCase(const ast::CaseStatement& cs, ConvertContext::Env& blockingEnv,
                                 ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond,
                                 bool isSequential, ReturnState* retState) {
+    if (cs.condition != ast::CaseStatementCondition::Normal) {
+        throw ConvertError("casez/casex/case-inside statements are not supported in 2-state "
+                           "FormalRNM IR");
+    }
     ir::ExprPtr sel = exprConverter_.convert(cs.expr, blockingEnv);
 
     std::vector<CaseBranch> branches;
@@ -596,9 +616,9 @@ void StmtConverter::convertCaseBranches(const std::vector<CaseBranch>& branches,
                         ir::mkAnd(pathCond, ir::mkNot(br.cond)), isSequential,
                         retState ? &elseRet : nullptr);
 
-    mergeEnvs(br.cond, thenBlock, elseBlock, blockingEnv, blockingEnv);
+    mergeEnvs(br.cond, thenBlock, elseBlock, blockingEnv, blockingEnv, blockingEnv);
     if (isSequential)
-        mergeEnvs(br.cond, thenNba, elseNba, nbaEnv, blockingEnv);
+        mergeEnvs(br.cond, thenNba, elseNba, nbaEnv, thenBlock, elseBlock);
     if (retState)
         mergeReturnState(br.cond, thenRet, elseRet, *retState);
 }

@@ -73,12 +73,30 @@ expect_convert_error "proc_delay_in_clocked" {
     endmodule
 } "delay"
 
-# 5. Intra-assignment delay `q <= #1 d;` inside always_ff
-expect_convert_error "intra_assign_delay" {
-    module m (input logic clk, input logic d, output logic q);
-      always_ff @(posedge clk) q <= #1 d;
+# 5. Derived / internally driven clock `@(posedge comp_out)` & 4-state X/Z literals & casez
+expect_convert_error "derived_clock_comp_out" {
+    module m (input real vin, output logic comp_out, output logic [3:0] cnt);
+      assign comp_out = (vin > 1.0);
+      always @(posedge comp_out) cnt <= cnt + 4'd1;
     endmodule
-} "delay"
+} "derived or internally driven clock"
+
+expect_convert_error "xz_literal" {
+    module m (output logic [3:0] y);
+      assign y = 4'b1x0z;
+    endmodule
+} "X/Z"
+
+expect_convert_error "casez_stmt" {
+    module m (input logic [1:0] sel, output logic y);
+      always_comb begin
+        casez (sel)
+          2'b1?: y = 1'b1;
+          default: y = 1'b0;
+        endcase
+      end
+    endmodule
+} "casez/casex"
 
 # 6. $realtime unsupported system function
 expect_convert_error "realtime_sysfn" {
@@ -87,18 +105,20 @@ expect_convert_error "realtime_sysfn" {
     endmodule
 } "unsupported system function"
 
-# 7. negedge clock in always_ff and in SVA property
-expect_convert_error "negedge_ff" {
-    module m (input logic clk, input logic d, output logic q);
-      always_ff @(negedge clk) q <= d;
+# 7. Mixed posedge/negedge clock edges in always_ff and in SVA property
+expect_convert_error "mixed_edge_ff" {
+    module m (input logic clk, input logic d, output logic q1, output logic q2);
+      always_ff @(posedge clk) q1 <= d;
+      always_ff @(negedge clk) q2 <= d;
     endmodule
-} "negedge"
+} "multiple clock domains or mixed clock edges"
 
-expect_convert_error "negedge_sva" {
-    module m (input logic clk, input logic d);
-      p: assert property (@(negedge clk) d == d);
+expect_convert_error "mixed_edge_sva" {
+    module m (input logic clk, input logic d, output logic q);
+      always_ff @(posedge clk) q <= d;
+      p: assert property (@(negedge clk) q == d);
     endmodule
-} "negedge"
+} "multiple clock domains or mixed clock edges"
 
 # 8. Dual clocks (top-level and hidden inside child module)
 expect_convert_error "dual_clk_top" {
@@ -106,7 +126,7 @@ expect_convert_error "dual_clk_top" {
       always_ff @(posedge c1) q1 <= d;
       always_ff @(posedge c2) q2 <= d;
     endmodule
-} "multiple clocks"
+} "multiple clock"
 
 expect_convert_error "dual_clk_child" {
     module sub (input logic c, input logic d, output logic q);
@@ -116,24 +136,24 @@ expect_convert_error "dual_clk_child" {
       always_ff @(posedge c1) q1 <= d;
       sub u (.c(c2), .d(d), .q(q2));
     endmodule
-} "multiple clocks"
+} "multiple clock"
 
 # 9. Gated clock `@(posedge clk iff en)`
 expect_convert_error "gated_clock_iff" {
     module m (input logic clk, input logic en, input logic d, output logic q);
       always_ff @(posedge clk iff en) q <= d;
     endmodule
-} "gated"
+} "iff"
 
-# 10. Blocking `=` to module-level variable inside clocked always_ff
-expect_convert_error "blocking_in_ff" {
-    module m (input logic clk, input logic [3:0] d, output logic [3:0] t, output logic [3:0] q);
-      always_ff @(posedge clk) begin
-        t = d + 4'd1;
-        q <= t;
+# 10. Multi-event sensitivity list with mismatched async reset polarity
+expect_convert_error "bad_async_polarity" {
+    module m (input logic clk, input logic rst_n, input logic d, output logic q);
+      always_ff @(posedge clk or negedge rst_n) begin
+        if (rst_n) q <= 1'b0;
+        else q <= d;
       end
     endmodule
-} "blocking assignment"
+} "asynchronous reset branch"
 
 # 11. Non-blocking `<=` inside always_comb and inside initial
 expect_convert_error "nba_in_comb" {
@@ -168,7 +188,7 @@ expect_convert_error "mixed_comb_seq_driver" {
       assign q = a;
       always_ff @(posedge clk) q <= b;
     endmodule
-} "both combinational and sequential"
+} "both sequential and combinational"
 
 expect_convert_error "overlapping_slices" {
     module m (input logic [2:0] a, input logic [2:0] b, output logic [3:0] y);
@@ -203,16 +223,13 @@ expect_convert_error "partial_bit_latch_loop" {
     endmodule
 } "combinational loop"
 
-# 14. Conflicting `initial` + async reset on same register
-expect_convert_error "conflict_initial_async_reset" {
-    module m (input logic clk, input logic rst_n, input logic d, output logic q);
+# 14. Multiple initial blocks driving the same register
+expect_convert_error "duplicate_initial_blocks" {
+    module m (output logic q);
       initial q = 1'b0;
-      always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) q <= 1'b1;
-        else q <= d;
-      end
+      initial q = 1'b1;
     endmodule
-} "multiple initializers"
+} "multiple initial blocks"
 
 # 15. Conflicting edges on same clock (`posedge clk or negedge clk`)
 expect_convert_error "conflicting_clk_edges" {

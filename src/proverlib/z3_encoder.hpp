@@ -26,8 +26,9 @@ public:
     z3::expr sigVar(uint32_t t, ir::SignalId id);
 
     /// Adds wire definitions, state init (if `constrainInit && t == 0`) or next
-    /// (if `t > 0`), and all `Assume` constraints for cycle `t`.
-    void assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit = true);
+    /// (if `t > 0`), and optionally all `Assume` constraints for cycle `t`.
+    void assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit = true,
+                                bool includeAssumes = true);
 
     void flushAux(z3::solver& solver);
 

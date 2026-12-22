@@ -1119,28 +1119,26 @@ ExprPtr IrSimplifier::simplifyNode(Op op, Sort sort, const std::vector<ExprPtr>&
             if (r->op == Op::ConstBV && bvIsZero(r->bits()))
                 return l;
             if (l->op == Op::ConstBV && r->op == Op::ConstBV) {
-                // Shift amount resized unsigned to l's width (matching Z3 encoder).
-                std::vector<bool> shBits = bvResize(r->bits(), l->sort.width, false);
-                uint64_t shift = l->sort.width;
-                if (auto u = bvToU64(shBits))
-                    shift = *u;
-                else {
-                    bool fits = true;
-                    uint64_t acc = 0;
-                    for (size_t i = 0; i < shBits.size(); ++i) {
-                        if (shBits[i]) {
-                            if (i >= 32) {
-                                fits = false;
-                                break;
-                            }
-                            acc |= (uint64_t{1} << i);
-                        }
-                    }
-                    if (fits)
-                        shift = acc;
-                }
+                // IEEE 1800 §11.4.10: full-width unsigned shift count; saturate when >= l.width,
+                // and only sign-fill `AShr` when LHS is signed.
                 const uint32_t w = l->sort.width;
-                bool signFill = (op == Op::AShr) && !l->bits().empty() && l->bits().back();
+                const auto& rBits = r->bits();
+                uint64_t shift = w;
+                bool overflow = false;
+                uint64_t acc = 0;
+                for (size_t i = 0; i < rBits.size(); ++i) {
+                    if (rBits[i]) {
+                        if (i >= 32) {
+                            overflow = true;
+                            break;
+                        }
+                        acc |= (uint64_t{1} << i);
+                    }
+                }
+                if (!overflow && acc < w)
+                    shift = acc;
+                bool signFill =
+                    (op == Op::AShr) && l->sort.isSigned && !l->bits().empty() && l->bits().back();
                 std::vector<bool> out(w, signFill);
                 if (op == Op::Shl) {
                     std::fill(out.begin(), out.end(), false);

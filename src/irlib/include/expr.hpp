@@ -163,6 +163,8 @@ inline ExprPtr mkExtract(ExprPtr a, uint32_t hi, uint32_t lo) {
             uint32_t curHi = a->sort.width;
             for (const auto& part : a->args) {
                 uint32_t pw = part->sort.width;
+                if (pw == 0 || curHi < pw)
+                    break;
                 uint32_t partLo = curHi - pw;
                 uint32_t partHi = curHi - 1;
                 curHi = partLo;

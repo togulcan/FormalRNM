@@ -14,21 +14,120 @@ namespace formalrnm {
 
 namespace {
 
+struct PropertyCheckState {
+    PropertyResult result;
+    bool triggered = false;
+    bool triggerUnknown = false;
+    std::string triggerUnknownReason;
+    bool decided = false;
+};
+
+PropertyCheckState makeInitialState(const ir::Property& prop) {
+    PropertyCheckState st;
+    st.result.kind = prop.kind;
+    st.result.name = prop.name;
+    st.result.location = prop.location;
+    st.result.status = (prop.kind == ir::Property::Kind::Cover) ? CheckStatus::Unreachable
+                                                                : CheckStatus::Pass;
+    return st;
+}
+
+void stepPropertyAtCycle(prover::UnrollingSession& session, uint32_t t, const ir::Property& prop,
+                         const CheckOptions& options, PropertyCheckState& st,
+                         const ir::TransitionSystem* origTs,
+                         const prover::ScopedPropertyTarget* target) {
+    if (prop.kind == ir::Property::Kind::Cover) {
+        z3::expr hit = session.encoder().encodeCoverHit(t, prop);
+        prover::GoalCheckResult chk = session.checkGoal(hit, t, /*extractTrace=*/true);
+        if (chk.status == z3::sat) {
+            st.result.status = CheckStatus::Covered;
+            st.result.cex = (target && origTs)
+                                ? target->maybeLift(std::move(*chk.trace), *origTs)
+                                : std::move(*chk.trace);
+            st.decided = true;
+        } else if (chk.status == z3::unknown) {
+            st.result.status = CheckStatus::Unknown;
+            st.result.detail = std::move(chk.unknownReason);
+            st.decided = true;
+        }
+        return;
+    }
+
+    z3::expr viol = session.encoder().encodePropertyViolation(t, prop);
+    prover::GoalCheckResult chk = session.checkGoal(viol, t, /*extractTrace=*/true);
+    if (chk.status == z3::sat) {
+        st.result.status = CheckStatus::Fail;
+        st.result.cex = (target && origTs) ? target->maybeLift(std::move(*chk.trace), *origTs)
+                                           : std::move(*chk.trace);
+        st.triggered = true;
+        st.decided = true;
+    } else if (chk.status == z3::unknown) {
+        st.result.status = CheckStatus::Unknown;
+        st.result.detail = std::move(chk.unknownReason);
+        st.decided = true;
+    }
+
+    if (chk.status == z3::unsat && options.checkVacuity && !st.triggered) {
+        z3::expr trig = session.encoder().encodePropertyTrigger(t, prop);
+        prover::GoalCheckResult trigChk = session.checkGoal(trig, t, /*extractTrace=*/false);
+        if (trigChk.status == z3::sat) {
+            st.triggered = true;
+            st.triggerUnknown = false;
+        } else if (trigChk.status == z3::unknown) {
+            st.triggerUnknown = true;
+            st.triggerUnknownReason = std::move(trigChk.unknownReason);
+        }
+    }
+}
+
+void finalizePropertyState(PropertyCheckState& st, const CheckOptions& options,
+                           std::optional<uint32_t> assumeConflictCycle) {
+    auto& res = st.result;
+    if (res.isCover() && res.status == CheckStatus::Unreachable) {
+        res.detail = "not reached within depth " + std::to_string(options.depth);
+    } else if (options.checkVacuity && !res.isCover() && res.status == CheckStatus::Pass &&
+               !st.triggered) {
+        if (st.triggerUnknown) {
+            res.vacuityUnknown = true;
+            res.detail = "vacuity trigger check returned unknown" +
+                         (st.triggerUnknownReason.empty() ? ""
+                                                          : " (" + st.triggerUnknownReason + ")");
+        } else {
+            res.vacuous = true;
+            if (assumeConflictCycle) {
+                res.detail = "precondition never triggered before assumptions became unsatisfiable "
+                             "at cycle " +
+                             std::to_string(*assumeConflictCycle);
+            } else {
+                res.detail = "precondition never triggered within depth " +
+                             std::to_string(options.depth);
+            }
+        }
+    }
+}
+
+void appendResultWarnings(const PropertyResult& res, std::vector<std::string>& warnings) {
+    if (!res.isCover() && res.vacuous) {
+        warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
+    } else if (!res.isCover() && res.vacuityUnknown) {
+        warnings.push_back("vacuity check for property '" + res.name +
+                           "' is inconclusive: " + res.detail);
+    }
+    if (res.cex && !res.cex->warning.empty())
+        warnings.push_back(res.name + ": " + res.cex->warning);
+}
+
 PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
                                       const ir::Property& origProp, const CheckOptions& options,
                                       std::optional<uint32_t> assumeConflictCycle) {
-    if (origProp.kind == ir::Property::Kind::Cover)
+    if (origProp.kind == ir::Property::Kind::Cover) {
         return prover::UnrollingSession::checkCoverProperty(origTs, origProp, options,
                                                             assumeConflictCycle);
+    }
 
-    PropertyResult res;
-    res.kind = origProp.kind;
-    res.name = origProp.name;
-    res.location = origProp.location;
-    res.status = CheckStatus::Pass;
-
+    PropertyCheckState st = makeInitialState(origProp);
     if (options.depth == 0)
-        return res;
+        return std::move(st.result);
 
     prover::ScopedPropertyTarget target(origTs, origProp, /*enableCoi=*/true);
     prover::UnrollingSession session(*target.ts, options.timeoutMs, options.rlimit, "b");
@@ -37,44 +136,13 @@ PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
         assumeConflictCycle ? std::min(options.depth, *assumeConflictCycle) : options.depth;
     maxCycles = session.effectiveDepth(maxCycles);
 
-    bool triggered = false;
-    bool decided = false;
-
-    for (uint32_t t = 0; t < maxCycles && !decided; ++t) {
+    for (uint32_t t = 0; t < maxCycles && !st.decided; ++t) {
         session.step(t, /*constrainInit=*/true);
-
-        z3::expr viol = session.encoder().encodePropertyViolation(t, *target.prop);
-        prover::GoalCheckResult chk = session.checkGoal(viol, t, /*extractTrace=*/true);
-        if (chk.status == z3::sat) {
-            res.status = CheckStatus::Fail;
-            res.cex = target.maybeLift(std::move(*chk.trace), origTs);
-            triggered = true;
-            decided = true;
-        } else if (chk.status == z3::unknown) {
-            res.status = CheckStatus::Unknown;
-            res.detail = std::move(chk.unknownReason);
-            decided = true;
-        }
-
-        if (chk.status == z3::unsat && options.checkVacuity && !triggered) {
-            z3::expr trig = session.encoder().encodePropertyTrigger(t, *target.prop);
-            if (session.checkGoal(trig, t, /*extractTrace=*/false).status == z3::sat)
-                triggered = true;
-        }
+        stepPropertyAtCycle(session, t, *target.prop, options, st, &origTs, &target);
     }
 
-    if (options.checkVacuity && res.status == CheckStatus::Pass && !triggered) {
-        res.vacuous = true;
-        if (assumeConflictCycle) {
-            res.detail = "precondition never triggered before assumptions became unsatisfiable "
-                         "at cycle " +
-                         std::to_string(*assumeConflictCycle);
-        } else {
-            res.detail = "precondition never triggered within depth " +
-                         std::to_string(options.depth);
-        }
-    }
-    return res;
+    finalizePropertyState(st, options, assumeConflictCycle);
+    return std::move(st.result);
 }
 
 } // namespace
@@ -84,6 +152,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
     report.depth = options.depth;
     report.engine = Engine::Bmc;
     report.strictVacuity = options.strictVacuity;
+    report.warnings = ts.warnings;
 
     std::vector<const ir::Property*> targets;
     for (const auto* prop : ts.checkables()) {
@@ -94,6 +163,29 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
 
     if (options.property && targets.empty())
         throw std::runtime_error("property not found: '" + *options.property + "'");
+
+    if (options.depth > 0) {
+        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(
+                options.depth, options.timeoutMs, options.rlimit)) {
+            report.transitionRelationConsistent = false;
+            report.trConflictCycle = *trConflict;
+            std::string msg = "transition relation is unsatisfiable at cycle " +
+                              std::to_string(*trConflict) +
+                              " (e.g. combinational loop or contradictory signal definitions)";
+            report.warnings.push_back(msg);
+            report.results.reserve(targets.size());
+            for (const auto* prop : targets) {
+                report.results.push_back({
+                    .kind = prop->kind,
+                    .name = prop->name,
+                    .location = prop->location,
+                    .status = CheckStatus::Unknown,
+                    .detail = msg,
+                });
+            }
+            return report;
+        }
+    }
 
     if (targets.empty()) {
         if (options.checkVacuity && options.depth > 0 && !ts.assumes().empty()) {
@@ -130,32 +222,26 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
         });
 
         // Collect warnings in deterministic property order.
-        for (const auto& res : report.results) {
-            if (!res.isCover() && res.vacuous)
-                report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-            if (res.cex && !res.cex->warning.empty())
-                report.warnings.push_back(res.name + ": " + res.cex->warning);
-        }
+        for (const auto& res : report.results)
+            appendResultWarnings(res, report.warnings);
         return report;
     }
 
     // Non-COI path: shared incremental BMC unrolling over the full TransitionSystem.
-    report.results.resize(targets.size());
+    std::vector<PropertyCheckState> states;
+    states.reserve(targets.size());
     std::vector<size_t> active;
     active.reserve(targets.size());
-    std::vector<bool> triggered(targets.size(), false);
     for (size_t i = 0; i < targets.size(); ++i) {
-        report.results[i].kind = targets[i]->kind;
-        report.results[i].name = targets[i]->name;
-        report.results[i].location = targets[i]->location;
-        report.results[i].status = (targets[i]->kind == ir::Property::Kind::Cover)
-                                       ? CheckStatus::Unreachable
-                                       : CheckStatus::Pass;
+        states.push_back(makeInitialState(*targets[i]));
         active.push_back(i);
     }
 
-    if (options.depth == 0)
+    if (options.depth == 0) {
+        for (auto& st : states)
+            report.results.push_back(std::move(st.result));
         return report;
+    }
 
     prover::UnrollingSession session(ts, options.timeoutMs, options.rlimit, "b");
     const uint32_t effectiveDepth = session.effectiveDepth(options.depth);
@@ -181,51 +267,20 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
         stillActive.reserve(active.size());
 
         for (size_t idx : active) {
-            const auto* prop = targets[idx];
-            const bool isCover = (prop->kind == ir::Property::Kind::Cover);
-            z3::expr goal = isCover ? session.encoder().encodeCoverHit(t, *prop)
-                                    : session.encoder().encodePropertyViolation(t, *prop);
-            prover::GoalCheckResult chk = session.checkGoal(goal, t, /*extractTrace=*/true);
-
-            if (chk.status == z3::sat) {
-                report.results[idx].status = isCover ? CheckStatus::Covered : CheckStatus::Fail;
-                report.results[idx].cex = std::move(chk.trace);
-                if (!isCover)
-                    triggered[idx] = true;
-            } else if (chk.status == z3::unknown) {
-                report.results[idx].status = CheckStatus::Unknown;
-                report.results[idx].detail = std::move(chk.unknownReason);
-            } else {
+            stepPropertyAtCycle(session, t, *targets[idx], options, states[idx], /*origTs=*/nullptr,
+                                /*target=*/nullptr);
+            if (!states[idx].decided)
                 stillActive.push_back(idx);
-            }
-
-            if (!isCover && chk.status == z3::unsat && options.checkVacuity && !triggered[idx]) {
-                z3::expr trig = session.encoder().encodePropertyTrigger(t, *prop);
-                if (session.checkGoal(trig, t, /*extractTrace=*/false).status == z3::sat)
-                    triggered[idx] = true;
-            }
         }
 
         active = std::move(stillActive);
     }
 
-    for (size_t i = 0; i < targets.size(); ++i) {
-        auto& r = report.results[i];
-        if (r.isCover() && r.status == CheckStatus::Unreachable) {
-            r.detail = "not reached within depth " + std::to_string(options.depth);
-        } else if (options.checkVacuity && !r.isCover() && r.status == CheckStatus::Pass &&
-                   !triggered[i]) {
-            r.vacuous = true;
-            if (!report.assumptionsConsistent && report.assumeConflictCycle) {
-                r.detail = "precondition never triggered before assumptions became unsatisfiable "
-                           "at cycle " +
-                           std::to_string(*report.assumeConflictCycle);
-            } else {
-                r.detail = "precondition never triggered within depth " +
-                           std::to_string(options.depth);
-            }
-            report.warnings.push_back("property '" + r.name + "' is vacuous: " + r.detail);
-        }
+    report.results.reserve(targets.size());
+    for (auto& st : states) {
+        finalizePropertyState(st, options, report.assumeConflictCycle);
+        appendResultWarnings(st.result, report.warnings);
+        report.results.push_back(std::move(st.result));
     }
 
     return report;

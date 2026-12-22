@@ -3,16 +3,19 @@
 // Conversion: slang elaborated AST -> formalrnm::ir::TransitionSystem.
 //
 // Supported synthesizable subset:
-//   * Single posedge clock, 2-state bit-vectors (`logic`/`bit`/integral) and
-//     mathematical `real` (exact rationals)
-//   * Module hierarchy (flattened), ports, generate-if/for blocks, nettypes
-//   * `assign`, `always_comb`, `always @*`, `always_ff @(posedge clk ...)`,
-//     and `initial` constant initialization
-//   * Explicit reset-state initialization via `ConvertOptions::reset` (never
-//     inferred by signal name)
-//   * Unsupported constructs (`always_latch`, level-sensitive `always @(sig)`,
-//     `#delay`, multi-clock/negedge, blocking `=` to state in clocked blocks,
-//     multi-driver conflicts, combinational loops) raise `ConvertError`.
+//   * Single global clock (posedge or negedge), 2-state bit-vectors (X/Z literals
+//     rejected) and exact rational `real`
+//   * Module hierarchy (flattened), ports, generate-if/for blocks, user-defined nettypes
+//   * `assign`, `always_comb`, `always @*`, single-global-clock `always_ff` / `always @(edge clk)`
+//     (structural async-reset auto-inference or explicit `ConvertOptions::reset`; blocking +
+//     nonblocking updates supported), `initial` and module-level variable initializers
+//   * if/else, normal case, static loops (configurable cap), user functions (configurable depth),
+//     bit/part selects, packed/unpacked structs & arrays
+//   * $itor, $rtoi, $signed, $unsigned, $past (including gating), $rose/$fell/$stable/$changed
+//   * Immediate & concurrent `assert`/`assume`/`restrict`/`cover` properties with clocking,
+//     `disable iff`, `|->`, `|=>`, `##N`, `##[m:n]`
+//
+// See docs/SEMANTICS.md for exact semantic choices and rejected constructs.
 #pragma once
 
 #include "ir.hpp"

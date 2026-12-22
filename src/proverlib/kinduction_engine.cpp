@@ -27,10 +27,41 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     prover::UnrollingSession indSession(*target.ts, options.timeoutMs, options.rlimit, "i");
 
     bool triggered = false;
+    bool triggerUnknown = false;
+    std::string triggerUnknownReason;
+
     auto checkTriggerAt = [&](uint32_t t) {
         z3::expr trig = baseSession.encoder().encodePropertyTrigger(t, *target.prop);
-        if (baseSession.checkGoal(trig, t, /*extractTrace=*/false).status == z3::sat)
+        prover::GoalCheckResult chk = baseSession.checkGoal(trig, t, /*extractTrace=*/false);
+        if (chk.status == z3::sat) {
             triggered = true;
+            triggerUnknown = false;
+        } else if (chk.status == z3::unknown) {
+            triggerUnknown = true;
+            triggerUnknownReason = std::move(chk.unknownReason);
+        }
+    };
+
+    auto recordUntriggeredVacuity = [&](bool appendToDetail) {
+        if (triggerUnknown) {
+            res.vacuityUnknown = true;
+            std::string msg = "vacuity trigger check returned unknown" +
+                              (triggerUnknownReason.empty()
+                                   ? ""
+                                   : " (" + triggerUnknownReason + ")");
+            if (appendToDetail && !res.detail.empty())
+                res.detail += "; " + msg;
+            else
+                res.detail = msg;
+        } else {
+            res.vacuous = true;
+            std::string msg =
+                "precondition never triggered within depth " + std::to_string(options.depth);
+            if (appendToDetail && !res.detail.empty())
+                res.detail += "; " + msg;
+            else
+                res.detail = msg;
+        }
     };
 
     const bool hasResourceLimit = (options.timeoutMs > 0 || options.rlimit > 0);
@@ -80,11 +111,8 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
                         break;
                     checkTriggerAt(t);
                 }
-                if (!triggered) {
-                    res.vacuous = true;
-                    res.detail = "precondition never triggered within depth " +
-                                 std::to_string(options.depth);
-                }
+                if (!triggered)
+                    recordUntriggeredVacuity(/*appendToDetail=*/false);
             }
             return res;
         }
@@ -105,11 +133,8 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
     res.status = CheckStatus::Pass;
     res.detail = "bounded pass (k-induction inconclusive up to k=" +
                  std::to_string(options.depth - 1) + ")";
-    if (options.checkVacuity && !triggered) {
-        res.vacuous = true;
-        res.detail += "; precondition never triggered within depth " +
-                      std::to_string(options.depth);
-    }
+    if (options.checkVacuity && !triggered)
+        recordUntriggeredVacuity(/*appendToDetail=*/true);
     return res;
 }
 
@@ -119,6 +144,7 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
     report.depth = options.depth;
     report.engine = Engine::KInduction;
     report.strictVacuity = options.strictVacuity;
+    report.warnings = ts.warnings;
 
     std::vector<const ir::Property*> targets;
     for (const auto* prop : ts.checkables()) {
@@ -129,6 +155,28 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
 
     if (options.property && targets.empty())
         throw std::runtime_error("property not found: '" + *options.property + "'");
+
+    if (options.depth > 0) {
+        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(options.depth)) {
+            report.transitionRelationConsistent = false;
+            report.trConflictCycle = *trConflict;
+            std::string msg = "transition relation is unsatisfiable at cycle " +
+                              std::to_string(*trConflict) +
+                              " (e.g. combinational loop or contradictory signal definitions)";
+            report.warnings.push_back(msg);
+            report.results.reserve(targets.size());
+            for (const auto* prop : targets) {
+                report.results.push_back({
+                    .kind = prop->kind,
+                    .name = prop->name,
+                    .location = prop->location,
+                    .status = CheckStatus::Unknown,
+                    .detail = msg,
+                });
+            }
+            return report;
+        }
+    }
 
     if (options.checkVacuity && options.depth > 0 && !ts.assumes().empty()) {
         if (auto conflict = VacuityChecker(ts).checkAssumptions(
@@ -153,8 +201,12 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
 
     // Collect warnings in deterministic property order.
     for (const auto& res : report.results) {
-        if (!res.isCover() && res.vacuous)
+        if (!res.isCover() && res.vacuous) {
             report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
+        } else if (!res.isCover() && res.vacuityUnknown) {
+            report.warnings.push_back("vacuity check for property '" + res.name +
+                                      "' is inconclusive: " + res.detail);
+        }
         if (res.cex && !res.cex->warning.empty())
             report.warnings.push_back(res.name + ": " + res.cex->warning);
     }
