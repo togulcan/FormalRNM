@@ -11,7 +11,7 @@ class FormalRnmConan(ConanFile):
     version = "0.1.0"
     license = "MIT"
     url = "https://github.com/formalrnm/formalrnm"
-    description = "Bounded model checker for SystemVerilog Real Number Models (SV-RNM)"
+    description = "Formal verification tool for SystemVerilog Real Number Models (SV-RNM)"
     package_type = "application"
 
     settings = "os", "compiler", "build_type", "arch"
