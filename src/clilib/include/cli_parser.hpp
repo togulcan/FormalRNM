@@ -44,6 +44,7 @@ struct CliCommand {
     std::optional<uint32_t> overrideJobs;
     std::optional<uint32_t> overrideMaxLoopIterations;
     std::optional<uint32_t> overrideMaxInlineDepth;
+    bool overrideMultiClock = false;
     std::optional<std::string> overrideProperty;
     std::optional<std::string> overrideVcd;
     std::optional<bool> overrideDumpIr;

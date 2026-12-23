@@ -40,7 +40,7 @@ assert_contains $smt_model "(get-model)" "uvlo smt2 get-model"
 
 set vmt_uvlo [export_smt2 -format vmt -property p_no_glitch_reset]
 assert_contains $vmt_uvlo "(set-logic ALL)" "uvlo vmt logic"
-assert_contains $vmt_uvlo ":next comp_state.next" "uvlo vmt state next"
+assert_contains $vmt_uvlo ":next __mon_areg_comp_state_" "uvlo vmt state next"
 assert_contains $vmt_uvlo ":init true" "uvlo vmt init"
 assert_contains $vmt_uvlo ":trans true" "uvlo vmt trans"
 assert_contains $vmt_uvlo ":invar-property 0" "uvlo vmt invar-property"

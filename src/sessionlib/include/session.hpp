@@ -64,6 +64,7 @@ public:
     Session& clearReset();
     Session& disableReset();
     Session& setAutoAsyncReset(bool enable);
+    Session& setMultiClock(bool enable);
     Session& setMaxLoopIterations(uint32_t limit);
     Session& setMaxInlineDepth(uint32_t depth);
 

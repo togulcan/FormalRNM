@@ -18,6 +18,7 @@ void bindProverTypes(nb::module_& m) {
     nb::enum_<Engine>(m, "Engine")
         .value("BMC", Engine::Bmc)
         .value("KINDUCTION", Engine::KInduction)
+        .value("SPACER", Engine::Spacer)
         .def("__str__", [](Engine e) { return std::string(toString(e)); });
 
     nb::enum_<SmtFormat>(m, "SmtFormat")

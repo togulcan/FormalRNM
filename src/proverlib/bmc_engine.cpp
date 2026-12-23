@@ -42,7 +42,7 @@ void stepPropertyAtCycle(prover::UnrollingSession& session, uint32_t t, const ir
         if (chk.status == z3::sat) {
             st.result.status = CheckStatus::Covered;
             st.result.cex = (target && origTs)
-                                ? target->maybeLift(std::move(*chk.trace), *origTs)
+                                ? target->maybeLift(std::move(*chk.trace), *origTs, options.timeoutMs)
                                 : std::move(*chk.trace);
             st.decided = true;
         } else if (chk.status == z3::unknown) {
@@ -57,7 +57,7 @@ void stepPropertyAtCycle(prover::UnrollingSession& session, uint32_t t, const ir
     prover::GoalCheckResult chk = session.checkGoal(viol, t, /*extractTrace=*/true);
     if (chk.status == z3::sat) {
         st.result.status = CheckStatus::Fail;
-        st.result.cex = (target && origTs) ? target->maybeLift(std::move(*chk.trace), *origTs)
+        st.result.cex = (target && origTs) ? target->maybeLift(std::move(*chk.trace), *origTs, options.timeoutMs)
                                            : std::move(*chk.trace);
         st.triggered = true;
         st.decided = true;
@@ -104,17 +104,6 @@ void finalizePropertyState(PropertyCheckState& st, const CheckOptions& options,
             }
         }
     }
-}
-
-void appendResultWarnings(const PropertyResult& res, std::vector<std::string>& warnings) {
-    if (!res.isCover() && res.vacuous) {
-        warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-    } else if (!res.isCover() && res.vacuityUnknown) {
-        warnings.push_back("vacuity check for property '" + res.name +
-                           "' is inconclusive: " + res.detail);
-    }
-    if (res.cex && !res.cex->warning.empty())
-        warnings.push_back(res.name + ": " + res.cex->warning);
 }
 
 PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
@@ -165,8 +154,12 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
         throw std::runtime_error("property not found: '" + *options.property + "'");
 
     if (options.depth > 0) {
-        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(
-                options.depth, options.timeoutMs, options.rlimit)) {
+        std::string trInconclusive;
+        const auto trConflict = VacuityChecker(ts).checkTransitionRelation(
+            options.depth, options.timeoutMs, options.rlimit, &trInconclusive);
+        if (!trInconclusive.empty())
+            report.warnings.push_back(trInconclusive);
+        if (trConflict) {
             report.transitionRelationConsistent = false;
             report.trConflictCycle = *trConflict;
             std::string msg = "transition relation is unsatisfiable at cycle " +
@@ -223,7 +216,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
 
         // Collect warnings in deterministic property order.
         for (const auto& res : report.results)
-            appendResultWarnings(res, report.warnings);
+            prover::appendResultWarnings(res, report.warnings);
         return report;
     }
 
@@ -244,12 +237,27 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
     }
 
     prover::UnrollingSession session(ts, options.timeoutMs, options.rlimit, "b");
-    const uint32_t effectiveDepth = session.effectiveDepth(options.depth);
+    uint32_t effectiveDepth = session.effectiveDepth(options.depth);
 
-    for (uint32_t t = 0; t < effectiveDepth && (!active.empty() || options.checkVacuity); ++t) {
+    // The shared session skips idle cycles in event-driven systems, so there it cannot tell a
+    // conflict between assumptions from inputs that have simply stopped changing.
+    const bool checkConflictInline = options.checkVacuity && !ts.eventDriven;
+    if (options.checkVacuity && ts.eventDriven) {
+        if (auto conflict = VacuityChecker(ts).checkAssumptions(
+                options.depth, /*enableCoi=*/false, options.timeoutMs, options.rlimit)) {
+            report.assumptionsConsistent = false;
+            report.assumeConflictCycle = *conflict;
+            report.warnings.push_back(
+                "assumptions become unsatisfiable at cycle " + std::to_string(*conflict) +
+                " (assertions from this cycle onward pass vacuously)");
+            effectiveDepth = std::min(effectiveDepth, *conflict);
+        }
+    }
+
+    for (uint32_t t = 0; t < effectiveDepth && (!active.empty() || checkConflictInline); ++t) {
         session.step(t, /*constrainInit=*/true);
 
-        if (options.checkVacuity && report.assumptionsConsistent) {
+        if (checkConflictInline && report.assumptionsConsistent) {
             if (session.checkConsistent() == z3::unsat) {
                 report.assumptionsConsistent = false;
                 report.assumeConflictCycle = t;
@@ -279,7 +287,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
     report.results.reserve(targets.size());
     for (auto& st : states) {
         finalizePropertyState(st, options, report.assumeConflictCycle);
-        appendResultWarnings(st.result, report.warnings);
+        prover::appendResultWarnings(st.result, report.warnings);
         report.results.push_back(std::move(st.result));
     }
 

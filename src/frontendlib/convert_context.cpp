@@ -313,6 +313,14 @@ void ConvertContext::bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs,
     sig.def = TypeConverter::coerceSort(rhs, sig.sort);
 }
 
+bool ConvertContext::hasWireSelfLoop(ir::SignalId id) const {
+    const auto& sig = ts_.signals.at(id);
+    std::vector<ir::SignalId> deps;
+    std::unordered_set<const ir::Expr*> visited;
+    collectExprVars(sig.def, deps, visited);
+    return std::find(deps.begin(), deps.end(), id) != deps.end() && hasBitLevelSelfLoop(sig, id);
+}
+
 void ConvertContext::bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo,
                                          const ir::ExprPtr& rhs, const std::string& loc) {
     auto& sig = ts_.signals[id];
@@ -357,6 +365,8 @@ void ConvertContext::bindStateNext(ir::SignalId id, const ir::ExprPtr& val,
     }
     info.hasStateNextDriver = true;
     info.stateDriverLoc = loc;
+    if (auto* region = currentRegion())
+        region->registers.push_back(id);
     sig.kind = ir::SignalKind::State;
     sig.next = TypeConverter::coerceSort(val, sig.sort);
 }
@@ -371,6 +381,17 @@ void ConvertContext::bindResetInit(ir::SignalId id, const ir::ExprPtr& val,
     }
     info.hasResetInit = true;
     info.resetInit = TypeConverter::coerceSort(val, sig.sort);
+}
+
+void ConvertContext::bindAsyncReset(ir::SignalId id, const ir::ExprPtr& active,
+                                    const ir::ExprPtr& val) {
+    AsyncReset ar{id, active, TypeConverter::coerceSort(val, ts_.signals[id].sort)};
+    if (!isPureConstExpr(ar.value))
+        return;
+    if (auto* region = currentRegion())
+        region->asyncResets.push_back(std::move(ar));
+    else
+        asyncResets_.push_back(std::move(ar));
 }
 
 void ConvertContext::bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bool fromVarDecl,
@@ -441,7 +462,116 @@ ir::SignalId ConvertContext::validateClockSignalEvent(const ast::SignalEventCont
     return *id;
 }
 
+ConvertContext::RegionScope::RegionScope(ConvertContext& ctx, bool isProperty,
+                                         std::string location) :
+    ctx_(ctx), prev_(ctx.currentRegion_) {
+    if (!ctx.multiClock())
+        return;
+    ClockRegion region;
+    region.isProperty = isProperty;
+    region.location = std::move(location);
+    ctx.regions_.push_back(std::move(region));
+    ctx.regionParents_.push_back(prev_);
+    ctx.currentRegion_ = ctx.regions_.size() - 1;
+}
+
+ClockEvent ConvertContext::resolveEvent(const ast::SignalEventControl& ev) const {
+    const std::string at = formatLocSuffix(locString(ev.sourceRange.start()));
+    if (ev.iffCondition != nullptr)
+        throw ConvertError("event control 'iff' clause is not supported" + at);
+    const auto* nv = ev.expr.as_if<ast::ValueExpressionBase>();
+    if (!nv)
+        throw ConvertError("complex expression in event control is not supported (assign it to a "
+                           "signal first)" + at);
+    const auto id = findSignal(&nv->symbol);
+    if (!id)
+        throw ConvertError("unsupported signal in event control: '" + std::string(nv->symbol.name) +
+                           "'" + at);
+    const auto& sort = ts_.signals[*id].sort;
+    const bool isBit = sort.isBV() && sort.width == 1;
+    switch (ev.edge) {
+        case ast::EdgeKind::PosEdge:
+        case ast::EdgeKind::NegEdge:
+            if (!isBit)
+                throw ConvertError("posedge/negedge requires a 1-bit signal: '" +
+                                   std::string(nv->symbol.name) + "'" + at);
+            return {*id, ev.edge == ast::EdgeKind::PosEdge ? ClockEvent::Edge::Pos
+                                                           : ClockEvent::Edge::Neg};
+        case ast::EdgeKind::BothEdges:
+            if (!isBit)
+                throw ConvertError("edge event requires a 1-bit signal: '" +
+                                   std::string(nv->symbol.name) + "'" + at);
+            return {*id, ClockEvent::Edge::Change};
+        case ast::EdgeKind::None: break;
+    }
+    return {*id, ClockEvent::Edge::Change};
+}
+
+void ConvertContext::setRegionEvents(std::vector<ClockEvent> events) {
+    if (auto* region = currentRegion())
+        region->events = std::move(events);
+}
+
+void ConvertContext::inheritRegionEvents() {
+    auto* region = currentRegion();
+    if (!region || !region->events.empty())
+        return;
+    if (const auto parent = regionParents_[*currentRegion_]; parent)
+        region->events = regions_[*parent].events;
+    if (region->events.empty()) {
+        throw ConvertError("concurrent assertion" + formatLocSuffix(region->location) +
+                           " needs an explicit clock in multi-clock mode");
+    }
+}
+
+ir::ExprPtr ConvertContext::registerRegionDisable(const ir::ExprPtr& cond) {
+    auto* region = currentRegion();
+    if (!region)
+        return cond;
+    auto id = ts_.addSignal({
+        .name = "__mon_disable_" + std::to_string(monCounter_++),
+        .sort = ir::Sort::boolean(),
+        .kind = ir::SignalKind::Wire,
+        .def = cond,
+        .isMonitor = true,
+    });
+    driverInfos_.resize(ts_.signals.size());
+    region->disable = ts_.ref(id);
+    return region->disable;
+}
+
+void ConvertContext::truncateProperties(size_t count) {
+    ts_.properties.resize(count);
+    for (auto& region : regions_)
+        std::erase_if(region.properties, [&](size_t idx) { return idx >= count; });
+}
+
 void ConvertContext::recordSingleClockEvent(const ast::TimingControl& timing) {
+    if (multiClock()) {
+        if (timing.kind != ast::TimingControlKind::SignalEvent) {
+            throw ConvertError("unsupported clocking event (expected a single event)" +
+                               formatLocSuffix(locString(timing.sourceRange.start())));
+        }
+        ClockEvent ev = resolveEvent(timing.as<ast::SignalEventControl>());
+        ev.sigId = resolveWireAlias(ev.sigId);
+        auto* region = currentRegion();
+        if (!region)
+            throw ConvertError("clocking event outside a clocked block or assertion" +
+                               formatLocSuffix(locString(timing.sourceRange.start())));
+        if (region->events.empty() && region->isProperty) {
+            region->events = {ev};
+            return;
+        }
+        std::vector<ClockEvent> have = region->events;
+        for (auto& h : have)
+            h.sigId = resolveWireAlias(h.sigId);
+        if (have != std::vector<ClockEvent>{ev}) {
+            throw ConvertError("assertions and sampled value functions with more than one clock "
+                               "are not supported" +
+                               formatLocSuffix(locString(timing.sourceRange.start())));
+        }
+        return;
+    }
     if (timing.kind != ast::TimingControlKind::SignalEvent) {
         throw ConvertError("unsupported clocking event (expected single posedge/negedge clock)" +
                            formatLocSuffix(locString(timing.sourceRange.start())));
@@ -453,6 +583,8 @@ void ConvertContext::recordSingleClockEvent(const ast::TimingControl& timing) {
 }
 
 void ConvertContext::recordClockUse(ir::SignalId sigId, bool isPosEdge, std::string location) {
+    if (multiClock())
+        return;
     clockUses_.push_back({sigId, isPosEdge, std::move(location)});
 }
 
@@ -512,6 +644,47 @@ void ConvertContext::finalizeInitializers() {
     }
 }
 
+void ConvertContext::applyAsyncResets() {
+    // An asynchronous reset takes effect as soon as it is asserted, so a clock edge that samples
+    // the reset as active also samples the register's reset value. Split each such register `q`
+    // into a hidden flop plus `q = reset_active ? reset_value : flop`.
+    auto dependsOn = [&](const ir::ExprPtr& root, ir::SignalId target) {
+        std::vector<ir::SignalId> work;
+        std::unordered_set<const ir::Expr*> visitedExprs;
+        std::unordered_set<ir::SignalId> seen;
+        collectExprVars(root, work, visitedExprs);
+        while (!work.empty()) {
+            ir::SignalId id = work.back();
+            work.pop_back();
+            if (id == target)
+                return true;
+            if (!seen.insert(id).second)
+                continue;
+            if (ts_.signals[id].kind == ir::SignalKind::Wire)
+                collectExprVars(ts_.signals[id].def, work, visitedExprs);
+        }
+        return false;
+    };
+
+    for (const auto& ar : asyncResets_) {
+        if (ts_.signals[ar.reg].kind != ir::SignalKind::State)
+            continue;
+        const std::string name = ts_.signals[ar.reg].name;
+        if (dependsOn(ar.active, ar.reg)) {
+            addWarning("asynchronous reset of '" + name +
+                       "' depends on the register itself; it is modelled as a synchronous reset");
+            continue;
+        }
+        auto flop = synthesizeMonitor("areg_" + name, ts_.signals[ar.reg].sort,
+                                      ts_.signals[ar.reg].init, ts_.signals[ar.reg].next);
+        auto& sig = ts_.signals[ar.reg];
+        sig.kind = ir::SignalKind::Wire;
+        sig.init = nullptr;
+        sig.next = nullptr;
+        sig.def = ir::mkIte(ar.active, ar.value, ts_.ref(flop));
+    }
+}
+
 void ConvertContext::validateClocks() const {
     if (clockUses_.empty())
         return;
@@ -525,13 +698,17 @@ void ConvertContext::validateClocks() const {
     for (const auto& use : clockUses_) {
         ir::SignalId canon = resolveCanonicalClockSignal(use.sigId);
         const auto& canonSig = ts_.signals.at(canon);
+        if (canonSig.kind == ir::SignalKind::Input && !canonSig.isTopPort) {
+            throw ConvertError("clock '" + canonSig.name + "'" + formatLocSuffix(use.location) +
+                               " is an undriven internal signal; the clock must be a top-level "
+                               "input port");
+        }
         if (canonSig.kind != ir::SignalKind::Input) {
             throw ConvertError(
                 "derived or internally driven clock '" + canonSig.name + "'" +
                 formatLocSuffix(use.location) +
                 " is not supported; FormalRNM models a single top-level synchronous clock "
-                "(event-driven triggers like @(posedge comp_out) cannot be lowered to the global "
-                "tick)");
+                "(use --multiclock for event-driven triggers like @(posedge comp_out))");
         }
 
         if (!globalClock) {
@@ -544,7 +721,8 @@ void ConvertContext::validateClocks() const {
                 "multiple clock domains or mixed clock edges are not supported: '@(" +
                 std::string(edgeName(globalPosEdge)) + " " + firstSig.name + ")'" +
                 formatLocSuffix(firstLoc) + " vs '@(" + std::string(edgeName(use.isPosEdge)) +
-                " " + canonSig.name + ")'" + formatLocSuffix(use.location));
+                " " + canonSig.name + ")'" + formatLocSuffix(use.location) +
+                "; use --multiclock to model them");
         }
     }
 }
@@ -617,9 +795,13 @@ void ConvertContext::validateCombinationalLoops() const {
 }
 
 void ConvertContext::finalizeAndValidate() {
+    finalizing_ = true;
     finalizeInitializers();
+    applyAsyncResets();
     validateClocks();
     validateCombinationalLoops();
+    if (multiClock())
+        lowerClockRegions(ts_, regions_);
 }
 
 ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
@@ -634,6 +816,31 @@ ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const 
         .isMonitor = true,
     });
     driverInfos_.resize(ts_.signals.size());
+    if (auto* region = currentRegion()) {
+        region->monitors.push_back(id);
+        if (prefix == "seq" || prefix == "win")
+            region->obligations.push_back(id);
+    } else if (multiClock() && !finalizing_) {
+        throw ConvertError("sampled value function outside a clocked block or assertion is not "
+                           "supported in multi-clock mode");
+    }
+    return id;
+}
+
+ir::SignalId ConvertContext::synthesizeUnknown(const ir::Sort& sort, const std::string& loc) {
+    auto id = ts_.addSignal({
+        .name = "__x_" + std::to_string(unknownCounter_++),
+        .sort = sort,
+        .kind = ir::SignalKind::Input,
+        .location = loc,
+    });
+    driverInfos_.resize(ts_.signals.size());
+
+    std::string msg = "X/Z literal" + formatLocSuffix(loc) +
+                      " is modelled as an arbitrary value each cycle (sound for assertions; a "
+                      "cover that depends on it may not be reachable in simulation)";
+    if (std::find(ts_.warnings.begin(), ts_.warnings.end(), msg) == ts_.warnings.end())
+        addWarning(std::move(msg));
     return id;
 }
 
@@ -658,6 +865,8 @@ std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concu
 
 void ConvertContext::addProperty(ir::Property prop) {
     ts_.properties.push_back(std::move(prop));
+    if (auto* region = currentRegion())
+        region->properties.push_back(ts_.properties.size() - 1);
 }
 
 std::optional<uint32_t> ConvertContext::findDynamicArraySize(const ast::Symbol* sym) const {

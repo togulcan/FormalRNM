@@ -31,7 +31,8 @@ target_link_libraries(verification_audit_tests PRIVATE formalrnm::frontendlib
 target_compile_definitions(verification_audit_tests PRIVATE ${FORMALRNM_TEST_DEFS})
 formalrnm_apply_warnings(verification_audit_tests)
 add_test(NAME "audit: trace replay and cross-checks"
-         COMMAND verification_audit_tests "[audit]")
+         COMMAND verification_audit_tests "[audit]~[spacer]")
+add_test(NAME "audit: spacer" COMMAND verification_audit_tests "[spacer]")
 
 if(FORMALRNM_ENABLE_TCL)
   add_subdirectory(regression)

@@ -12,7 +12,7 @@
 //   - Explicit `initial` block and variable declaration initializer (remain active even
 //     under `set_reset -none` / `--no-reset`).
 //   - Deliberately omitted register (`forgot_rst`) inside an async-reset block (caught at t=0).
-//   - Multi-tick `$past(pulse, 3)` under `disable iff (!por_b)` testing mid-trace reset recovery.
+//   - Multi-tick `$past(pulse, 3)` under `disable iff (!por_b)`: history survives mid-trace reset.
 
 typedef struct {
   real        v;
@@ -170,9 +170,11 @@ module reset_corner_cases_stress (
   p_array_lanes_bound: assert property (@(posedge clk) disable iff (!por_b)
       lane0 <= 4'd4 && lane1 <= 4'd5);
 
-  // Multi-tick `$past(pulse, 3)` requires 3 consecutive non-disabled cycles after any mid-trace
-  // `!por_b` reset pulse, so `p3 == $past(pulse, 3)` holds unboundedly even when `por_b` toggles!
+  // `$past` history survives a mid-trace `!por_b` pulse, so the 3-stage pipeline matches only
+  // when the last 3 cycles were out of reset; the unguarded form must FAIL.
   p_past3_mid_reset: assert property (@(posedge clk) disable iff (!por_b)
+      ($past(por_b, 1) && $past(por_b, 2) && $past(por_b, 3)) |-> p3 == $past(pulse, 3));
+  p_past3_across_reset_fail: assert property (@(posedge clk) disable iff (!por_b)
       p3 == $past(pulse, 3));
 
   // Explicit `initial` and var decl initializers hold even when async reset is disabled!

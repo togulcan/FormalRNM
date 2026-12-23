@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "cex_extractor.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -71,7 +73,8 @@ Counterexample CounterexampleExtractor::extract(const z3::model& model, uint32_t
 Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                                              const ir::TransitionSystem& origTs,
                                              const CoiResult& coi,
-                                             std::vector<std::string>* warnings) {
+                                             std::vector<std::string>* warnings,
+                                             uint32_t timeoutMs) {
     if (coi.removedSignalCount() == 0)
         return prunedCex;
 
@@ -79,6 +82,9 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     // with trace depth (O(depth)) instead of accumulating multi-cycle BV/LIA bridges.
     // Soundness: CoiPruner preserves every Assume and its full backward cone, so no
     // pruned signal can constrain any COI signal or assumption at later cycles.
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : kDefaultLiftTimeoutMs);
     std::string failReason;
     try {
         Counterexample lifted;
@@ -89,6 +95,11 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
         for (uint32_t t = 0; t <= prunedCex.failCycle; ++t) {
             z3::context ctx;
             z3::solver solver(ctx, z3::solver::simple{});
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            z3::params params(ctx);
+            params.set("timeout", static_cast<unsigned>(std::max<int64_t>(left.count(), 1)));
+            solver.set(params);
             Z3TsEncoder enc(origTs, ctx, "r");
 
             const auto& pRow = prunedCex.cycles[t];

@@ -39,6 +39,10 @@ public:
     /// Unrolls cycle `t` (wire defs, state init/next, optional assumptions, and aux constraints).
     void step(uint32_t t, bool constrainInit, bool includeAssumes = true);
 
+    /// Permits cycles without any input change in event-driven systems. They are skipped by
+    /// default, but consistency checks must not mistake "nothing can change" for a conflict.
+    void allowIdleCycles() { skipIdleCycles_ = false; }
+
     /// Checks satisfiability of the accumulated transition + assumption constraints.
     z3::check_result checkConsistent();
 
@@ -114,6 +118,7 @@ private:
     z3::solver solver_;
     Z3TsEncoder encoder_;
     CounterexampleExtractor extractor_;
+    bool skipIdleCycles_;
     std::vector<ir::SignalId> stateIds_;
 };
 
@@ -127,7 +132,11 @@ struct ScopedPropertyTarget {
     ScopedPropertyTarget(const ir::TransitionSystem& origTs, const ir::Property& origProp,
                          bool enableCoi);
 
-    Counterexample maybeLift(Counterexample raw, const ir::TransitionSystem& origTs) const;
+    Counterexample maybeLift(Counterexample raw, const ir::TransitionSystem& origTs,
+                             uint32_t timeoutMs) const;
 };
+
+/// Appends the report warnings that follow from one property result (vacuity, trace lifting).
+void appendResultWarnings(const PropertyResult& res, std::vector<std::string>& warnings);
 
 } // namespace formalrnm::prover

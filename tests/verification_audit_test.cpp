@@ -26,15 +26,20 @@
 #include <slang/numeric/SVInt.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <exception>
+#include <iomanip>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -43,6 +48,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -985,7 +991,8 @@ std::vector<std::filesystem::path> collectAllDesigns() {
     std::vector<std::filesystem::path> files;
     for (const auto& dir :
          {std::filesystem::path(FORMALRNM_EXAMPLES_DIR),
-          std::filesystem::path(FORMALRNM_REGRESSION_DESIGNS_DIR)}) {
+          std::filesystem::path(FORMALRNM_REGRESSION_DESIGNS_DIR),
+          std::filesystem::path(FORMALRNM_REGRESSION_DESIGNS_DIR) / "multiclock"}) {
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (entry.is_regular_file() && entry.path().extension() == ".sv")
                 files.push_back(entry.path());
@@ -993,6 +1000,13 @@ std::vector<std::filesystem::path> collectAllDesigns() {
     }
     std::sort(files.begin(), files.end());
     return files;
+}
+
+/// Designs below a `multiclock/` directory need multi-clock mode.
+ConvertOptions convertOptionsFor(const std::filesystem::path& design) {
+    ConvertOptions opts;
+    opts.multiClock = design.parent_path().filename() == "multiclock";
+    return opts;
 }
 
 const Property* findPropertyByName(const TransitionSystem& ts, const std::string& name) {
@@ -1037,23 +1051,31 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
     constexpr uint32_t kAuditDepth = 12;
     constexpr uint32_t kDeepCheckDepth = 18;
 
-    for (const auto& svPath : designs) {
-        const std::string tag = svPath.filename().string();
-        INFO("Design: " << tag);
-
+    // Solver runs dominate the runtime and are independent per design, so they run on a small
+    // worker pool; all assertions below stay on the main thread (Catch2 is not thread-safe).
+    struct DesignRun {
+        TransitionSystem ts;
+        CheckReport bmcOn, bmcOff, kindOn, kindOff;
+        std::map<std::string, CheckReport> deep; ///< Deeper BMC for each PROVEN property.
+        std::exception_ptr error;
+    };
+    std::vector<DesignRun> runs(designs.size());
+    for (size_t d = 0; d < designs.size(); ++d) {
+        INFO("Design: " << designs[d].filename().string());
         FrontendOptions fopts;
-        fopts.files = {svPath.string()};
+        fopts.files = {designs[d].string()};
         auto elab = elaborate(fopts);
         REQUIRE(elab.ok());
+        runs[d].ts = convert(*elab.design, convertOptionsFor(designs[d]));
+    }
 
-        TransitionSystem ts = convert(*elab.design);
-        TraceValidator validator(ts);
-
+    auto solve = [&](DesignRun& run) {
+        const TransitionSystem& ts = run.ts;
         CheckOptions optBmcCoi{.depth = kAuditDepth,
                                .engine = Engine::Bmc,
                                .enableCoi = true,
                                .checkVacuity = false,
-                               .jobs = 4};
+                               .jobs = 1};
         CheckOptions optBmcNoCoi{.depth = kAuditDepth,
                                  .engine = Engine::Bmc,
                                  .enableCoi = false,
@@ -1064,7 +1086,7 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
                                 .enableCoi = true,
                                 .checkVacuity = false,
                                 .simplePath = true,
-                                .jobs = 4};
+                                .jobs = 1};
         CheckOptions optKindNoCoi{.depth = kAuditDepth,
                                   .engine = Engine::KInduction,
                                   .enableCoi = false,
@@ -1072,10 +1094,45 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
                                   .simplePath = true,
                                   .jobs = 1};
 
-        CheckReport bmcOn = check(ts, optBmcCoi);
-        CheckReport bmcOff = check(ts, optBmcNoCoi);
-        CheckReport kindOn = check(ts, optKindCoi);
-        CheckReport kindOff = check(ts, optKindNoCoi);
+        run.bmcOn = check(ts, optBmcCoi);
+        run.bmcOff = check(ts, optBmcNoCoi);
+        run.kindOn = check(ts, optKindCoi);
+        run.kindOff = check(ts, optKindNoCoi);
+        for (const auto& r : run.kindOn.results) {
+            if (r.status == CheckStatus::Proven) {
+                run.deep[r.name] = check(ts, {.depth = kDeepCheckDepth,
+                                              .property = r.name,
+                                              .engine = Engine::Bmc,
+                                              .enableCoi = true,
+                                              .checkVacuity = false});
+            }
+        }
+    };
+    {
+        std::atomic<size_t> nextRun{0};
+        std::vector<std::jthread> pool;
+        const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
+        for (unsigned w = 0; w < workers; ++w) {
+            pool.emplace_back([&] {
+                for (size_t d = nextRun++; d < runs.size(); d = nextRun++) {
+                    try {
+                        solve(runs[d]);
+                    } catch (...) {
+                        runs[d].error = std::current_exception();
+                    }
+                }
+            });
+        }
+    }
+
+    for (size_t d = 0; d < designs.size(); ++d) {
+        const std::string tag = designs[d].filename().string();
+        INFO("Design: " << tag);
+        if (runs[d].error)
+            std::rethrow_exception(runs[d].error);
+        const TransitionSystem& ts = runs[d].ts;
+        TraceValidator validator(ts);
+        const auto& [tsUnused, bmcOn, bmcOff, kindOn, kindOff, deep, errUnused] = runs[d];
 
         REQUIRE(bmcOn.results.size() == bmcOff.results.size());
         REQUIRE(bmcOn.results.size() == kindOn.results.size());
@@ -1116,12 +1173,7 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
             if (rKindOn.status == CheckStatus::Proven) {
                 CHECK(rBmcOn.status == CheckStatus::Pass);
                 // Cross-check every PROVEN assertion against deeper BMC!
-                CheckOptions deepOpt{.depth = kDeepCheckDepth,
-                                     .property = rKindOn.name,
-                                     .engine = Engine::Bmc,
-                                     .enableCoi = true,
-                                     .checkVacuity = false};
-                CheckReport deepRep = check(ts, deepOpt);
+                const CheckReport& deepRep = deep.at(rKindOn.name);
                 REQUIRE(deepRep.results.size() == 1);
                 CHECK(deepRep.results[0].status == CheckStatus::Pass);
                 ++totalProvenCrossChecked;
@@ -1184,6 +1236,103 @@ TEST_CASE("Verification audit: COI invariance, BMC vs k-Induction soundness, and
               << " proven_deep_checked=" << totalProvenCrossChecked << '\n';
 }
 
+TEST_CASE("Verification audit: Spacer verdicts against deep BMC, k-Induction, and trace replay",
+          "[audit][spacer]") {
+    const auto designs = collectAllDesigns();
+
+    struct DesignRun {
+        TransitionSystem ts;
+        CheckReport spacer, kind;
+        std::map<std::string, CheckReport> deep; ///< BMC for each property proven by Spacer.
+        std::exception_ptr error;
+    };
+    std::vector<DesignRun> runs(designs.size());
+    for (size_t d = 0; d < designs.size(); ++d) {
+        FrontendOptions fopts;
+        fopts.files = {designs[d].string()};
+        auto elab = elaborate(fopts);
+        REQUIRE(elab.ok());
+        runs[d].ts = convert(*elab.design, convertOptionsFor(designs[d]));
+    }
+
+    // Spacer may time out on some properties; that weakens a verdict but never makes it wrong.
+    auto solve = [](DesignRun& run) {
+        run.spacer = check(run.ts, {.depth = 4,
+                                    .engine = Engine::Spacer,
+                                    .checkVacuity = false,
+                                    .timeoutMs = 1000});
+        run.kind = check(run.ts, {.depth = 6,
+                                  .engine = Engine::KInduction,
+                                  .checkVacuity = false,
+                                  .timeoutMs = 5000});
+        for (const auto& r : run.spacer.results) {
+            const bool closed = r.status == CheckStatus::Proven ||
+                                r.detail.find("at any depth") != std::string::npos;
+            if (closed) {
+                run.deep[r.name] = check(run.ts, {.depth = 16,
+                                                  .property = r.name,
+                                                  .checkVacuity = false,
+                                                  .timeoutMs = 5000});
+            }
+        }
+    };
+    {
+        std::atomic<size_t> nextRun{0};
+        std::vector<std::jthread> pool;
+        const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
+        for (unsigned w = 0; w < workers; ++w) {
+            pool.emplace_back([&] {
+                for (size_t d = nextRun++; d < runs.size(); d = nextRun++) {
+                    try {
+                        solve(runs[d]);
+                    } catch (...) {
+                        runs[d].error = std::current_exception();
+                    }
+                }
+            });
+        }
+    }
+
+    size_t proven = 0, deepTraces = 0, traces = 0;
+    for (size_t d = 0; d < designs.size(); ++d) {
+        if (runs[d].error)
+            std::rethrow_exception(runs[d].error);
+        const DesignRun& run = runs[d];
+        TraceValidator validator(run.ts);
+        REQUIRE(run.spacer.results.size() == run.kind.results.size());
+        for (size_t i = 0; i < run.spacer.results.size(); ++i) {
+            const auto& r = run.spacer.results[i];
+            const auto& k = run.kind.results[i];
+            INFO("Property: " << designs[d].filename().string() << "::" << r.name << " " << r.detail);
+            if (auto it = run.deep.find(r.name); it != run.deep.end()) {
+                REQUIRE(it->second.results.size() == 1);
+                CHECK(it->second.results[0].status != CheckStatus::Fail);
+                CHECK(it->second.results[0].status != CheckStatus::Covered);
+                CHECK(k.status != CheckStatus::Fail);
+                CHECK(k.status != CheckStatus::Covered);
+                ++proven;
+            }
+            if (r.status == CheckStatus::Fail || r.status == CheckStatus::Covered) {
+                CHECK(k.status != CheckStatus::Proven);
+                const Property* prop = findPropertyByName(run.ts, r.name);
+                REQUIRE(prop != nullptr);
+                REQUIRE(r.cex.has_value());
+                const auto kind = r.isCover() ? TraceValidator::TraceKind::CoverHit
+                                              : TraceValidator::TraceKind::AssertFail;
+                CHECK(validator.validate(*r.cex, *prop, kind) == "");
+                ++traces;
+                if (r.cex->failCycle >= 4)
+                    ++deepTraces;
+            }
+        }
+    }
+    CHECK(proven >= 60);
+    CHECK(traces >= 60);
+    CHECK(deepTraces >= 3);
+    std::cout << "[SPACER AUDIT SUMMARY] proven=" << proven << " traces=" << traces
+              << " beyond_bmc_depth=" << deepTraces << "\n";
+}
+
 TEST_CASE("Verification audit: global assumption consistency and vacuity sweep across all designs",
           "[audit][vacuity]") {
     auto designs = collectAllDesigns();
@@ -1213,7 +1362,7 @@ TEST_CASE("Verification audit: global assumption consistency and vacuity sweep a
         auto elab = elaborate(fopts);
         REQUIRE(elab.ok());
 
-        TransitionSystem ts = convert(*elab.design);
+        TransitionSystem ts = convert(*elab.design, convertOptionsFor(svPath));
         TraceValidator validator(ts);
 
         // Depth 18 reaches 4-bit counter wrap (cycle 16) and DAC ramp > 1 V (cycle 10).
@@ -1880,6 +2029,225 @@ TEST_CASE("Verification audit: differential expression encoder test against slan
         CHECK(r.status == CheckStatus::Pass);
     }
     CHECK(rep.allPassed());
+}
+
+/// Generates random nested SystemVerilog expressions over a fixed set of typed operands.
+/// `prefix` selects constant (`c`) or symbolic (`d`) operands, so both variants of a trial are
+/// the same text up to operand names.
+class RandomExprGen {
+public:
+    struct Operand {
+        uint32_t width;
+        bool isSigned;
+        uint64_t value;
+    };
+    static constexpr int kInts = 8;
+    static constexpr int kReals = 4;
+
+    explicit RandomExprGen(uint64_t seed) : rng_(seed) {
+        const std::vector<std::pair<uint32_t, bool>> shapes = {
+            {1, false}, {3, true}, {4, false}, {5, true}, {8, false}, {8, true}, {13, false}, {16, true}};
+        for (auto [w, s] : shapes) {
+            uint64_t mask = (uint64_t{1} << w) - 1;
+            uint64_t v = pick(4) == 0 ? (uint64_t{1} << (w - 1)) : pick(5) == 0 ? mask : rng_() & mask;
+            ints.push_back({w, s, v});
+        }
+        for (int i = 0; i < kReals; ++i)
+            reals.push_back((static_cast<int>(pick(129)) - 64) / 8.0); // exact in binary
+    }
+
+    std::string intExpr(int depth) {
+        if (depth == 0 || pick(8) == 0)
+            return leaf();
+        auto sub = [&] { return intExpr(depth - 1); };
+        switch (pick(20)) {
+            case 0: return "(" + sub() + " + " + sub() + ")";
+            case 1: return "(" + sub() + " - " + sub() + ")";
+            case 2: return "(" + sub() + " * " + sub() + ")";
+            case 3: return "(" + sub() + " / (" + sub() + " | 1'b1))";
+            case 4: return "(" + sub() + " % (" + sub() + " | 1'b1))";
+            case 5: return "(" + sub() + (pick(2) ? " & " : " ^ ") + sub() + ")";
+            case 6: return "(" + sub() + (pick(2) ? " | " : " ~^ ") + sub() + ")";
+            case 7: return "(" + sub() + (pick(2) ? " << " : " <<< ") + sub() + ")";
+            case 8: return "(" + sub() + (pick(2) ? " >> " : " >>> ") + sub() + ")";
+            case 9: return std::string(pick(2) ? "(-" : "(~") + sub() + ")";
+            case 10: case 11: {
+                static const char* const kCmp[] = {" < ", " <= ", " > ", " >= ", " == ", " != "};
+                return "(" + sub() + kCmp[pick(6)] + sub() + ")";
+            }
+            case 12: return "(" + sub() + " ? " + sub() + " : " + sub() + ")";
+            case 13: return "{" + sub() + ", " + sub() + "}";
+            case 14: return "{" + std::to_string(1 + pick(3)) + "{" + sub() + "}}";
+            case 15: return std::string(pick(2) ? "$signed(" : "$unsigned(") + sub() + ")";
+            case 16: return std::to_string(1 + pick(20)) + "'(" + sub() + ")";
+            case 17: {
+                static const char* const kRed[] = {"(&", "(|", "(^", "(!"};
+                return kRed[pick(4)] + sub() + ")";
+            }
+            case 18: return "(" + realExpr(depth - 1) + (pick(2) ? " < " : " >= ") +
+                            realExpr(depth - 1) + ")";
+            default: return "(" + sub() + (pick(2) ? " && " : " || ") + sub() + ")";
+        }
+    }
+
+    std::string realExpr(int depth) {
+        if (depth <= 0 || pick(6) == 0)
+            return "@r" + std::to_string(pick(kReals));
+        switch (pick(6)) {
+            case 0: return "(" + realExpr(depth - 1) + " + " + realExpr(depth - 1) + ")";
+            case 1: return "(" + realExpr(depth - 1) + " - " + realExpr(depth - 1) + ")";
+            case 2: return "(" + realExpr(depth - 1) + " * 0.5)";
+            case 3: return "(" + leaf() + " ? " + realExpr(depth - 1) + " : " + realExpr(depth - 1) + ")";
+            case 4: return "$itor(" + leaf() + ")";
+            default: return "(-" + realExpr(depth - 1) + ")";
+        }
+    }
+
+    size_t pick(size_t n) { return static_cast<size_t>(rng_() % n); }
+
+    std::vector<Operand> ints;
+    std::vector<double> reals;
+
+private:
+    std::string leaf() {
+        const size_t i = pick(kInts);
+        std::string name = "@i" + std::to_string(i);
+        const uint32_t w = ints[i].width;
+        if (w > 1 && pick(4) == 0) {
+            const size_t lo = pick(w);
+            const size_t hi = lo + pick(w - lo);
+            return hi == lo ? name + "[" + std::to_string(lo) + "]"
+                            : name + "[" + std::to_string(hi) + ":" + std::to_string(lo) + "]";
+        }
+        if (pick(6) == 0)
+            return std::to_string(1 + pick(12)) + (pick(2) ? "'sd1" : "'d1");
+        return name;
+    }
+
+    std::mt19937_64 rng_;
+};
+
+TEST_CASE("Verification audit: random nested expressions match slang EvalContext",
+          "[audit][oracle][differential]") {
+    // Mixed widths and signedness, context-determined sizing, casts, selects, ?:, shifts by
+    // expressions and exact-in-binary reals: the rules a single-operator test cannot reach.
+    const uint64_t seed = GENERATE(1u, 2u, 3u, 4u);
+    INFO("seed " << seed);
+    constexpr int kTrials = 60;
+    RandomExprGen gen(seed);
+
+    auto instantiate = [](std::string text, const char* prefix) {
+        for (size_t p = text.find('@'); p != std::string::npos; p = text.find('@', p))
+            text.replace(p, 1, prefix);
+        return text;
+    };
+
+    std::ostringstream ports, consts, assumes, body;
+    for (int i = 0; i < RandomExprGen::kInts; ++i) {
+        const auto& op = gen.ints[i];
+        const std::string ty = std::string("logic ") + (op.isSigned ? "signed " : "") + "[" +
+                               std::to_string(op.width - 1) + ":0] ";
+        const std::string lit = std::to_string(op.width) + (op.isSigned ? "'sd" : "'d") +
+                                std::to_string(op.value);
+        ports << (i ? ", " : "") << "input " << ty << "di" << i;
+        consts << "  localparam " << ty << "ci" << i << " = " << lit << ";\n";
+        assumes << "  always_comb assume (di" << i << " == " << lit << ");\n";
+    }
+    for (int i = 0; i < RandomExprGen::kReals; ++i) {
+        std::ostringstream lit;
+        lit << std::fixed << std::setprecision(4) << gen.reals[i];
+        ports << ", input real dr" << i;
+        consts << "  localparam real cr" << i << " = " << lit.str() << ";\n";
+        assumes << "  always_comb assume (dr" << i << " == " << lit.str() << ");\n";
+    }
+    std::vector<std::string> texts;
+    for (int t = 0; t < kTrials; ++t) {
+        // Every fourth trial assigns a real expression, exercising implicit real -> int rounding.
+        // Shallow and deep nests mixed.
+        const std::string e = t % 4 == 3 ? gen.realExpr(3) : gen.intExpr(1 + static_cast<int>(gen.pick(3)));
+        const std::string ty = std::string("logic ") + (gen.pick(2) ? "signed " : "") + "[" +
+                               std::to_string(gen.pick(20)) + ":0] ";
+        texts.push_back(e);
+        for (const char* p : {"c", "d"})
+            body << "  " << ty << p << "o" << t << "; assign " << p << "o" << t << " = "
+                 << instantiate(e, p) << ";\n";
+    }
+    AuditTempSv tmp("module rand_expr (" + ports.str() + ");\n" + consts.str() + body.str() +
+                    assumes.str() + "endmodule\n");
+    auto elab = elaborate({.files = {tmp.path.string()}});
+    if (!elab.ok())
+        FAIL("Diagnostics:\n" << elab.diagnostics);
+
+    TransitionSystem ts = convert(*elab.design);
+    slang::ast::EvalContext evalCtx(elab.design->top());
+    std::map<std::string, std::string> propText;
+
+    // Concrete input row for the Z3-free evaluator.
+    TraceCycle row;
+    row.values.resize(ts.signals.size());
+    for (int i = 0; i < RandomExprGen::kInts; ++i) {
+        const auto& op = gen.ints[i];
+        std::string bits;
+        for (uint32_t b = op.width; b-- > 0;)
+            bits += ((op.value >> b) & 1) ? '1' : '0';
+        row.values[*ts.find("di" + std::to_string(i))] = TraceValue::bv(bits);
+    }
+    for (int i = 0; i < RandomExprGen::kReals; ++i) {
+        // Operands are multiples of 1/8.
+        const std::string exact = std::to_string(static_cast<int>(gen.reals[i] * 8)) + "/8";
+        row.values[*ts.find("dr" + std::to_string(i))] = TraceValue::real(exact, gen.reals[i]);
+    }
+    TraceValidator evaluator(ts);
+
+    for (const auto& member : elab.design->top().body.members()) {
+        if (member.kind != slang::ast::SymbolKind::ContinuousAssign)
+            continue;
+        const auto& assign = member.as<slang::ast::ContinuousAssignSymbol>()
+                                 .getAssignment()
+                                 .as<slang::ast::AssignmentExpression>();
+        const std::string name(assign.left().as<slang::ast::ValueExpressionBase>().symbol.name);
+        if (name[0] != 'c')
+            continue;
+        const auto cv = assign.right().eval(evalCtx);
+        const std::string idx = name.substr(2);
+        INFO("trial " << idx << ": " << texts[std::stoul(idx)]);
+        REQUIRE(cv.isInteger());
+        if (cv.integer().hasUnknown())
+            continue;
+        std::vector<bool> bits(cv.integer().getBitWidth());
+        for (size_t i = 0; i < bits.size(); ++i)
+            bits[i] = cv.integer()[static_cast<int32_t>(i)].value == 1;
+        for (const std::string& sig : {"co" + idx, "do" + idx}) {
+            const auto id = ts.find(sig);
+            REQUIRE(id.has_value());
+            const auto concrete = evaluator.eval(ts.signals[*id].def, row);
+            REQUIRE(concrete.has_value());
+            CHECK(concrete->bits == bits);
+            ts.properties.push_back({
+                .kind = Property::Kind::Assert,
+                .name = "p_" + sig,
+                .cond = mkExpr(Op::Eq, Sort::boolean(),
+                               {ts.ref(*id), mkBV(bits, ts.signals[*id].sort.isSigned)}),
+                .enable = mkTrue(),
+            });
+            propText["p_" + sig] = texts[std::stoul(idx)];
+        }
+    }
+    CHECK(propText.size() >= 2 * kTrials * 9 / 10);
+
+    // The evaluator above checks every translation; this checks the Z3 encoding of the same IR.
+    // Deep multiply/divide nests can exceed any reasonable budget, so queries are bounded by a
+    // deterministic resource limit and only a small share may stay undecided.
+    const auto rep =
+        check(ts, {.depth = 1, .checkVacuity = false, .rlimit = 60000, .jobs = 2});
+    CHECK(rep.results.size() == propText.size());
+    size_t undecided = 0;
+    for (const auto& r : rep.results) {
+        INFO(r.name << ": " << propText.at(r.name));
+        CHECK((r.status == CheckStatus::Pass || r.status == CheckStatus::Unknown));
+        undecided += r.status == CheckStatus::Unknown;
+    }
+    CHECK(undecided * 10 <= rep.results.size());
 }
 
 TEST_CASE("Verification audit: end-to-end semantic tests for review fixes",

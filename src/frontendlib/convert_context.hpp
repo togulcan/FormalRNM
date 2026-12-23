@@ -5,6 +5,7 @@
 #include "aggregate_path.hpp"
 #include "convert.hpp"
 #include "ir.hpp"
+#include "multi_clock.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +144,21 @@ public:
         ir::ExprPtr prev_;
     };
 
+    /// RAII scope: monitors, registers and properties created inside belong to one clock region
+    /// (multi-clock mode only; a no-op otherwise).
+    class RegionScope {
+    public:
+        RegionScope(ConvertContext& ctx, bool isProperty, std::string location);
+        ~RegionScope() { ctx_.currentRegion_ = prev_; }
+
+        RegionScope(const RegionScope&) = delete;
+        RegionScope& operator=(const RegionScope&) = delete;
+
+    private:
+        ConvertContext& ctx_;
+        std::optional<size_t> prev_;
+    };
+
     explicit ConvertContext(Design& design, ConvertOptions options = {});
 
     const ConvertOptions& options() const { return options_; }
@@ -174,16 +190,30 @@ public:
                            const AggregatePath& path = {}) const;
 
     void bindWireDriver(ir::SignalId id, const ir::ExprPtr& rhs, const std::string& loc = {});
+    /// True if the wire's definition depends combinationally on its own value.
+    bool hasWireSelfLoop(ir::SignalId id) const;
     void bindWireSliceDriver(ir::SignalId id, uint32_t hi, uint32_t lo, const ir::ExprPtr& rhs,
                              const std::string& loc = {});
     void bindStateNext(ir::SignalId id, const ir::ExprPtr& val, const std::string& loc = {});
     void bindResetInit(ir::SignalId id, const ir::ExprPtr& val, const std::string& loc = {});
+    /// Records that an asynchronous reset forces register `id` to `val` while `active` holds.
+    void bindAsyncReset(ir::SignalId id, const ir::ExprPtr& active, const ir::ExprPtr& val);
     void bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bool fromVarDecl,
                           const std::string& loc = {});
 
     ir::SignalId validateClockSignalEvent(const slang::ast::SignalEventControl& ev,
                                           bool& isPosEdge) const;
     void recordSingleClockEvent(const slang::ast::TimingControl& timing);
+    bool multiClock() const { return options_.multiClock; }
+    /// Multi-clock mode: resolves one sensitivity-list entry (edge or level-sensitive).
+    ClockEvent resolveEvent(const slang::ast::SignalEventControl& ev) const;
+    void setRegionEvents(std::vector<ClockEvent> events);
+    /// Gives a concurrent assertion without its own clock the one of the enclosing block.
+    void inheritRegionEvents();
+    /// Turns `disable iff` into a signal that is observed at every tick, not sampled.
+    ir::ExprPtr registerRegionDisable(const ir::ExprPtr& cond);
+    /// Drops properties added after `count` (used when a branch is converted speculatively).
+    void truncateProperties(size_t count);
     void recordClockUse(ir::SignalId sigId, bool isPosEdge, std::string location);
 
     /// Pass 4: resolve deferred initializers independent of source order, validate
@@ -192,6 +222,9 @@ public:
 
     ir::SignalId synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
                                    const ir::ExprPtr& init, const ir::ExprPtr& next);
+
+    /// Creates a fresh `Input` modelling an unknown (X/Z) value that may differ every cycle.
+    ir::SignalId synthesizeUnknown(const ir::Sort& sort, const std::string& loc);
 
     std::string nextPropertyName(ir::Property::Kind kind, bool concurrent,
                                  const std::string& label);
@@ -245,10 +278,15 @@ private:
         std::string location;
     };
 
+    ClockRegion* currentRegion() {
+        return currentRegion_ ? &regions_[*currentRegion_] : nullptr;
+    }
+
     SignalDriverInfo& driverInfo(ir::SignalId id);
     static bool anyBitDriven(const std::vector<bool>& bits);
     ir::SignalId resolveCanonicalClockSignal(ir::SignalId id) const;
     void finalizeInitializers();
+    void applyAsyncResets();
     void validateClocks() const;
     void validateCombinationalLoops() const;
 
@@ -258,6 +296,10 @@ private:
     ir::TransitionSystem ts_;
     std::vector<SignalDriverInfo> driverInfos_;
     std::vector<ClockUse> clockUses_;
+    std::vector<AsyncReset> asyncResets_;
+    std::vector<ClockRegion> regions_;
+    std::vector<std::optional<size_t>> regionParents_;
+    std::optional<size_t> currentRegion_;
     std::unordered_map<EnvKey, ir::SignalId, EnvKeyHash> symToSig_;
     std::optional<ir::SignalId> resetSigId_;
     std::unordered_map<const slang::ast::Symbol*, uint32_t> dynArraySizes_;
@@ -267,6 +309,8 @@ private:
     std::vector<NetDriverGroup> netDrivers_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
+    uint32_t unknownCounter_ = 0;
+    bool finalizing_ = false;
     PastReqs activePastReqs_;
     ir::ExprPtr activeLValue_;
 };

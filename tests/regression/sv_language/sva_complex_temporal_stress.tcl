@@ -21,6 +21,7 @@ puts "  OK (assumes consistent & all assertions non-vacuous)"
 
 set_jobs 4
 expect_proven p_past4_req_matches 8
+expect_fail p_past4_across_reset_fail 6
 expect_proven p_past2_vin_matches 6
 expect_proven p_chained_seq_holds 8
 expect_proven p_armed_then_fired 6

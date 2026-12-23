@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,14 +18,29 @@ namespace formalrnm {
 enum class Engine : uint8_t {
     Bmc,        ///< Bounded Model Checking up to `depth` cycles.
     KInduction, ///< Unbounded k-Induction (base case + inductive step up to `depth`).
+    Spacer,     ///< BMC up to `depth`, then unbounded invariant search with Z3's Spacer (IC3/PDR).
 };
 
 inline const char* toString(Engine e) {
     switch (e) {
         case Engine::Bmc: return "bmc";
         case Engine::KInduction: return "kinduction";
+        case Engine::Spacer: return "spacer";
     }
     return "?";
+}
+
+/// Engine names for error messages.
+inline constexpr std::string_view kEngineNames = "'bmc', 'kinduction', or 'spacer'";
+
+inline std::optional<Engine> engineFromString(std::string_view s) {
+    if (s == "bmc")
+        return Engine::Bmc;
+    if (s == "kinduction" || s == "k-induction" || s == "ind")
+        return Engine::KInduction;
+    if (s == "spacer")
+        return Engine::Spacer;
+    return std::nullopt;
 }
 
 struct CheckOptions {
@@ -43,7 +59,7 @@ struct CheckOptions {
 
 enum class CheckStatus : uint8_t {
     Pass,        ///< Bounded assert: UNSAT up to `depth` (no counterexample within bound).
-    Proven,      ///< Unbounded assert: proven for ALL cycles (0..infinity) via k-induction.
+    Proven,      ///< Unbounded assert: proven for ALL cycles (0..infinity) by an unbounded engine.
     Fail,        ///< Assert SAT: counterexample found at `failCycle`.
     Covered,     ///< Cover SAT: witness trace found at `failCycle`.
     Unreachable, ///< Cover UNSAT: never reached within `depth`.

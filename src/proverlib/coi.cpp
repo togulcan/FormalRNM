@@ -80,6 +80,7 @@ CoiResult CoiPruner::buildResult(const std::vector<const ir::Property*>& keptPro
     // Build compact pruned TransitionSystem.
     result.pruned.top = ts_.top;
     result.pruned.warnings = ts_.warnings;
+    result.pruned.eventDriven = ts_.eventDriven;
 
     for (ir::SignalId origId = 0; origId < ts_.signals.size(); ++origId) {
         if (!live[origId])

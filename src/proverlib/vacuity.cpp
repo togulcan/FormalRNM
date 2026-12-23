@@ -72,17 +72,26 @@ bool VacuityChecker::hasCombinationalOrInitCycle(const ir::TransitionSystem& ts)
 }
 
 std::optional<uint32_t> VacuityChecker::checkTransitionRelation(uint32_t depth, uint32_t timeoutMs,
-                                                                uint64_t rlimit) const {
+                                                                uint64_t rlimit,
+                                                                std::string* inconclusive) const {
     if (depth == 0 || !hasCombinationalOrInitCycle(ts_))
         return std::nullopt;
 
     prover::UnrollingSession session(ts_, timeoutMs, rlimit, "tr");
+    session.allowIdleCycles();
     const uint32_t effectiveDepth = session.effectiveDepth(depth);
 
     for (uint32_t t = 0; t < effectiveDepth; ++t) {
         session.step(t, /*constrainInit=*/true, /*includeAssumes=*/false);
-        if (session.checkConsistent() == z3::unsat)
+        const auto res = session.checkConsistent();
+        if (res == z3::unsat)
             return t;
+        if (res == z3::unknown && inconclusive && inconclusive->empty()) {
+            *inconclusive = "could not confirm that the transition relation is satisfiable at "
+                            "cycle " +
+                            std::to_string(t) +
+                            " (solver returned unknown); passing results may be vacuous";
+        }
     }
     return std::nullopt;
 }
@@ -101,6 +110,7 @@ std::optional<uint32_t> VacuityChecker::checkAssumptions(uint32_t depth, bool en
     }
 
     prover::UnrollingSession session(*workTs, timeoutMs, rlimit, "a");
+    session.allowIdleCycles();
     const uint32_t effectiveDepth = session.effectiveDepth(depth);
 
     for (uint32_t t = 0; t < effectiveDepth; ++t) {
@@ -132,7 +142,12 @@ VacuityReport VacuityChecker::check(const CheckOptions& options) const {
         return report;
     }
 
-    if (auto trConflict = checkTransitionRelation(options.depth)) {
+    std::string trInconclusive;
+    const auto trConflict = checkTransitionRelation(options.depth, options.timeoutMs,
+                                                    options.rlimit, &trInconclusive);
+    if (!trInconclusive.empty())
+        report.warnings.push_back(trInconclusive);
+    if (trConflict) {
         report.transitionRelationConsistent = false;
         report.trConflictCycle = *trConflict;
         std::string msg = "transition relation is unsatisfiable at cycle " +
@@ -183,7 +198,7 @@ VacuityReport VacuityChecker::check(const CheckOptions& options) const {
                     pv.triggerUnknown = false;
                     pv.detail.clear();
                     pv.firstTriggerCycle = t;
-                    pv.witness = target.maybeLift(std::move(*chk.trace), ts_);
+                    pv.witness = target.maybeLift(std::move(*chk.trace), ts_, options.timeoutMs);
                     break;
                 }
                 if (chk.status == z3::unknown) {

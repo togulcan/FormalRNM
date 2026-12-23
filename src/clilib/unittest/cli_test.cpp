@@ -346,7 +346,7 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         std::vector<const char*> args{
             "formalrnm", "check", FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv",
             "--timeout", "3000", "--rlimit", "50000", "--jobs", "4", "--no-simple-path",
-            "--max-loop-iterations", "512", "--max-inline-depth", "24"};
+            "--max-loop-iterations", "512", "--max-inline-depth", "24", "--multiclock"};
         auto cmd = CliParser().parse(static_cast<int>(args.size()), args.data());
         CHECK(cmd.job.check.timeoutMs == 3000);
         CHECK(cmd.job.check.rlimit == 50000);
@@ -354,6 +354,7 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         CHECK(cmd.job.check.simplePath == false);
         CHECK(cmd.job.convert.maxLoopIterations == 512);
         CHECK(cmd.job.convert.maxInlineDepth == 24);
+        CHECK(cmd.job.convert.multiClock);
 
         // Elaborate rejects prover/conversion-limit flags.
         std::vector<const char*> badElab{"formalrnm", "elaborate",

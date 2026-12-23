@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <vector>
 
 namespace formalrnm::frontend {
@@ -614,14 +615,23 @@ void SymbolConverter::convertCombinationalBlock(const ast::Statement& body,
                                                 const std::string& loc) {
     ConvertContext::Env blockingEnv;
     ConvertContext::Env dummyNba;
+    stmtConverter_.clearHeldSignals();
     stmtConverter_.convert(body, blockingEnv, dummyNba, ir::mkTrue(), /*isSequential=*/false);
     if (!dummyNba.empty()) {
         throw ConvertError(
             "non-blocking assignment (<=) is not supported inside a combinational block");
     }
     for (const auto& [key, val] : blockingEnv) {
-        if (auto id = ctx_.findSignal(key))
-            ctx_.bindWireDriver(*id, val, loc);
+        auto id = ctx_.findSignal(key);
+        if (!id)
+            continue;
+        ctx_.bindWireDriver(*id, val, loc);
+        if (stmtConverter_.wasHeld(*id) && ctx_.hasWireSelfLoop(*id)) {
+            throw ConvertError("latch inferred for '" + ts().signals[*id].name + "'" +
+                               (loc.empty() ? std::string{} : (" at " + loc)) +
+                               ": not assigned on all paths of the combinational block (assign a "
+                               "default value first, or add the missing else/default branch)");
+        }
     }
 }
 
@@ -662,6 +672,11 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
             (loc.empty() ? std::string{} : (" at " + loc)));
     }
 
+    if (ctx_.multiClock()) {
+        convertEventBlock(*inner, events, loc);
+        return;
+    }
+
     if (events.empty() || events.size() > 2) {
         throw ConvertError(
             "sensitivity lists must contain one clock edge or one clock edge plus one async reset "
@@ -683,6 +698,7 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
 
     const ast::Statement* structuralAsyncBranch = nullptr;
     ParsedEvent clockEv = parsed[0];
+    std::optional<ParsedEvent> asyncResetEv;
 
     if (parsed.size() == 2) {
         ir::SignalId canon0 = ctx_.resolveWireAlias(parsed[0].sigId);
@@ -697,9 +713,11 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
 
         if (br1 && !br0) {
             clockEv = parsed[0];
+            asyncResetEv = parsed[1];
             structuralAsyncBranch = br1;
         } else if (br0 && !br1) {
             clockEv = parsed[1];
+            asyncResetEv = parsed[0];
             structuralAsyncBranch = br0;
         } else if (ctx_.resetSignal() &&
                    ((canon0 == *ctx_.resetSignal()) != (canon1 == *ctx_.resetSignal()))) {
@@ -716,22 +734,6 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
     ctx_.recordClockUse(clockEv.sigId, clockEv.isPosEdge,
                         ctx_.locString(timed.timing.sourceRange.start()));
 
-    // Helper: merge blocking and NBA updates to module-level signals (IEEE 1800: NBA overrides
-    // blocking at end of clock tick; local block variables have no SignalId and are skipped).
-    auto collectModuleUpdates = [&](const ConvertContext::Env& blockEnv,
-                                    const ConvertContext::Env& nbaEnv, auto&& bindFn) {
-        for (const auto& [key, val] : nbaEnv) {
-            if (auto id = ctx_.findSignal(key))
-                bindFn(*id, val);
-        }
-        for (const auto& [key, val] : blockEnv) {
-            if (nbaEnv.contains(key))
-                continue;
-            if (auto id = ctx_.findSignal(key))
-                bindFn(*id, val);
-        }
-    };
-
     // Extract `State::init`:
     //   1. Explicit `ConvertOptions::reset`: match ONLY that signal and polarity (sync or async).
     //   2. Default (`autoAsyncReset == true`, no explicit override): match unambiguous structural
@@ -746,21 +748,103 @@ void SymbolConverter::convertSequentialBlock(const ast::Statement& body, bool in
     }
 
     if (rstBranch) {
-        ConvertContext::Env rstBlock;
-        ConvertContext::Env rstNba;
-        stmtConverter_.convert(*rstBranch, rstBlock, rstNba, ir::mkTrue(), /*isSequential=*/true);
-        collectModuleUpdates(rstBlock, rstNba, [&](ir::SignalId id, const ir::ExprPtr& val) {
+        convertBranchUpdates(*rstBranch, [&](ir::SignalId id, const ir::ExprPtr& val) {
             ctx_.bindResetInit(id, val, loc);
         });
     }
+    if (structuralAsyncBranch) {
+        ir::ExprPtr rst = TypeConverter::toBool(ts().ref(asyncResetEv->sigId));
+        ir::ExprPtr active = asyncResetEv->isPosEdge ? rst : ir::mkNot(rst);
+        convertBranchUpdates(*structuralAsyncBranch, [&](ir::SignalId id, const ir::ExprPtr& val) {
+            ctx_.bindAsyncReset(id, active, val);
+        });
+    }
 
-    // Symbolically convert the full sequential body for next-state functions.
+    convertClockedBody(*inner, loc);
+}
+
+void SymbolConverter::forEachModuleUpdate(const ConvertContext::Env& blockEnv,
+                                          const ConvertContext::Env& nbaEnv,
+                                          const UpdateFn& bindFn) {
+    // IEEE 1800: NBA overrides blocking at the end of the clock tick; local block variables
+    // have no SignalId and are skipped.
+    for (const auto& [key, val] : nbaEnv) {
+        if (auto id = ctx_.findSignal(key))
+            bindFn(*id, val);
+    }
+    for (const auto& [key, val] : blockEnv) {
+        if (nbaEnv.contains(key))
+            continue;
+        if (auto id = ctx_.findSignal(key))
+            bindFn(*id, val);
+    }
+}
+
+void SymbolConverter::convertBranchUpdates(const ast::Statement& branch, const UpdateFn& bindFn) {
+    // Properties inside the branch are dropped here because the full body conversion registers
+    // them with the proper path condition.
+    const size_t numProps = ts().properties.size();
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
-    stmtConverter_.convert(*inner, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
-    collectModuleUpdates(blockingEnv, nbaEnv, [&](ir::SignalId id, const ir::ExprPtr& val) {
+    stmtConverter_.convert(branch, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
+    ctx_.truncateProperties(numProps);
+    forEachModuleUpdate(blockingEnv, nbaEnv, bindFn);
+}
+
+void SymbolConverter::convertClockedBody(const ast::Statement& body, const std::string& loc) {
+    ConvertContext::Env blockingEnv;
+    ConvertContext::Env nbaEnv;
+    stmtConverter_.convert(body, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
+    forEachModuleUpdate(blockingEnv, nbaEnv, [&](ir::SignalId id, const ir::ExprPtr& val) {
         ctx_.bindStateNext(id, val, loc);
     });
+}
+
+void SymbolConverter::convertEventBlock(const ast::Statement& body,
+                                        const std::vector<const ast::SignalEventControl*>& events,
+                                        const std::string& loc) {
+    ConvertContext::RegionScope region(ctx_, /*isProperty=*/false, loc);
+    std::vector<ClockEvent> resolved;
+    resolved.reserve(events.size());
+    for (const auto* ev : events)
+        resolved.push_back(ctx_.resolveEvent(*ev));
+
+    // Reset edges are ordinary events. A reset branch additionally supplies initial values, under
+    // the same rules as in single-clock mode, and the values held during an asynchronous reset.
+    const ast::Statement* asyncBranch = nullptr;
+    ClockEvent asyncEv;
+    if (resolved.size() >= 2) {
+        for (const auto& ev : resolved) {
+            if (ev.edge == ClockEvent::Edge::Change)
+                continue;
+            asyncBranch = findResetBranch(body, ctx_.resolveWireAlias(ev.sigId),
+                                          ev.edge == ClockEvent::Edge::Neg);
+            if (asyncBranch) {
+                asyncEv = ev;
+                break;
+            }
+        }
+    }
+    const ast::Statement* rstBranch = nullptr;
+    if (ctx_.resetSignal())
+        rstBranch = findResetBranch(body, *ctx_.resetSignal(), ctx_.resetActiveLow());
+    else if (ctx_.options().autoAsyncReset)
+        rstBranch = asyncBranch;
+    ctx_.setRegionEvents(std::move(resolved));
+
+    if (rstBranch) {
+        convertBranchUpdates(*rstBranch, [&](ir::SignalId id, const ir::ExprPtr& val) {
+            ctx_.bindResetInit(id, val, loc);
+        });
+    }
+    if (asyncBranch) {
+        const ir::ExprPtr rst = TypeConverter::toBool(ts().ref(asyncEv.sigId));
+        const ir::ExprPtr active = asyncEv.edge == ClockEvent::Edge::Pos ? rst : ir::mkNot(rst);
+        convertBranchUpdates(*asyncBranch, [&](ir::SignalId id, const ir::ExprPtr& val) {
+            ctx_.bindAsyncReset(id, active, val);
+        });
+    }
+    convertClockedBody(body, loc);
 }
 
 void SymbolConverter::convertInitialBlock(const ast::Statement& body, const std::string& loc) {

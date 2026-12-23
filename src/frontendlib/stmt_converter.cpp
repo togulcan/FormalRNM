@@ -60,6 +60,11 @@ void StmtConverter::writeTarget(const ast::Expression& lhs, const ir::ExprPtr& r
         return;
     }
 
+    if (!targetEnv.contains(key) && !blockingEnv.contains(key)) {
+        // Partial write: the remaining bits hold their old value.
+        if (auto id = ctx_.findSignal(key))
+            heldSignals_.insert(*id);
+    }
     ir::ExprPtr cur = targetEnv.contains(key) ? targetEnv[key]
                                               : ctx_.readSymbol(*rp.root, blockingEnv,
                                                                 rp.unpackedPath);
@@ -127,8 +132,10 @@ void StmtConverter::mergeEnvs(const ir::ExprPtr& cond, const ConvertContext::Env
                 return it->second;
             if (auto it = fallback.find(key); it != fallback.end())
                 return it->second;
-            if (auto id = ctx_.findSignal(key))
+            if (auto id = ctx_.findSignal(key)) {
+                heldSignals_.insert(*id); // unassigned on this path: holds its old value
                 return ts().ref(*id);
+            }
             return nullptr;
         };
 
@@ -558,9 +565,12 @@ void StmtConverter::convertConditional(const ast::ConditionalStatement& cs,
 void StmtConverter::convertCase(const ast::CaseStatement& cs, ConvertContext::Env& blockingEnv,
                                 ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond,
                                 bool isSequential, ReturnState* retState) {
-    if (cs.condition != ast::CaseStatementCondition::Normal) {
-        throw ConvertError("casez/casex/case-inside statements are not supported in 2-state "
-                           "FormalRNM IR");
+    WildcardMode mode = WildcardMode::None;
+    switch (cs.condition) {
+        case ast::CaseStatementCondition::Normal: break;
+        case ast::CaseStatementCondition::WildcardJustZ: mode = WildcardMode::ZOnly; break;
+        case ast::CaseStatementCondition::WildcardXOrZ:
+        case ast::CaseStatementCondition::Inside: mode = WildcardMode::XAndZ; break;
     }
     ir::ExprPtr sel = exprConverter_.convert(cs.expr, blockingEnv);
 
@@ -568,9 +578,7 @@ void StmtConverter::convertCase(const ast::CaseStatement& cs, ConvertContext::En
     for (const auto& grp : cs.items) {
         ir::ExprPtr match = ir::mkFalse();
         for (const auto* itemExpr : grp.expressions) {
-            ir::ExprPtr iv =
-                TypeConverter::coerceSort(exprConverter_.convert(*itemExpr, blockingEnv), sel->sort);
-            match = ir::mkOr(match, ir::mkExpr(ir::Op::Eq, ir::Sort::boolean(), {sel, iv}));
+            match = ir::mkOr(match, exprConverter_.matchItem(sel, *itemExpr, mode, blockingEnv));
         }
         branches.push_back({match, grp.stmt});
     }

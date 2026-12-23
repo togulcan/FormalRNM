@@ -318,6 +318,7 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
             "simple_path",
             "max_loop_iterations",
             "max_inline_depth",
+            "multiclock",
         ):
             self.assertIn(expected, opt_names)
 
@@ -348,6 +349,9 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         s = fr.Session()
         s.apply_job(job)
         self.assertEqual(s.get_option("jobs"), "2")
+        self.assertFalse(s.multiclock)
+        self.assertTrue(s.set_multiclock(True).multiclock)
+        s.set_multiclock(False)
         s.set_option("jobs", 4).set_simple_path(True).set_timeout(0).set_rlimit(1)
         self.assertEqual(s.jobs, 4)
         self.assertTrue(s.simple_path)
@@ -367,11 +371,11 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         s = fr.Session().read(sv).set_top("reset_corner_cases_stress")
         self.assertTrue(s.elaborate(), msg=s.diagnostics)
 
-        # 1. Default auto-async reset: parallel jobs=4 matches serial jobs=1 across all 12 props.
+        # 1. Default auto-async reset: parallel jobs=4 matches serial jobs=1 across all 13 props.
         rep1 = s.set_engine(fr.Engine.KINDUCTION).set_depth(6).set_jobs(1).prove()
         rep4 = s.set_jobs(4).prove()
-        self.assertEqual(len(rep1), 12)
-        self.assertEqual(len(rep4), 12)
+        self.assertEqual(len(rep1), 13)
+        self.assertEqual(len(rep4), 13)
         for r1, r4 in zip(rep1.results, rep4.results):
             self.assertEqual(r1.name, r4.name)
             self.assertEqual(r1.status, r4.status)

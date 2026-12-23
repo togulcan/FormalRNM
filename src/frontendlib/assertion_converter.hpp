@@ -48,8 +48,7 @@ private:
                                      const ir::ExprPtr& initialSeed = nullptr);
     ir::ExprPtr convertAssertionBool(const slang::ast::AssertionExpr& ae,
                                      ConvertContext::PastReqs& pastReqs);
-    ir::ExprPtr getOrCreateHasPast(const ir::ExprPtr& disableCond,
-                                   const ConvertContext::PastReqs& reqs);
+    ir::ExprPtr getOrCreateHasPast(const ConvertContext::PastReqs& reqs);
     const slang::ast::AssertionExpr& unwrapSequenceParens(const slang::ast::AssertionExpr& ae);
 
     ExprConverter& exprConverter_;

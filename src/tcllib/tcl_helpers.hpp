@@ -57,12 +57,10 @@ inline uint32_t parsePositiveUint(std::string_view s, const char* what) {
 }
 
 inline Engine parseEngineName(std::string_view s) {
-    if (s == "bmc")
-        return Engine::Bmc;
-    if (s == "kinduction" || s == "k-induction" || s == "ind")
-        return Engine::KInduction;
+    if (auto engine = engineFromString(s))
+        return *engine;
     throw std::runtime_error("unknown engine '" + std::string(s) +
-                             "' (expected 'bmc' or 'kinduction')");
+                             "' (expected " + std::string(kEngineNames) + ")");
 }
 
 inline const char* stateToString(Session::State st) {

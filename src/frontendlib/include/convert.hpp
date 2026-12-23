@@ -3,13 +3,14 @@
 // Conversion: slang elaborated AST -> formalrnm::ir::TransitionSystem.
 //
 // Supported synthesizable subset:
-//   * Single global clock (posedge or negedge), 2-state bit-vectors (X/Z literals
-//     rejected) and exact rational `real`
+//   * Single global clock (posedge or negedge), or any clocks and events with
+//     `ConvertOptions::multiClock`; 2-state bit-vectors (X/Z literals become arbitrary values)
+//     and exact rational `real`
 //   * Module hierarchy (flattened), ports, generate-if/for blocks, user-defined nettypes
 //   * `assign`, `always_comb`, `always @*`, single-global-clock `always_ff` / `always @(edge clk)`
 //     (structural async-reset auto-inference or explicit `ConvertOptions::reset`; blocking +
 //     nonblocking updates supported), `initial` and module-level variable initializers
-//   * if/else, normal case, static loops (configurable cap), user functions (configurable depth),
+//   * if/else, case/casez/casex/case inside, static loops (configurable cap), user functions (configurable depth),
 //     bit/part selects, packed/unpacked structs & arrays
 //   * $itor, $rtoi, $signed, $unsigned, $past (including gating), $rose/$fell/$stable/$changed
 //   * Immediate & concurrent `assert`/`assume`/`restrict`/`cover` properties with clocking,
@@ -57,6 +58,12 @@ struct ConvertOptions {
     /// signal-name heuristics. Set to false (`--no-reset` / `set_reset -none`) to
     /// leave all registers without `initial` blocks unconstrained at cycle 0.
     bool autoAsyncReset = true;
+
+    /// When true, clocks are ordinary signals and one tick is one simulation time slot instead
+    /// of one cycle of a single global clock. Enables multiple clocks, both edges, derived
+    /// clocks (`@(posedge comp_out)`) and level-sensitive events (`@(vin)`). A clock period
+    /// then takes at least two ticks. See docs/SEMANTICS.md.
+    bool multiClock = false;
 
     /// Maximum static unroll iterations for `for`, `foreach`, and `repeat` loops.
     uint32_t maxLoopIterations = 256;

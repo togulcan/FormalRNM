@@ -44,12 +44,10 @@ uint64_t parseUint64Value(std::string_view s, std::string_view name) {
 }
 
 Engine parseEngineValue(std::string_view s) {
-    if (s == "bmc")
-        return Engine::Bmc;
-    if (s == "kinduction" || s == "k-induction" || s == "ind")
-        return Engine::KInduction;
+    if (auto engine = engineFromString(s))
+        return *engine;
     throw std::invalid_argument("unknown engine '" + std::string(s) +
-                                "' (expected 'bmc' or 'kinduction')");
+                                "' (expected " + std::string(kEngineNames) + ")");
 }
 
 std::string boolStr(bool b) { return b ? "1" : "0"; }
@@ -75,7 +73,7 @@ const std::vector<SessionOptionSpec>& sessionOptionSpecs() {
             .name = "engine",
             .tclCommand = "set_engine",
             .tclAlias = "",
-            .valueSyntax = "<bmc|kinduction>",
+            .valueSyntax = "<bmc|kinduction|spacer>",
             .description = "Select verification engine",
             .kind = OptionValueKind::Engine,
             .get = [](const Session& s) { return std::string(toString(s.checkOptions().engine)); },
@@ -191,6 +189,19 @@ const std::vector<SessionOptionSpec>& sessionOptionSpecs() {
             .set =
                 [](Session& s, std::string_view v) {
                     s.setAutoAsyncReset(parseBoolValue(v, "auto_async_reset"));
+                },
+        },
+        {
+            .name = "multiclock",
+            .tclCommand = "set_multiclock",
+            .tclAlias = "",
+            .valueSyntax = "<bool>",
+            .description = "Model clocks as signals: multiple/derived clocks and @(sig) events",
+            .kind = OptionValueKind::Bool,
+            .get = [](const Session& s) { return boolStr(s.convertOptions().multiClock); },
+            .set =
+                [](Session& s, std::string_view v) {
+                    s.setMultiClock(parseBoolValue(v, "multiclock"));
                 },
         },
         {

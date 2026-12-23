@@ -8,7 +8,7 @@ Each library under `src/` owns its `include/` headers and `unittest/` suite:
 | :--- | :--- | :--- |
 | `irlib` | STL only | Mixed-domain `TransitionSystem` IR (`BitVec` + exact rational `Real`) |
 | `frontendlib` | `irlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST conversion |
-| `proverlib` | `irlib`, `Z3` | Z3 BMC & k-Induction engines, COI pruning, vacuity checks, reporting & VCD writer |
+| `proverlib` | `irlib`, `Z3` | Z3 BMC, k-Induction & Spacer engines, COI pruning, vacuity checks, reporting & VCD writer |
 | `sessionlib` | `frontendlib`, `proverlib`, `tomlplusplus` | Stateful `Session` lifecycle & TOML job loader |
 | `tcllib` | `sessionlib`, `libtcl` | Embedded Tcl interpreter & interactive REPL |
 | `clilib` | `sessionlib`, `tcllib` | CLI argument parser & subcommand dispatcher |
@@ -98,6 +98,20 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "sar_adc_1lsb_proof"
 ./build/RelWithDebInfo/src/formalrnm tests/regression/arithmetic/sar_adc_1lsb_proof.tcl
 ```
 
+### Co-Simulation Against Icarus Verilog
+`tests/cosim/cosim.py` simulates each design in Icarus with random stimulus, then has FormalRNM prove that the same inputs give the same outputs. CMake registers it as `cosim: icarus` if `iverilog` and `vvp` are found at configure time and the Python bindings are enabled.
+
+```bash
+ctest --preset conan-relwithdebinfo --output-on-failure -L cosim
+
+# One design with more seeds; --keep saves the generated testbench and wrapper
+PYTHONPATH=build/RelWithDebInfo/python python3 tests/cosim/cosim.py \
+  --formalrnm build/RelWithDebInfo/src/formalrnm --multiclock --seeds 10 --keep /tmp/cosim \
+  tests/cosim/multi_clock/ripple_divider.sv
+```
+
+With an ASan build, run it through CTest, which preloads the sanitizer runtime.
+
 ### Direct Catch2 Binaries (Fast TDD Loop)
 Run individual test executables with Catch2 tag or name filters:
 
@@ -118,8 +132,9 @@ Run individual test executables with Catch2 tag or name filters:
 ## Adding New Tests
 
 - **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
+- **Co-simulation design:** Add a module to `tests/cosim/single_clock/` or `tests/cosim/multi_clock/`. Use scalar or packed ports, name clocks `clk` or `clk_a`/`clk_b`, and name resets `rst`, `rst_n`, `rst_a_n`, or similar.
 - **Tcl regression test:**
-  1. Place any new SV-RNM design under `tests/regression/designs/<name>.sv`.
+  1. Place any new SV-RNM design under `tests/regression/designs/<name>.sv` (or `designs/multiclock/` if it needs `--multiclock`). Put assertions under `` `ifdef FORMAL ``. The audit and co-simulation tests pick up new designs automatically; list a design in `tests/cosim/skip.txt`, with the reason, if Icarus cannot run it.
   2. Create `tests/regression/<category>/<name>.tcl` under one of the category folders (`frontend`, `arithmetic`, `analog_ams`, `prover`, `cover_vacuity`, `sv_language`) sourcing `../common.tcl`:
      ```tcl
      source [file join [file dirname [info script]] .. common.tcl]

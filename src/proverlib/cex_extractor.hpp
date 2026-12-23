@@ -26,11 +26,14 @@ public:
 
     /// Lifts a counterexample extracted from a COI-pruned TransitionSystem back
     /// into the full original signal space so pruned wires/states remain consistent.
-    /// If reconstruction fails and falls back to zero-filling, appends a diagnostic
-    /// warning to `warnings` (when non-null).
+    /// Reconstruction is cosmetic, so it is bounded: `timeoutMs` in total, or
+    /// `kDefaultLiftTimeoutMs` when 0. If it fails, pruned signals are marked unknown and a
+    /// diagnostic warning is appended to `warnings` (when non-null).
+    static constexpr uint32_t kDefaultLiftTimeoutMs = 10000;
     static Counterexample lift(const Counterexample& prunedCex,
                                const ir::TransitionSystem& origTs, const CoiResult& coi,
-                               std::vector<std::string>* warnings = nullptr);
+                               std::vector<std::string>* warnings = nullptr,
+                               uint32_t timeoutMs = 0);
 
 private:
     Z3TsEncoder& encoder_;

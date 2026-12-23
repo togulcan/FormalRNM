@@ -15,6 +15,7 @@ expect_proven p_arst_cnt_bound 6
 expect_proven p_struct_rail_bound 6
 expect_proven p_array_lanes_bound 6
 expect_proven p_past3_mid_reset 8
+expect_fail p_past3_across_reset_fail 6
 expect_proven p_initial_blk_bound 6
 expect_proven p_var_init_bound 6
 
@@ -57,5 +58,6 @@ clear_reset
 expect_proven p_hier_cnt_bound 6
 expect_proven p_arst_cnt_bound 6
 expect_proven p_past3_mid_reset 8
+expect_fail p_past3_across_reset_fail 6
 
 regression_done

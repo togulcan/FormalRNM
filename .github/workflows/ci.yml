@@ -22,6 +22,9 @@ jobs:
       - name: Install Conan & Ninja
         run: pip install --upgrade "conan>=2.0" ninja
 
+      - name: Install Icarus Verilog (co-simulation tests)
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+
       - name: Cache Conan packages
         uses: actions/cache@v4
         with:
@@ -63,6 +66,9 @@ jobs:
 
       - name: Install Conan & Ninja
         run: pip install --upgrade "conan>=2.0" ninja
+
+      - name: Install Icarus Verilog (co-simulation tests)
+        run: sudo apt-get update && sudo apt-get install -y iverilog
 
       - name: Cache Conan packages
         uses: actions/cache@v4

@@ -19,6 +19,9 @@ struct TransitionSystem {
     std::vector<Signal> signals;
     std::vector<Property> properties;
     std::vector<std::string> warnings;
+    // Multi-clock mode: state changes only in reaction to input changes, so a cycle in which no
+    // input changes is redundant and engines may skip it.
+    bool eventDriven = false;
 
     SignalId addSignal(Signal s);
     std::optional<SignalId> find(const std::string& name) const;

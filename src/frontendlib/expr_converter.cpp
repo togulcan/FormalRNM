@@ -534,6 +534,31 @@ ir::ExprPtr specializeExpr(const ir::TransitionSystem& ts, const ir::ExprPtr& e,
     return rebuilt;
 }
 
+/// Converts an operand to the type its expression context imposes on it. IEEE 1800 §11.8.2: the
+/// operand takes the context's signedness first, so it is sign-extended only if the *context* is
+/// signed (`u16 >= s8` zero-extends `s8`). An assignment or cast (`coerceSort`) instead extends
+/// by the operand's own signedness.
+ir::ExprPtr propagateSort(const ir::ExprPtr& e, const ir::Sort& target) {
+    if (!e->sort.isBV() || !target.isBV() || e->sort.isSigned == target.isSigned)
+        return TypeConverter::coerceSort(e, target);
+    return TypeConverter::coerceSort(
+        TypeConverter::coerceSort(e, ir::Sort::bv(e->sort.width, target.isSigned)), target);
+}
+
+/// Sets a flag for the lifetime of the scope and restores the previous value.
+class ScopedFlag {
+public:
+    ScopedFlag(bool& flag, bool value) : flag_(flag), prev_(flag) { flag_ = value; }
+    ~ScopedFlag() { flag_ = prev_; }
+
+    ScopedFlag(const ScopedFlag&) = delete;
+    ScopedFlag& operator=(const ScopedFlag&) = delete;
+
+private:
+    bool& flag_;
+    bool prev_;
+};
+
 } // namespace
 
 ExprConverter::ExprConverter(ConvertContext& ctx) : AstConverterBase(ctx) {}
@@ -589,8 +614,8 @@ ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::Exp
         bool isSigned = rawL->sort.isSigned && rawR->sort.isSigned;
         commonSort = ir::Sort::bv(w, isSigned);
     }
-    ir::ExprPtr l = TypeConverter::coerceSort(rawL, commonSort);
-    ir::ExprPtr r = TypeConverter::coerceSort(rawR, commonSort);
+    ir::ExprPtr l = propagateSort(rawL, commonSort);
+    ir::ExprPtr r = propagateSort(rawR, commonSort);
 
     if (commonSort.isReal()) {
         switch (op) {
@@ -646,10 +671,10 @@ ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::Exp
 ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertContext::Env& env) {
     switch (expr.kind) {
         case ast::ExpressionKind::IntegerLiteral:
-            return TypeConverter::svIntToIr(expr.as<ast::IntegerLiteral>().getValue());
+            return convertInteger(expr.as<ast::IntegerLiteral>().getValue(), expr);
 
         case ast::ExpressionKind::UnbasedUnsizedIntegerLiteral:
-            return TypeConverter::svIntToIr(expr.as<ast::UnbasedUnsizedIntegerLiteral>().getValue());
+            return convertInteger(expr.as<ast::UnbasedUnsizedIntegerLiteral>().getValue(), expr);
 
         case ast::ExpressionKind::RealLiteral:
             return ir::mkReal(
@@ -664,7 +689,10 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
             auto targetSort = TypeConverter::typeToSort(*conv.type);
             if (!targetSort)
                 throw ConvertError("unsupported conversion target type");
-            return TypeConverter::coerceSort(convert(conv.operand(), env), *targetSort);
+            ir::ExprPtr operand = convert(conv.operand(), env);
+            if (conv.conversionKind == ast::ConversionKind::Propagated)
+                return propagateSort(operand, *targetSort);
+            return TypeConverter::coerceSort(operand, *targetSort);
         }
 
         case ast::ExpressionKind::UnaryOp:
@@ -672,6 +700,16 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
 
         case ast::ExpressionKind::BinaryOp: {
             const auto& b = expr.as<ast::BinaryExpression>();
+            if (b.op == ast::BinaryOperator::WildcardEquality ||
+                b.op == ast::BinaryOperator::WildcardInequality) {
+                ir::ExprPtr match =
+                    matchItem(convert(b.left(), env), b.right(), WildcardMode::XAndZ, env);
+                return b.op == ast::BinaryOperator::WildcardEquality ? match : ir::mkNot(match);
+            }
+            // `===` / `!==` observe X/Z bits directly, so X must not become an arbitrary value.
+            const bool observesX = b.op == ast::BinaryOperator::CaseEquality ||
+                                   b.op == ast::BinaryOperator::CaseInequality;
+            ScopedFlag rejectScope(rejectUnknowns_, rejectUnknowns_ || observesX);
             auto resSort = TypeConverter::typeToSort(*b.type);
             if (!resSort)
                 throw ConvertError("unsupported binary expression result type");
@@ -693,6 +731,15 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
             }
             ir::ExprPtr r = convert(b.right(), env);
             return convertBinaryOp(b.op, l, r, *resSort);
+        }
+
+        case ast::ExpressionKind::Inside: {
+            const auto& in = expr.as<ast::InsideExpression>();
+            ir::ExprPtr value = convert(in.left(), env);
+            ir::ExprPtr match = ir::mkFalse();
+            for (const auto* item : in.rangeList())
+                match = ir::mkOr(match, matchItem(value, *item, WildcardMode::XAndZ, env));
+            return match;
         }
 
         case ast::ExpressionKind::ConditionalOp:
@@ -738,6 +785,92 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
         default:
             throw ConvertError("unsupported expression kind in FormalRNM subset");
     }
+}
+
+ir::ExprPtr ExprConverter::convertInteger(const slang::SVInt& sv, const ast::Expression& expr) {
+    if (!sv.hasUnknown() || rejectUnknowns_)
+        return TypeConverter::svIntToIr(sv);
+
+    const uint32_t w = static_cast<uint32_t>(sv.getBitWidth());
+    const ir::Sort sort = ir::Sort::bv(w, sv.isSigned());
+    std::vector<bool> known(w, false);
+    std::vector<bool> unknownMask(w, false);
+    bool allUnknown = true;
+    for (uint32_t i = 0; i < w; ++i) {
+        auto bit = sv[static_cast<int32_t>(i)];
+        unknownMask[i] = bit.isUnknown();
+        known[i] = !bit.isUnknown() && bit.value == 1;
+        allUnknown = allUnknown && bit.isUnknown();
+    }
+    ir::ExprPtr x =
+        ts().ref(ctx_.synthesizeUnknown(sort, ctx_.locString(expr.sourceRange.start())));
+    if (allUnknown)
+        return x;
+    x = ir::mkExpr(ir::Op::BitAnd, sort, {x, ir::mkBV(std::move(unknownMask), sort.isSigned)});
+    return ir::mkExpr(ir::Op::BitOr, sort, {x, ir::mkBV(std::move(known), sort.isSigned)});
+}
+
+ir::ExprPtr ExprConverter::matchItem(const ir::ExprPtr& value, const ast::Expression& item,
+                                     WildcardMode mode, const ConvertContext::Env& env) {
+    ScopedFlag rejectScope(rejectUnknowns_, true);
+
+    if (item.kind == ast::ExpressionKind::ValueRange) {
+        const auto& range = item.as<ast::ValueRangeExpression>();
+        if (range.rangeKind != ast::ValueRangeKind::Simple)
+            throw ConvertError("tolerance ranges (+/-, +%-) in 'inside' are not supported");
+        auto isUnbounded = [](const ast::Expression& bound) {
+            const ast::Expression* e = &bound;
+            while (e->kind == ast::ExpressionKind::Conversion)
+                e = &e->as<ast::ConversionExpression>().operand();
+            return e->kind == ast::ExpressionKind::UnboundedLiteral;
+        };
+        ir::ExprPtr res = ir::mkTrue();
+        // `$` denotes the lowest / highest value of the operand type: no constraint.
+        if (!isUnbounded(range.left())) {
+            res = ir::mkAnd(res, convertBinaryOp(ast::BinaryOperator::GreaterThanEqual, value,
+                                                 convert(range.left(), env), ir::Sort::boolean()));
+        }
+        if (!isUnbounded(range.right())) {
+            res = ir::mkAnd(res, convertBinaryOp(ast::BinaryOperator::LessThanEqual, value,
+                                                 convert(range.right(), env), ir::Sort::boolean()));
+        }
+        return res;
+    }
+
+    if (mode != WildcardMode::None && value->sort.isBV() && item.type->isIntegral()) {
+        ast::EvalContext evalCtx(ctx_.topInstance());
+        auto cv = item.eval(evalCtx);
+        if (cv && cv.isInteger() && cv.integer().hasUnknown()) {
+            const auto& sv = cv.integer();
+            const uint32_t itemW = static_cast<uint32_t>(sv.getBitWidth());
+            const uint32_t w = std::max(itemW, value->sort.width);
+            const bool isSigned = value->sort.isSigned && sv.isSigned();
+            std::vector<bool> care(w, true);
+            std::vector<bool> want(w, false);
+            for (uint32_t i = 0; i < w; ++i) {
+                if (i >= itemW && !isSigned)
+                    continue; // zero-extended item bits
+                auto bit = sv[static_cast<int32_t>(std::min(i, itemW - 1))];
+                if (bit.isUnknown()) {
+                    // SVInt encodes X and Z as distinct sentinel values.
+                    const bool isZ = bit.value == slang::logic_t::Z_VALUE;
+                    if (mode == WildcardMode::ZOnly && !isZ)
+                        return ir::mkFalse(); // a 2-state value never equals an X bit
+                    care[i] = false;
+                } else {
+                    want[i] = bit.value == 1;
+                }
+            }
+            const ir::Sort s = ir::Sort::bv(w, isSigned);
+            ir::ExprPtr masked =
+                ir::mkExpr(ir::Op::BitAnd, s,
+                           {TypeConverter::coerceSort(value, s), ir::mkBV(std::move(care), isSigned)});
+            return ir::mkExpr(ir::Op::Eq, ir::Sort::boolean(),
+                              {masked, ir::mkBV(std::move(want), isSigned)});
+        }
+    }
+    return convertBinaryOp(ast::BinaryOperator::Equality, value, convert(item, env),
+                           ir::Sort::boolean());
 }
 
 std::optional<int64_t> ExprConverter::evalConstInt(const ast::Expression& expr,
@@ -1010,8 +1143,12 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
 ir::ExprPtr ExprConverter::convertNamedValue(const ast::ValueExpressionBase& nv,
                                              const ast::Expression& expr,
                                              const ConvertContext::Env& env) {
-    if (nv.symbol.kind == ast::SymbolKind::Parameter)
-        return TypeConverter::constantToIr(nv.symbol.as<ast::ParameterSymbol>().getValue());
+    if (nv.symbol.kind == ast::SymbolKind::Parameter) {
+        const auto& cv = nv.symbol.as<ast::ParameterSymbol>().getValue();
+        if (cv.isInteger())
+            return convertInteger(cv.integer(), expr);
+        return TypeConverter::constantToIr(cv);
+    }
     if (nv.symbol.kind == ast::SymbolKind::EnumValue)
         return TypeConverter::constantToIr(nv.symbol.as<ast::EnumValueSymbol>().getValue());
     if (nv.symbol.kind == ast::SymbolKind::Genvar) {

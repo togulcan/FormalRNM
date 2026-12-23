@@ -101,6 +101,8 @@ int CliRunner::runJob(const CliCommand& cmd) {
         job.check.jobs = *cmd.overrideJobs;
     if (cmd.overrideMaxLoopIterations)
         job.convert.maxLoopIterations = *cmd.overrideMaxLoopIterations;
+    if (cmd.overrideMultiClock)
+        job.convert.multiClock = true;
     if (cmd.overrideMaxInlineDepth)
         job.convert.maxInlineDepth = *cmd.overrideMaxInlineDepth;
     if (cmd.overrideProperty)

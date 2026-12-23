@@ -73,7 +73,7 @@ expect_convert_error "proc_delay_in_clocked" {
     endmodule
 } "delay"
 
-# 5. Derived / internally driven clock `@(posedge comp_out)` & 4-state X/Z literals & casez
+# 5. Derived / internally driven clock `@(posedge comp_out)` & X/Z-observing contexts, latches
 expect_convert_error "derived_clock_comp_out" {
     module m (input real vin, output logic comp_out, output logic [3:0] cnt);
       assign comp_out = (vin > 1.0);
@@ -81,22 +81,35 @@ expect_convert_error "derived_clock_comp_out" {
     endmodule
 } "derived or internally driven clock"
 
-expect_convert_error "xz_literal" {
-    module m (output logic [3:0] y);
-      assign y = 4'b1x0z;
+expect_convert_error "case_equality_x" {
+    module m (input logic [3:0] a, output logic y);
+      assign y = (a === 4'b1x0z);
     endmodule
 } "X/Z"
 
-expect_convert_error "casez_stmt" {
+expect_convert_error "plain_case_x_item" {
     module m (input logic [1:0] sel, output logic y);
       always_comb begin
-        casez (sel)
-          2'b1?: y = 1'b1;
+        case (sel)
+          2'b1x: y = 1'b1;
           default: y = 1'b0;
         endcase
       end
     endmodule
-} "casez/casex"
+} "X/Z"
+
+expect_convert_error "inferred_latch" {
+    module m (input logic en, input logic a, output logic y);
+      always_comb if (en) y = a;
+    endmodule
+} "latch inferred for 'y'"
+
+expect_convert_error "undriven_internal_clock" {
+    module m (input logic d, output logic q);
+      logic ck;
+      always_ff @(posedge ck) q <= d;
+    endmodule
+} "undriven internal signal"
 
 # 6. $realtime unsupported system function
 expect_convert_error "realtime_sysfn" {
@@ -221,7 +234,7 @@ expect_convert_error "partial_bit_latch_loop" {
         y[2] = x[2];
       end
     endmodule
-} "combinational loop"
+} "latch inferred for 'y'"
 
 # 14. Multiple initial blocks driving the same register
 expect_convert_error "duplicate_initial_blocks" {

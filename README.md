@@ -9,7 +9,8 @@ Under the hood, FormalRNM uses **[slang](https://github.com/MikePopoloski/slang)
 ## What You Can Do
 
 - **Verify mixed-signal properties:** Write standard SystemVerilog `assert property`, `cover property`, and physical `assume` constraints over both `real` and `logic` signals.
-- **Run bounded or unbounded proofs:** Check properties up to a cycle bound (BMC) or prove them for all cycles with k-induction (`--kinduction`).
+- **Run bounded or unbounded proofs:** Check properties up to a cycle bound (BMC) or prove them for all cycles with k-induction (`--kinduction`) or Spacer/IC3 (`--engine spacer`).
+- **Handle more than one clock:** Verify clock-domain crossings, divided clocks, and event-driven models such as `always @(posedge comp_out)` with `--multiclock`.
 - **Debug with waveforms:** View counterexample traces in the terminal or save them as `.vcd` files for GTKWave or Surfer.
 - **Automate your flow:** Run one-shot CLI checks, TOML job configs, Tcl scripts (or an interactive shell), or Python scripts.
 
@@ -119,6 +120,12 @@ formalrnm check examples/uvlo_monitor.sv --depth 10 --vcd cex.vcd
 # Prove a property for all cycles using k-induction
 formalrnm check examples/uvlo_monitor.sv --kinduction --property p_hysteresis_holds
 
+# Search for an invariant if k-induction is inconclusive
+formalrnm check examples/uvlo_monitor.sv --engine spacer
+
+# Multiple or derived clocks, and events on analog comparators
+formalrnm check tests/regression/designs/multiclock/derived_clock_events.sv --multiclock
+
 # Run a declarative TOML job configuration
 formalrnm run examples/uvlo_monitor.toml --depth 20 --property p_reset_when_low
 ```
@@ -170,6 +177,8 @@ for res in report.results:
 ```bash
 ctest --preset conan-release --output-on-failure -j$(nproc)
 ```
+
+If [Icarus Verilog](https://github.com/steveicarus/iverilog) (`iverilog`) is installed when CMake configures the project, the tests also compare FormalRNM with simulation.
 
 For contributor guidelines and advanced testing workflows, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). For FormalRNM's exact formal semantics and rejected SV constructs, see [docs/SEMANTICS.md](docs/SEMANTICS.md).
 

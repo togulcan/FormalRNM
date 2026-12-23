@@ -58,21 +58,21 @@ const ast::AssertionExpr& AssertionConverter::unwrapSequenceParens(const ast::As
     return *cur;
 }
 
-ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCond,
-                                                   const ConvertContext::PastReqs& reqs) {
-    // Per-property valid-history monitor chain: 0 until `ticks` consecutive non-disabled
-    // (or gated, for `$past(x, N, gating)`) cycles have elapsed.
+ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ConvertContext::PastReqs& reqs) {
+    // Valid-history monitor chain: 0 until `ticks` clock ticks (or gated ticks, for
+    // `$past(x, N, gating)`) have elapsed since time zero. Sampled-value functions keep
+    // sampling while `disable iff` holds (IEEE 1800 §16.9.3, §16.12), so the guard must NOT
+    // depend on the disable condition: the first cycle after reset release is checked.
     if (reqs.empty())
         return ir::mkTrue();
 
-    ir::ExprPtr notDisabled = ir::mkNot(disableCond);
     ir::ExprPtr guard = ir::mkTrue();
 
     if (reqs.ticks > 0) {
         ir::ExprPtr cur = ir::mkTrue();
         for (uint32_t k = 0; k < reqs.ticks; ++k) {
             auto id = ctx_.synthesizeMonitor("has_past", ir::Sort::boolean(), ir::mkFalse(),
-                                             ir::mkAnd(notDisabled, cur));
+                                             cur);
             cur = ts().ref(id);
         }
         guard = ir::mkAnd(guard, cur);
@@ -86,7 +86,7 @@ ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ir::ExprPtr& disableCon
             auto id =
                 ctx_.synthesizeMonitor("has_past_g", ir::Sort::boolean(), ir::mkFalse(), nullptr);
             ir::ExprPtr self = ts().ref(id);
-            ts().signals[id].next = ir::mkAnd(notDisabled, ir::mkIte(g.gate, cur, self));
+            ts().signals[id].next = ir::mkIte(g.gate, cur, self);
             cur = self;
         }
         guard = ir::mkAnd(guard, cur);
@@ -136,7 +136,7 @@ ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& a
             ConvertContext::PastReqs elemPast;
             ir::ExprPtr elemExpr = convertSequenceMatch(*elem.sequence, disableCond, elemPast);
             if (!elemPast.empty())
-                elemExpr = ir::mkAnd(getOrCreateHasPast(disableCond, elemPast), elemExpr);
+                elemExpr = ir::mkAnd(getOrCreateHasPast(elemPast), elemExpr);
 
             if (i == 0 && !cur) {
                 if (dMax == 0)
@@ -181,7 +181,7 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
             ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPast);
             prop.enable = ir::mkAnd(notDisabled, trig);
             if (!consPast.empty())
-                prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond, consPast));
+                prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(consPast));
             prop.cond = elemExpr;
             ctx_.addProperty(std::move(prop));
             return;
@@ -193,7 +193,7 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
             ConvertContext::PastReqs consPast;
             ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPast);
             ir::ExprPtr stepTrig = !consPast.empty()
-                                       ? ir::mkAnd(trig, getOrCreateHasPast(disableCond, consPast))
+                                       ? ir::mkAnd(trig, getOrCreateHasPast(consPast))
                                        : trig;
             allOk = ir::mkAnd(allOk, ir::mkImplies(stepTrig, elemExpr));
         }
@@ -212,7 +212,7 @@ void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr
         ConvertContext::PastReqs consPast;
         ir::ExprPtr b = convertAssertionBool(*elem.sequence, consPast);
         if (!consPast.empty())
-            b = ir::mkAnd(getOrCreateHasPast(disableCond, consPast), b);
+            b = ir::mkAnd(getOrCreateHasPast(consPast), b);
 
         // Overlapping-safe pending-obligation shift register for `##[dMin:dMax] b`.
         ir::ExprPtr cur = (dMin == 0) ? ir::mkAnd(baseTrig, ir::mkNot(b)) : baseTrig;
@@ -242,7 +242,7 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
     ConvertContext::PastReqs antPast;
     ir::ExprPtr ant = convertSequenceMatch(bin.left, disableCond, antPast);
     ir::ExprPtr antGuard = !antPast.empty()
-                               ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, antPast))
+                               ? ir::mkAnd(notDisabled, getOrCreateHasPast(antPast))
                                : notDisabled;
     ir::ExprPtr rawTrig = ir::mkAnd(antGuard, ant);
     ir::ExprPtr baseTrig = isNonOverlapped ? delaySignal(rawTrig, 1, 1, disableCond) : rawTrig;
@@ -267,7 +267,7 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
     if (isNonOverlapped) {
         prop.enable = ir::mkAnd(notDisabled, baseTrig);
         if (!consPast.empty())
-            prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(disableCond, consPast));
+            prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(consPast));
         prop.cond = cons;
     } else {
         ConvertContext::PastReqs allPast = antPast;
@@ -275,7 +275,7 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
         prop.antecedent = ant;
         prop.cond = ir::mkImplies(ant, cons);
         prop.enable = !allPast.empty()
-                          ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, allPast))
+                          ? ir::mkAnd(notDisabled, getOrCreateHasPast(allPast))
                           : notDisabled;
     }
     ctx_.addProperty(std::move(prop));
@@ -298,6 +298,8 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
                                            const std::string& label) {
     ir::Property::Kind propKind = mapAssertionKind(ca.assertionKind);
 
+    ConvertContext::RegionScope region(ctx_, /*isProperty=*/true,
+                                       ctx_.locString(ca.sourceRange.start()));
     const ast::AssertionExpr* spec = &ca.propertySpec;
     ir::ExprPtr disableCond = ir::mkFalse();
     ConvertContext::Env emptyEnv;
@@ -319,6 +321,10 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
             break;
         }
     }
+
+    ctx_.inheritRegionEvents();
+    if (disableCond->constBool() != false)
+        disableCond = ctx_.registerRegionDisable(disableCond);
 
     ir::Property prop;
     prop.kind = propKind;
@@ -352,7 +358,7 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
     ConvertContext::PastReqs pastReqs;
     ir::ExprPtr cond = convertSequenceMatch(*spec, disableCond, pastReqs);
     prop.enable = !pastReqs.empty()
-                      ? ir::mkAnd(notDisabled, getOrCreateHasPast(disableCond, pastReqs))
+                      ? ir::mkAnd(notDisabled, getOrCreateHasPast(pastReqs))
                       : notDisabled;
     prop.cond = cond;
     ctx_.addProperty(std::move(prop));

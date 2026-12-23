@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Finite-state machine with an unreachable 2-state cycle leading to a bad state
-// (proving simple-path k-Induction) and a mid-trace reset $rose check verifying
-// non-sticky `__mon_has_past` behavior under `disable iff (!rst_n)`.
+// (proving simple-path k-Induction) and a mid-trace reset $rose check verifying that an
+// asynchronous reset takes effect in the cycle it is sampled.
 module unreachable_loop_fsm (
     input  logic       clk,
     input  logic       rst_n,
@@ -34,9 +34,9 @@ module unreachable_loop_fsm (
       state != 3'd6
   );
 
-  // Mid-trace reset re-assertion test: because reset sets saw_pulse <= 1 while
-  // pulse may be 0, this property holds iff `__mon_has_past` resets when `!rst_n`
-  // re-asserts mid-trace (avoiding a spurious $rose check across reset recovery).
+  // Mid-trace reset re-assertion test: async reset forces saw_pulse to 1 while pulse may be 0.
+  // The 0->1 step happens in the (disabled) cycle where !rst_n is first sampled, so $rose is
+  // never seen in the first cycle after release. A reset modelled one cycle late would fail.
   p_mid_reset_rose_safe: assert property (
       @(posedge clk) disable iff (!rst_n)
       $rose(saw_pulse) |-> $past(pulse)

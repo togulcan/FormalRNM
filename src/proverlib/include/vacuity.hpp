@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace formalrnm {
 
@@ -20,9 +21,12 @@ public:
 
     /// Checks whether the assumption-free transition relation `I(s_0) /\ T(s_0..s_t)`
     /// remains satisfiable across cycles `0..depth-1`. Returns the earliest cycle where
-    /// the transition relation itself is UNSAT, or `std::nullopt` if satisfiable.
+    /// the transition relation itself is UNSAT, or `std::nullopt` if no conflict was found.
+    /// If the solver answered `unknown` for some cycle and `inconclusive` is non-null, it is
+    /// set to a warning message (no conflict was found, but none was ruled out either).
     std::optional<uint32_t> checkTransitionRelation(uint32_t depth, uint32_t timeoutMs = 0,
-                                                    uint64_t rlimit = 0) const;
+                                                    uint64_t rlimit = 0,
+                                                    std::string* inconclusive = nullptr) const;
 
     /// Checks whether the transition system's `Assume` constraints remain jointly
     /// satisfiable across cycles `0..depth-1`. Returns the earliest conflicting

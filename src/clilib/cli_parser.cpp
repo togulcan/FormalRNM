@@ -39,12 +39,10 @@ uint64_t CliParser::parseNonNegUint64(std::string_view s, const char* flagName) 
 }
 
 Engine CliParser::parseEngine(std::string_view val) {
-    if (val == "bmc")
-        return Engine::Bmc;
-    if (val == "kinduction" || val == "k-induction" || val == "ind")
-        return Engine::KInduction;
+    if (auto engine = engineFromString(val))
+        return *engine;
     throw std::runtime_error("unknown engine '" + std::string(val) +
-                             "' (expected 'bmc' or 'kinduction')");
+                             "' (expected " + std::string(kEngineNames) + ")");
 }
 
 std::string CliParser::requireValue(int argc, const char* const* argv, int& i,
@@ -73,7 +71,7 @@ void CliParser::printUsage(std::ostream& os) {
        << "  --reset-active-high   Interpret --reset as active-high (rst)\n"
        << "  --no-reset            Disable async-reset auto-inference (all regs start free)\n"
        << "  --depth, -k <N>       BMC depth / max k-induction bound (default: 10)\n"
-       << "  --engine <E>          Verification engine: bmc (default) or kinduction\n"
+       << "  --engine <E>          Verification engine: bmc (default), kinduction, or spacer\n"
        << "  --kinduction          Shorthand for --engine kinduction (unbounded proofs)\n"
        << "  --no-coi              Disable Cone-of-Influence pruning\n"
        << "  --no-vacuity          Disable assumption sanity & vacuity checks\n"
@@ -82,6 +80,7 @@ void CliParser::printUsage(std::ostream& os) {
        << "  --timeout <ms>        Per-solver-call timeout in ms (0 = unlimited)\n"
        << "  --rlimit <N>          Per-solver-call Z3 resource limit (0 = unlimited)\n"
        << "  --jobs, -j <N>        Parallel property workers (0 = auto, 1 = serial)\n"
+       << "  --multiclock              Model clocks as signals (multiple/derived clocks, @(sig) events)\n"
        << "  --max-loop-iterations <N> Static loop unroll cap (default: 256)\n"
        << "  --max-inline-depth <N>    Function/resolver inline depth cap (default: 16)\n"
        << "  --property, -p <name> Check only the named assert/cover property\n"
@@ -280,6 +279,13 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
             cmd.overrideMaxLoopIterations = v;
         else
             cmd.job.convert.maxLoopIterations = v;
+    } else if (arg == "--multiclock") {
+        if (cmd.kind == CliCommand::Kind::Elaborate)
+            throw std::runtime_error("'--multiclock' is not valid for 'elaborate'");
+        if (cmd.kind == CliCommand::Kind::RunJob)
+            cmd.overrideMultiClock = true;
+        else
+            cmd.job.convert.multiClock = true;
     } else if (arg == "--max-inline-depth") {
         if (cmd.kind == CliCommand::Kind::Elaborate)
             throw std::runtime_error("'--max-inline-depth' is not valid for 'elaborate'");

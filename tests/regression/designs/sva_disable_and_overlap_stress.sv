@@ -71,10 +71,11 @@ module sva_disable_and_overlap_stress (
   p_nonov_zero: assert property (@(posedge clk) disable iff (!rst_n)
       req |=> ##0 ack_d1);
 
-  // 3. Multi-tick `$past(v_ramp, 3)`: must wait 3 non-disabled cycles (never misfire on 0,1,2)
-  //    AND reset its history guard whenever `!rst_n` occurs!
+  // 3. Multi-tick `$past(v_ramp, 3)`: never misfires on cycles 0,1,2 (no history yet). History
+  //    is kept through reset, so the 3-cycle delta needs 3 previous cycles out of reset.
   p_past3_ramp_delta: assert property (@(posedge clk) disable iff (!rst_n)
-      (v_ramp - $past(v_ramp, 3)) == 0.75);
+      ($past(rst_n, 1) && $past(rst_n, 2) && $past(rst_n, 3))
+      |-> (v_ramp - $past(v_ramp, 3)) == 0.75);
 
   // 4. Deep overlapping window [2:5]: exact pipeline passes even with back-to-back reqs.
   p_deep_window_pass: assert property (@(posedge clk) disable iff (!rst_n)

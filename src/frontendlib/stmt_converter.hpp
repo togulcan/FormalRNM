@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,6 +56,11 @@ public:
                                       const std::vector<LeafValueList>& argValues);
     LeafValueList convertResolutionFunction(const slang::ast::SubroutineSymbol& resolver,
                                             const std::vector<LeafValueList>& driverValues);
+
+    /// Signals whose previous value was carried through some path of the converted statements
+    /// (not assigned on all paths, or only partially assigned).
+    void clearHeldSignals() { heldSignals_.clear(); }
+    bool wasHeld(ir::SignalId id) const { return heldSignals_.contains(id); }
 
 private:
     struct CaseBranch {
@@ -116,6 +122,7 @@ private:
     ExprConverter& exprConverter_;
     AssertionConverter& assertionConverter_;
     uint32_t fnCallDepth_ = 0;
+    std::unordered_set<ir::SignalId> heldSignals_;
 };
 
 } // namespace formalrnm::frontend

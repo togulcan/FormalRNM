@@ -5,6 +5,7 @@
 #include "frontend_test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 using namespace formalrnm;
 using namespace formalrnm::ir;
@@ -116,33 +117,25 @@ TEST_CASE("convert handles always_ff state registers with reset and hold", "[con
 
     // With autoAsyncReset disabled, registers start unconstrained (init == nullptr).
     auto tsNoRst = convertInline(sv, {}, {.autoAsyncReset = false});
-    auto idCntNoRst = tsNoRst.find("cnt");
-    auto idVholdNoRst = tsNoRst.find("v_hold");
-    REQUIRE(idCntNoRst.has_value());
-    REQUIRE(idVholdNoRst.has_value());
-    CHECK(tsNoRst.signals[*idCntNoRst].kind == SignalKind::State);
-    CHECK(tsNoRst.signals[*idCntNoRst].init == nullptr);
-    CHECK(tsNoRst.signals[*idCntNoRst].next != nullptr);
-    CHECK(tsNoRst.signals[*idVholdNoRst].kind == SignalKind::State);
-    CHECK(tsNoRst.signals[*idVholdNoRst].init == nullptr);
-    CHECK(tsNoRst.signals[*idVholdNoRst].next != nullptr);
+    CHECK(regStorage(tsNoRst, "cnt").kind == SignalKind::State);
+    CHECK(regStorage(tsNoRst, "cnt").init == nullptr);
+    CHECK(regStorage(tsNoRst, "cnt").next != nullptr);
+    CHECK(regStorage(tsNoRst, "v_hold").kind == SignalKind::State);
+    CHECK(regStorage(tsNoRst, "v_hold").init == nullptr);
+    CHECK(regStorage(tsNoRst, "v_hold").next != nullptr);
 
     // By default, structural async reset `@(posedge clk or negedge rst_n)` populates State::init.
     auto ts = convertInline(sv);
-    auto idCnt = ts.find("cnt");
-    auto idVhold = ts.find("v_hold");
-    REQUIRE(idCnt.has_value());
-    REQUIRE(idVhold.has_value());
 
-    CHECK(ts.signals[*idCnt].kind == SignalKind::State);
-    CHECK(ts.signals[*idCnt].sort == Sort::bv(4));
-    CHECK(ts.signals[*idCnt].init != nullptr);
-    CHECK(ts.signals[*idCnt].next != nullptr);
+    CHECK(regStorage(ts, "cnt").kind == SignalKind::State);
+    CHECK(regStorage(ts, "cnt").sort == Sort::bv(4));
+    CHECK(regStorage(ts, "cnt").init != nullptr);
+    CHECK(regStorage(ts, "cnt").next != nullptr);
 
-    CHECK(ts.signals[*idVhold].kind == SignalKind::State);
-    CHECK(ts.signals[*idVhold].sort.isReal());
-    CHECK(ts.signals[*idVhold].init != nullptr);
-    CHECK(ts.signals[*idVhold].next != nullptr);
+    CHECK(regStorage(ts, "v_hold").kind == SignalKind::State);
+    CHECK(regStorage(ts, "v_hold").sort.isReal());
+    CHECK(regStorage(ts, "v_hold").init != nullptr);
+    CHECK(regStorage(ts, "v_hold").next != nullptr);
 }
 
 TEST_CASE("convert handles bit-selects, part-selects, concat, and replication", "[convert]") {
@@ -1218,10 +1211,11 @@ TEST_CASE("convert never guesses reset by name and supports explicit active-high
         endmodule
     )";
     auto tsAsyncAuto = convertInline(asyncPorSv);
-    REQUIRE(tsAsyncAuto.signals[*tsAsyncAuto.find("q")].init != nullptr);
+    REQUIRE(regStorage(tsAsyncAuto, "q").init != nullptr);
 
     auto tsAsyncDisabled = convertInline(asyncPorSv, {}, {.autoAsyncReset = false});
-    CHECK(tsAsyncDisabled.signals[*tsAsyncDisabled.find("q")].init == nullptr);
+    CHECK(regStorage(tsAsyncDisabled, "q").kind == SignalKind::State);
+    CHECK(regStorage(tsAsyncDisabled, "q").init == nullptr);
 
     const std::string asyncHiSv = R"(
         module async_hi_m (
@@ -1237,7 +1231,7 @@ TEST_CASE("convert never guesses reset by name and supports explicit active-high
         endmodule
     )";
     auto tsAsyncHi = convertInline(asyncHiSv);
-    REQUIRE(tsAsyncHi.signals[*tsAsyncHi.find("q")].init != nullptr);
+    REQUIRE(regStorage(tsAsyncHi, "q").init != nullptr);
 
     // Invalid reset configuration (missing signal or multi-bit signal) throws ConvertError.
     CHECK_THROWS_AS(convertInline(activeHighSv, {}, {.reset = ResetConfig{"missing_rst", true}}),
@@ -1467,35 +1461,30 @@ TEST_CASE("convert simplifies slang 32-bit literal width noise and honors config
     CHECK(tsRecOk.find("y").has_value());
 }
 
-TEST_CASE("convert __mon_has_past clears history when disable iff reset re-asserts mid-trace",
-          "[convert][sva][reset]") {
+TEST_CASE("convert $past history guard ignores disable iff", "[convert][sva][reset]") {
     auto ts = convertInline(R"(
-        module mid_reset_past (input logic clk, input logic rst_n, input logic a, input logic b);
-          p_rose_guard: assert property (
-            @(posedge clk) disable iff (!rst_n)
-            $rose(a) |-> b
-          );
+        module mid_reset_past (input logic clk, input logic rst_n, input logic a, input logic b,
+                               input logic en);
+          p_rose_guard: assert property (@(posedge clk) disable iff (!rst_n) $rose(a) |-> b);
+          p_gated: assert property (@(posedge clk) disable iff (!rst_n) $past(a, 1, en) |-> b);
         endmodule
     )");
 
-    // Find the synthesized has_past monitor and confirm its next-state clears when !rst_n.
-    const Signal* hasPast = nullptr;
-    for (const auto& s : ts.signals) {
-        if (s.isMonitor && s.name.find("__mon_has_past_") == 0) {
-            hasPast = &s;
-            break;
-        }
-    }
-    REQUIRE(hasPast != nullptr);
-    REQUIRE(hasPast->init != nullptr);
-    CHECK(hasPast->init->constBool() == false);
-    REQUIRE(hasPast->next != nullptr);
-    // Non-sticky: next depends directly on rst_n (not `rst_n || has_past`), so re-asserting
-    // `!rst_n` mid-trace clears has_past back to 0 on the next tick.
-    auto idRst = ts.find("rst_n");
+    const auto idRst = ts.find("rst_n");
     REQUIRE(idRst.has_value());
-    CHECK(hasPast->next->op == Op::Var);
-    CHECK(hasPast->next->var() == *idRst);
+    size_t guards = 0;
+    for (const auto& s : ts.signals) {
+        if (!s.isMonitor || s.name.find("__mon_has_past") != 0)
+            continue;
+        ++guards;
+        INFO(s.name);
+        REQUIRE(s.init != nullptr);
+        CHECK(s.init->constBool() == false);
+        REQUIRE(s.next != nullptr);
+        // Only elapsed ticks matter: IEEE 1800 samples `$past` even while disabled.
+        CHECK_FALSE(exprUsesVar(s.next, *idRst));
+    }
+    CHECK(guards >= 2);
 }
 
 TEST_CASE("convert stress: reset condition syntax matrix, polarity mismatches, and conflicting initializers",
@@ -1513,11 +1502,12 @@ TEST_CASE("convert stress: reset condition syntax matrix, polarity mismatches, a
             auto ts = convertInline(sv);
             auto idQ = ts.find("q");
             REQUIRE(idQ.has_value());
-            CHECK(ts.signals[*idQ].init != nullptr);
+            CHECK(ts.signals[*idQ].kind == SignalKind::Wire); // async override
+            CHECK(regStorage(ts, "q").init != nullptr);
 
             // Same syntax must stay unconstrained when autoAsyncReset is disabled.
             auto tsOff = convertInline(sv, {}, {.autoAsyncReset = false});
-            CHECK(tsOff.signals[*tsOff.find("q")].init == nullptr);
+            CHECK(regStorage(tsOff, "q").init == nullptr);
         }
     }
 
@@ -1534,7 +1524,8 @@ TEST_CASE("convert stress: reset condition syntax matrix, polarity mismatches, a
             auto ts = convertInline(sv);
             auto idQ = ts.find("q");
             REQUIRE(idQ.has_value());
-            CHECK(ts.signals[*idQ].init != nullptr);
+            CHECK(ts.signals[*idQ].kind == SignalKind::Wire); // async override
+            CHECK(regStorage(ts, "q").init != nullptr);
         }
     }
 
@@ -1578,10 +1569,10 @@ TEST_CASE("convert stress: reset condition syntax matrix, polarity mismatches, a
         CHECK_FALSE(tsConflict.warnings.empty());
         auto idQ = tsConflict.find("q");
         REQUIRE(idQ.has_value());
-        REQUIRE(tsConflict.signals[*idQ].init != nullptr);
-        CHECK(tsConflict.signals[*idQ].init->op == Op::ConstBV);
-        CHECK(tsConflict.signals[*idQ].init->bits()[0]); // 4'd1 (explicit initial wins)
-        CHECK_FALSE(tsConflict.signals[*idQ].init->bits()[1]);
+        REQUIRE(regStorage(tsConflict, "q").init != nullptr);
+        CHECK(regStorage(tsConflict, "q").init->op == Op::ConstBV);
+        CHECK(regStorage(tsConflict, "q").init->bits()[0]); // 4'd1 (explicit initial wins)
+        CHECK_FALSE(regStorage(tsConflict, "q").init->bits()[1]);
     }
 }
 
@@ -1849,8 +1840,9 @@ TEST_CASE("convert validates single global clock and rejects unsupported timing 
     auto tsRev = convertInline(revReset);
     auto idQ = tsRev.find("q");
     REQUIRE(idQ.has_value());
-    CHECK(tsRev.signals[*idQ].kind == SignalKind::State);
-    CHECK(tsRev.signals[*idQ].init != nullptr);
+    CHECK(regStorage(tsRev, "q").kind == SignalKind::State);
+    REQUIRE(regStorage(tsRev, "q").init != nullptr);
+    CHECK(regStorage(tsRev, "q").init->constBool() == false);
 
     // 12. Ignored continuous/net/intra-assignment delays emit warnings (not silent!).
     const std::string delayWarnSv = R"(
@@ -1893,53 +1885,69 @@ TEST_CASE("convert preserves blocking assignments in clocked blocks as State nex
     auto ts = convertInline(sv);
     auto idVout = ts.find("vout");
     REQUIRE(idVout.has_value());
-    CHECK(ts.signals[*idVout].kind == SignalKind::State);
-    CHECK(ts.signals[*idVout].init != nullptr);
-    CHECK(ts.signals[*idVout].next != nullptr);
+    const Signal flop = regStorage(ts, "vout");
+    CHECK(flop.kind == SignalKind::State);
+    CHECK(flop.init != nullptr);
+    CHECK(flop.next != nullptr);
     CHECK_FALSE(ts.find("tmp").has_value());
 }
 
-TEST_CASE("convert rejects 4-state X/Z literals and casez/casex", "[convert][xstate][error]") {
-    const std::string litX = R"(
-        module x_lit (output logic [3:0] y);
-          assign y = 4'b1x0z;
-        endmodule
-    )";
-    CHECK_THROWS_AS(convertInline(litX), ConvertError);
+TEST_CASE("convert models X/Z literals as arbitrary inputs", "[convert][xstate]") {
+    // Fully unknown literals (from any syntax) become a fresh input plus one warning per site.
+    for (const char* rhs : {"'x", "'z", "8'bx", "8'hzz"}) {
+        INFO(rhs);
+        auto ts = convertInline(std::string("module m (output logic [7:0] y); assign y = ") + rhs +
+                                "; endmodule");
+        const auto x = ts.find("__x_0");
+        REQUIRE(x.has_value());
+        CHECK(ts.signals[*x].kind == SignalKind::Input);
+        CHECK(ts.signals[*x].sort.width == 8);
+        REQUIRE(ts.warnings.size() == 1);
+        CHECK(ts.warnings[0].find("arbitrary value") != std::string::npos);
+    }
 
-    const std::string unbasedX = R"(
-        module unbased_x (output logic [7:0] y);
-          assign y = 'x;
-        endmodule
-    )";
-    CHECK_THROWS_AS(convertInline(unbasedX), ConvertError);
+    // Two literals are independent unknowns.
+    auto two = convertInline("module m (output logic a, output logic b); assign a = 'x; "
+                             "assign b = 'x; endmodule");
+    CHECK(two.find("__x_1").has_value());
 
-    const std::string unbasedZ = R"(
-        module unbased_z (output logic [7:0] y);
-          assign y = 'z;
-        endmodule
-    )";
-    CHECK_THROWS_AS(convertInline(unbasedZ), ConvertError);
+    auto param = convertInline("module m (output logic [3:0] y); "
+                               "localparam logic [3:0] P = 4'b10x1; assign y = P; endmodule");
+    CHECK(param.find("__x_0").has_value());
 
-    const std::string paramX = R"(
-        module param_x (output logic [3:0] y);
-          localparam logic [3:0] P = 4'b10x1;
-          assign y = P;
-        endmodule
-    )";
-    CHECK_THROWS_AS(convertInline(paramX), ConvertError);
+    // Operators that observe X cannot be modelled in 2-state logic.
+    using Catch::Matchers::ContainsSubstring;
+    CHECK_THROWS_WITH(convertInline("module m (input logic [3:0] a, output logic y); "
+                                    "assign y = (a === 4'b1xxx); endmodule"),
+                      ContainsSubstring("X/Z"));
+    CHECK_THROWS_WITH(convertInline("module m (input logic a, output logic y); "
+                                    "assign y = (a !== 1'bz); endmodule"),
+                      ContainsSubstring("X/Z"));
+}
 
-    const std::string casezSv = R"(
-        module casez_m (input logic [1:0] s, output logic y);
-          always_comb begin
-            casez (s)
-              2'b10: y = 1'b1;
-              default: y = 1'b0;
-            endcase
-          end
-        endmodule
-    )";
-    CHECK_THROWS_AS(convertInline(casezSv), ConvertError);
+TEST_CASE("convert reports inferred latches separately from combinational loops",
+          "[convert][latch][error]") {
+    using Catch::Matchers::ContainsSubstring;
+    auto err = [](const std::string& body) {
+        return "module m (input logic en, input logic [1:0] s, input logic [1:0] a, "
+               "output logic [1:0] y); " + body + " endmodule";
+    };
+    const std::vector<std::string> latches = {
+        "always_comb if (en) y = a;",
+        "always @* begin case (s) 2'd0: y = a; 2'd1: y = ~a; endcase end",
+        "always_comb begin if (en) begin if (s[0]) y = a; end else y = 2'd0; end",
+        "always_comb y[0] = a[0];",
+    };
+    for (const auto& l : latches) {
+        INFO(l);
+        CHECK_THROWS_WITH(convertInline(err(l)), ContainsSubstring("latch inferred for 'y'"));
+    }
+    // Genuine feedback keeps the loop message.
+    CHECK_THROWS_WITH(convertInline(err("always_comb y = ~y;")),
+                      ContainsSubstring("combinational loop"));
+    // Assigned on every path, via default-first or per-bit writes.
+    CHECK_NOTHROW(convertInline(err("always_comb begin y = 2'd0; if (en) y = a; end")));
+    CHECK_NOTHROW(convertInline(err("always_comb begin y[0] = a[1]; y[1] = a[0]; end")));
 }
 
 TEST_CASE("convert does not infer synchronous reset initial state from signal names",

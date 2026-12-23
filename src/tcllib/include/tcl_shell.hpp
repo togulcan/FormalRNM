@@ -13,7 +13,7 @@
 //   add_define <M[=V]>
 //   add_include <dir>
 //   set_depth <N>
-//   set_engine <bmc|kinduction>
+//   set_engine <bmc|kinduction|spacer>
 //   set_coi <bool>
 //   set_vacuity <bool>
 //   set_strict_vacuity <bool>

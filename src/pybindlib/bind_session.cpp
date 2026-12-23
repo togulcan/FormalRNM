@@ -75,6 +75,9 @@ void bindSessionTypes(nb::module_& m) {
             "auto_async_reset", [](const JobConfig& j) { return j.convert.autoAsyncReset; },
             [](JobConfig& j, bool v) { j.convert.autoAsyncReset = v; })
         .def_prop_rw(
+            "multiclock", [](const JobConfig& j) { return j.convert.multiClock; },
+            [](JobConfig& j, bool v) { j.convert.multiClock = v; })
+        .def_prop_rw(
             "max_loop_iterations", [](const JobConfig& j) { return j.convert.maxLoopIterations; },
             [](JobConfig& j, uint32_t v) { j.convert.maxLoopIterations = v; })
         .def_prop_rw(
@@ -178,6 +181,8 @@ void bindSessionTypes(nb::module_& m) {
         .def("set_rlimit", &Session::setRlimit, nb::arg("rlimit"),
              nb::rv_policy::reference_internal)
         .def("set_jobs", &Session::setJobs, nb::arg("jobs"), nb::rv_policy::reference_internal)
+        .def("set_multiclock", &Session::setMultiClock, nb::arg("enable"),
+             nb::rv_policy::reference_internal)
         .def("set_max_loop_iterations", &Session::setMaxLoopIterations, nb::arg("limit"),
              nb::rv_policy::reference_internal)
         .def("set_max_inline_depth", &Session::setMaxInlineDepth, nb::arg("depth"),
@@ -313,6 +318,7 @@ void bindSessionTypes(nb::module_& m) {
                      })
         .def_prop_ro("auto_async_reset",
                      [](const Session& s) { return s.convertOptions().autoAsyncReset; })
+        .def_prop_ro("multiclock", [](const Session& s) { return s.convertOptions().multiClock; })
         .def_prop_ro("max_loop_iterations",
                      [](const Session& s) { return s.convertOptions().maxLoopIterations; })
         .def_prop_ro("max_inline_depth",

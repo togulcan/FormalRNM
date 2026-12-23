@@ -12,6 +12,9 @@
 #include <utility>
 #include <vector>
 
+namespace slang {
+class SVInt;
+} // namespace slang
 namespace slang::ast {
 enum class BinaryOperator;
 class AssignmentPatternExpressionBase;
@@ -30,6 +33,13 @@ class ValueExpressionBase;
 namespace formalrnm::frontend {
 
 class StmtConverter;
+
+/// Wildcard rule applied when matching a value against a `case` item or `inside` list.
+enum class WildcardMode : uint8_t {
+    None,   ///< Plain equality; X/Z bits in the item are rejected.
+    ZOnly,  ///< `casez`: Z/? bits in the item are don't-care.
+    XAndZ,  ///< `casex`, `case inside`, `==?`: X and Z bits in the item are don't-care.
+};
 
 class ExprConverter final : public AstConverterBase {
 public:
@@ -56,6 +66,11 @@ public:
     ir::ExprPtr convertBinaryOp(slang::ast::BinaryOperator op, const ir::ExprPtr& rawL,
                                 const ir::ExprPtr& rawR, const ir::Sort& resultSort);
 
+    /// Builds the 1-bit condition that `value` matches `item` (a scalar expression or, for
+    /// `inside`, a `[lo:hi]` range) under the given wildcard rule.
+    ir::ExprPtr matchItem(const ir::ExprPtr& value, const slang::ast::Expression& item,
+                          WildcardMode mode, const ConvertContext::Env& env);
+
     /// Specializes all expressions in `env` assuming `cond == assumedVal`, pruning
     /// dead ITE branches (e.g. `1.0 / 0.0` inside `if (drv[k].R > 0.0)`) before
     /// downstream Real arithmetic is constructed.
@@ -71,6 +86,8 @@ public:
     ResolvedPath resolvePath(const slang::ast::Expression& expr, const ConvertContext::Env& env);
 
 private:
+    /// Converts a literal/constant, modelling X/Z bits as a fresh arbitrary value.
+    ir::ExprPtr convertInteger(const slang::SVInt& sv, const slang::ast::Expression& expr);
     ir::ExprPtr convertNamedValue(const slang::ast::ValueExpressionBase& nv,
                                   const slang::ast::Expression& expr,
                                   const ConvertContext::Env& env);
@@ -96,6 +113,9 @@ private:
                                           const ConvertContext::Env& env);
 
     StmtConverter* stmtConverter_ = nullptr;
+    /// True while converting operands of an operator that observes X/Z bits (`===`, `!==`,
+    /// `case` items), where replacing X by an arbitrary 0/1 value would change the result.
+    bool rejectUnknowns_ = false;
 };
 
 } // namespace formalrnm::frontend

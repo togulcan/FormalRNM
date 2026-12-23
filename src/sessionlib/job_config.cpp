@@ -58,7 +58,7 @@ void parseDesignSection(const toml::table& designTbl, const std::filesystem::pat
                         FrontendOptions& out, ConvertOptions& convOut) {
     rejectUnknownKeys(designTbl, "design",
                       {"files", "top", "defines", "include_dirs", "params", "reset",
-                       "reset_active_low", "auto_async_reset", "max_loop_iterations",
+                       "reset_active_low", "auto_async_reset", "multiclock", "max_loop_iterations",
                        "max_inline_depth"});
 
     if (const auto* filesNode = designTbl.get("files")) {
@@ -105,6 +105,9 @@ void parseDesignSection(const toml::table& designTbl, const std::filesystem::pat
 
     if (const auto* autoRstNode = designTbl.get("auto_async_reset"))
         convOut.autoAsyncReset = parseStrictBool(*autoRstNode, "design.auto_async_reset");
+
+    if (const auto* mcNode = designTbl.get("multiclock"))
+        convOut.multiClock = parseStrictBool(*mcNode, "design.multiclock");
 
     if (const auto* rstNode = designTbl.get("reset")) {
         auto s = rstNode->value<std::string>();
@@ -175,13 +178,11 @@ void parseCheckSection(const toml::table& tbl, const std::string& secName, Check
         auto s = engNode->value<std::string>();
         if (!s)
             throw std::runtime_error("'" + secName + ".engine' must be a string");
-        if (*s == "bmc")
-            out.engine = Engine::Bmc;
-        else if (*s == "kinduction" || *s == "k-induction" || *s == "ind")
-            out.engine = Engine::KInduction;
+        if (auto engine = engineFromString(*s))
+            out.engine = *engine;
         else
             throw std::runtime_error("unknown '" + secName + ".engine': '" + *s +
-                                     "' (expected 'bmc' or 'kinduction')");
+                                     "' (expected " + std::string(kEngineNames) + ")");
     }
 
     if (const auto* coiNode = tbl.get("coi"))

@@ -341,6 +341,9 @@ TEST_CASE("TclShell preserves Tcl channel read, exposes ::frnm namespace, and av
     CHECK(shell.session().convertOptions().maxLoopIterations == 128);
     REQUIRE(shell.eval("set_max_inline_depth 8"));
     CHECK(shell.session().convertOptions().maxInlineDepth == 8);
+    REQUIRE(shell.eval("set_multiclock 1"));
+    CHECK(shell.session().convertOptions().multiClock);
+    REQUIRE(shell.eval("set_multiclock 0"));
     REQUIRE(shell.eval("set_option jobs 4"));
     REQUIRE(shell.eval("get_option jobs"));
     CHECK(shell.lastResult() == "4");

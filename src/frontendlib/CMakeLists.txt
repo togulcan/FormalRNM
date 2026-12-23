@@ -8,6 +8,7 @@ add_library(
   assertion_converter.cpp
   stmt_converter.cpp
   symbol_converter.cpp
+  multi_clock.cpp
   convert.cpp)
 add_library(formalrnm::frontendlib ALIAS frontendlib)
 

@@ -1,0 +1,7 @@
+# Repository designs left out of co-simulation, with the reason.
+bandgap_trim_calibration_stress  # Icarus 12 zero-extends $itor(signed) in continuous assignments
+immediate_cover_and_vacuity      # unguarded assumes contradict random stimulus
+reset_corner_cases_stress        # Icarus: unpacked structs
+reset_exit_and_wildcards         # Icarus: "case inside"; casez is covered by single_clock/
+udn_eenet_thevenin               # Icarus: user-defined nettypes
+udn_wreal_bus                    # Icarus: user-defined nettypes

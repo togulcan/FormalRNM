@@ -75,8 +75,7 @@ std::string TypeConverter::doubleToExactRealText(double v) {
 
 ir::ExprPtr TypeConverter::svIntToIr(const slang::SVInt& sv) {
     if (sv.hasUnknown()) {
-        throw ConvertError("4-state literal containing X/Z bits is not supported in 2-state "
-                           "FormalRNM IR: " +
+        throw ConvertError("X/Z bits are not supported in this context (2-state FormalRNM IR): " +
                            sv.toString());
     }
     uint32_t w = static_cast<uint32_t>(sv.getBitWidth());

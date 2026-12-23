@@ -63,6 +63,34 @@ inline ir::TransitionSystem convertInline(const std::string& sv, FrontendOptions
     return convert(*design, convOpts);
 }
 
+/// True if `e` references signal `id` anywhere.
+inline bool exprUsesVar(const ir::ExprPtr& e, ir::SignalId id) {
+    if (!e)
+        return false;
+    if (e->op == ir::Op::Var)
+        return e->var() == id;
+    for (const auto& a : e->args) {
+        if (exprUsesVar(a, id))
+            return true;
+    }
+    return false;
+}
+
+/// Returns the storage element of register `name`: the hidden flop behind an asynchronously
+/// reset register, or the signal itself.
+inline const ir::Signal& regStorage(const ir::TransitionSystem& ts, const std::string& name) {
+    const auto id = ts.find(name);
+    REQUIRE(id.has_value());
+    const auto& sig = ts.signals[*id];
+    if (sig.kind == ir::SignalKind::Wire && sig.def && sig.def->op == ir::Op::Ite &&
+        sig.def->args[2]->op == ir::Op::Var)
+        return ts.signals[sig.def->args[2]->var()];
+    if (sig.kind == ir::SignalKind::Wire && sig.def && sig.def->op == ir::Op::Ite &&
+        sig.def->args[1]->op == ir::Op::Var)
+        return ts.signals[sig.def->args[1]->var()];
+    return sig;
+}
+
 /// Finds a property by name inside a TransitionSystem.
 inline const ir::Property* findProperty(const ir::TransitionSystem& ts, const std::string& name) {
     for (const auto& p : ts.properties) {

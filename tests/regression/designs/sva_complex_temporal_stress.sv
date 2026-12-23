@@ -3,7 +3,7 @@
 //   - Multi-cycle pipelines (4-stage shift register + analog sampled-and-held voltage)
 //   - Chained sequences (`a ##1 b ##2 c |-> d`), delay windows (`##[1:3]`, `##[0:2]`),
 //     non-overlapping (`|=>`) and overlapping (`|->`) implications, `$rose`, `$fell`,
-//     `$stable`, `$changed`, and `$past(x, 1..4)` under mid-trace `disable iff (!rst_n)`.
+//     `$stable`, `$changed`, and `$past(x, 1..4)` across mid-trace `disable iff (!rst_n)`.
 //   - Path-conditioned immediate `assert`/`assume`/`cover` inside `always_comb` branches.
 //   - Verifies mid-trace reset flushes in-flight SVA sequence monitors cleanly without
 //     spurious counterexamples while catching genuine post-reset violations.
@@ -68,16 +68,25 @@ module sva_complex_temporal_stress (
       cover (vin >= 3.0);
   end
 
-  // 1. 4-tick `$past(req, 4)` holds even across arbitrary mid-trace `!rst_n` pulses!
+  // 1. 4-tick `$past(req, 4)`: `$past` keeps sampling during reset, so the pipeline only
+  //    matches once the last 4 cycles were all out of reset.
   p_past4_req_matches: assert property (
       @(posedge clk) disable iff (!rst_n)
-      ack_d4 == $past(req, 4)
+      ($past(rst_n, 1) && $past(rst_n, 2) && $past(rst_n, 3) && $past(rst_n, 4))
+      |-> ack_d4 == $past(req, 4)
   );
 
-  // 2. 2-tick analog `$past(vin, 2)` holds across arbitrary mid-trace `!rst_n` pulses!
+  // 2. Same for the 2-tick analog pipeline.
   p_past2_vin_matches: assert property (
       @(posedge clk) disable iff (!rst_n)
-      v_pipe2 == $past(vin, 2)
+      ($past(rst_n, 1) && $past(rst_n, 2)) |-> v_pipe2 == $past(vin, 2)
+  );
+
+  // Without that guard the check spans the reset and must FAIL (IEEE 1800: `disable iff` does
+  // not clear `$past` history).
+  p_past4_across_reset_fail: assert property (
+      @(posedge clk) disable iff (!rst_n)
+      ack_d4 == $past(req, 4)
   );
 
   // 3. Chained SVA sequence antecedent: `req ##1 !req ##2 ack_d3 |-> (ack_d2 == 1'b0)`!

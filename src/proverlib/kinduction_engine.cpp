@@ -73,7 +73,7 @@ PropertyResult KInductionEngine::proveSingleProperty(const ir::TransitionSystem&
         prover::GoalCheckResult baseChk = baseSession.checkGoal(baseViol, k, /*extractTrace=*/true);
         if (baseChk.status == z3::sat) {
             res.status = CheckStatus::Fail;
-            res.cex = target.maybeLift(std::move(*baseChk.trace), origTs);
+            res.cex = target.maybeLift(std::move(*baseChk.trace), origTs, options.timeoutMs);
             return res;
         }
         if (baseChk.status == z3::unknown) {
@@ -157,7 +157,12 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
         throw std::runtime_error("property not found: '" + *options.property + "'");
 
     if (options.depth > 0) {
-        if (auto trConflict = VacuityChecker(ts).checkTransitionRelation(options.depth)) {
+        std::string trInconclusive;
+        const auto trConflict = VacuityChecker(ts).checkTransitionRelation(
+            options.depth, options.timeoutMs, options.rlimit, &trInconclusive);
+        if (!trInconclusive.empty())
+            report.warnings.push_back(trInconclusive);
+        if (trConflict) {
             report.transitionRelationConsistent = false;
             report.trConflictCycle = *trConflict;
             std::string msg = "transition relation is unsatisfiable at cycle " +
@@ -200,16 +205,8 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
     });
 
     // Collect warnings in deterministic property order.
-    for (const auto& res : report.results) {
-        if (!res.isCover() && res.vacuous) {
-            report.warnings.push_back("property '" + res.name + "' is vacuous: " + res.detail);
-        } else if (!res.isCover() && res.vacuityUnknown) {
-            report.warnings.push_back("vacuity check for property '" + res.name +
-                                      "' is inconclusive: " + res.detail);
-        }
-        if (res.cex && !res.cex->warning.empty())
-            report.warnings.push_back(res.name + ": " + res.cex->warning);
-    }
+    for (const auto& res : report.results)
+        prover::appendResultWarnings(res, report.warnings);
 
     return report;
 }

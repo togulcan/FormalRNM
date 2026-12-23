@@ -1,4 +1,4 @@
-# proverlib: Formal verification engines (COI pruning, BMC, unbounded k-Induction,
+# proverlib: Formal verification engines (COI pruning, BMC, unbounded k-Induction, Spacer,
 # cover witnesses, vacuity checking), report formatting, and VCD writer, backed by Z3.
 add_library(
   proverlib STATIC
@@ -9,6 +9,7 @@ add_library(
   vacuity.cpp
   bmc_engine.cpp
   kinduction_engine.cpp
+  spacer_engine.cpp
   model_checker.cpp
   report_formatter.cpp
   smt_exporter.cpp

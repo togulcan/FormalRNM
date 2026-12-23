@@ -115,7 +115,7 @@ module prover_stress_mixed_bounds (
       ((swap_a == 1.25 && swap_b == 2.75) || (swap_a == 2.75 && swap_b == 1.25)) &&
       ((pre_swap_diff == 1.5) || (pre_swap_diff == -1.5)));
   p_nba_swap_period2: assert property (@(posedge clk) disable iff (!rst_n)
-      $past(swap_a, 2) == swap_a);
+      ($past(rst_n, 1) && $past(rst_n, 2)) |-> $past(swap_a, 2) == swap_a);
   p_nba_pre_diff_mag: assert property (@(posedge clk)
       (pre_swap_diff == 1.5) || (pre_swap_diff == -1.5));
 

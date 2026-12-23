@@ -36,3 +36,19 @@ if(UNIX AND NOT APPLE AND (CMAKE_CXX_FLAGS MATCHES "fsanitize=address"
 endif()
 
 set_tests_properties("python: bindings" PROPERTIES ENVIRONMENT "${_py_test_env}")
+
+# Co-simulation against Icarus Verilog, an implementation that shares no code with this project.
+find_program(IVERILOG_EXECUTABLE iverilog)
+find_program(VVP_EXECUTABLE vvp)
+if(IVERILOG_EXECUTABLE AND VVP_EXECUTABLE)
+  add_test(
+    NAME "cosim: icarus"
+    COMMAND
+      Python::Interpreter "${PROJECT_SOURCE_DIR}/tests/cosim/cosim.py" --formalrnm
+      "$<TARGET_FILE:formalrnm>" --iverilog "${IVERILOG_EXECUTABLE}" --vvp
+      "${VVP_EXECUTABLE}" --min-compared 2000)
+  set_tests_properties(
+    "cosim: icarus" PROPERTIES ENVIRONMENT "${_py_test_env}" PROCESSORS 4 LABELS "cosim")
+else()
+  message(STATUS "iverilog not found: co-simulation tests are disabled")
+endif()

@@ -358,6 +358,7 @@ top = "uvlo_monitor"
 reset = "rst_n"
 max_loop_iterations = 512
 max_inline_depth = 32
+multiclock = true
 
 [check]
 depth = 12
@@ -371,6 +372,7 @@ jobs = 4
 
     CHECK(job.convert.maxLoopIterations == 512);
     CHECK(job.convert.maxInlineDepth == 32);
+    CHECK(job.convert.multiClock);
     CHECK(job.check.depth == 12);
     CHECK(job.check.engine == Engine::KInduction);
     CHECK(job.check.simplePath == false);
@@ -399,6 +401,7 @@ depth = 10
     CHECK(s.getOption("jobs") == "4");
     CHECK(s.getOption("max_loop_iterations") == "512");
     CHECK(s.getOption("max_inline_depth") == "32");
+    CHECK(s.getOption("multiclock") == "1");
 
     s.setOption("timeout_ms", "1000").setOption("jobs", "2").setOption("simple_path", "true");
     CHECK(s.checkOptions().timeoutMs == 1000);

@@ -148,6 +148,12 @@ Session& Session::setAutoAsyncReset(bool enable) {
     return *this;
 }
 
+Session& Session::setMultiClock(bool enable) {
+    convert_.multiClock = enable;
+    invalidateConversion();
+    return *this;
+}
+
 Session& Session::setMaxLoopIterations(uint32_t limit) {
     if (limit == 0)
         throw std::invalid_argument("max_loop_iterations must be positive");

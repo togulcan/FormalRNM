@@ -5,6 +5,7 @@
 #include "ast_converter_base.hpp"
 #include "ir.hpp"
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,6 +65,18 @@ private:
     void convertCombinationalBlock(const slang::ast::Statement& body, const std::string& loc);
     void convertSequentialBlock(const slang::ast::Statement& body, bool initiallyClocked,
                                 const std::string& loc);
+    /// Multi-clock mode: any list of edge or level-sensitive events.
+    void convertEventBlock(const slang::ast::Statement& body,
+                           const std::vector<const slang::ast::SignalEventControl*>& events,
+                           const std::string& loc);
+    void convertClockedBody(const slang::ast::Statement& body, const std::string& loc);
+
+    using UpdateFn = std::function<void(ir::SignalId, const ir::ExprPtr&)>;
+    /// Calls `bindFn` with the final value of every module-level variable that was written.
+    void forEachModuleUpdate(const ConvertContext::Env& blockEnv, const ConvertContext::Env& nbaEnv,
+                             const UpdateFn& bindFn);
+    /// Converts one branch in isolation (e.g. a reset branch, for initial values).
+    void convertBranchUpdates(const slang::ast::Statement& branch, const UpdateFn& bindFn);
     void convertInitialBlock(const slang::ast::Statement& body, const std::string& loc);
 
     bool isConfiguredResetEvent(const slang::ast::SignalEventControl& ev) const;
