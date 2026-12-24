@@ -52,6 +52,19 @@
 #include <tuple>
 #include <vector>
 
+// Read by LeakSanitizer, unused in other builds. Suppresses one leak in Z3 (4.16.0, and master as
+// of 2026-12-24): when a time limit expires in `spacer::context::create_children`
+// (src/muz/spacer/spacer_context.cpp), the exception skips the `dealloc(deriv)` for the
+// `derivation` that it has allocated but not yet handed to `kid->set_derivation(deriv)`.
+// No upstream issue was found for it; it is not the leak of Z3 PR #10199. Remove this once Z3
+// holds `deriv` in a `scoped_ptr`.
+//
+// It matches only with the ASAN_OPTIONS that tests/CMakeLists.txt sets for "audit: spacer".
+extern "C" const char* __lsan_default_suppressions();
+extern "C" const char* __lsan_default_suppressions() {
+    return "leak:spacer::context::create_children\n";
+}
+
 namespace {
 
 using namespace formalrnm;
