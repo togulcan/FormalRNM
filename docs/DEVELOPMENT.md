@@ -124,13 +124,13 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "sar_adc_1lsb_proof"
 ```
 
 ### Published Designs
-`tests/dragonphy`, `tests/opentitan_adc`, `tests/opentitan_adc_ctrl`, and `tests/sar_adc` verify designs of other projects. `rtl/` holds their unmodified files; our checkers are next to it, and `verify.tcl` states the expected verdicts.
+`tests/dragonphy`, `tests/opentitan_adc`, `tests/opentitan_adc_ctrl`, `tests/opentitan_adc_ctrl_ip`, and `tests/sar_adc` verify designs of other projects. `rtl/` holds their unmodified files; our checkers are next to it, and `verify.tcl` states the expected verdicts.
 
 ```bash
 ctest --preset conan-relwithdebinfo --output-on-failure -L design
 ```
 
-If k-induction cannot prove a property of a large design, prove lemmas about its counters and registers first and assume them in a second run, as `tests/opentitan_adc_ctrl` does.
+If k-induction cannot prove a property of a large design, prove lemmas about its counters and registers first and assume them in a second run, as `tests/opentitan_adc_ctrl` does. In a very large design, assume only the lemmas that a proof needs, and prove blocks such as clock crossings separately; see `tests/opentitan_adc_ctrl_ip`.
 
 To add a design, check first that its licence allows a copy here. Keep its licence file, and record the repository and commit in the folder's `README.md`.
 

@@ -33,6 +33,7 @@ private:
     static const std::unordered_map<std::string_view, Handler>& handlers();
 
     ir::ExprPtr countOnes(const std::string& name, Args args, const Env& env);
+    ir::ExprPtr isUnknown(const std::string& name, Args args, const Env& env);
     ir::ExprPtr intToReal(const std::string& name, Args args, const Env& env);
     ir::ExprPtr realToInt(const std::string& name, Args args, const Env& env);
     ir::ExprPtr randomValue(const std::string& name, Args args, const Env& env);

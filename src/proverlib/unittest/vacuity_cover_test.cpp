@@ -482,6 +482,21 @@ TEST_CASE("Delayed enable monitor (|=> pattern) cover hit, vacuity, and COI pari
     }
 }
 
+TEST_CASE("A wire that reads other bits of itself is not a combinational cycle", "[vacuity]") {
+    TransitionSystem ts;
+    ts.top = "chain";
+    const auto x = ts.addSignal({.name = "x", .sort = Sort::bv(2), .kind = SignalKind::Input});
+    const auto y = ts.addSignal({.name = "y", .sort = Sort::bv(2), .kind = SignalKind::Wire});
+    // y[0] = x, y[1] = y[0]
+    ts.signals[y].def =
+        mkExpr(Op::Concat, Sort::bv(2), {mkExtract(ts.ref(y), 0, 0), mkExtract(ts.ref(x), 0, 0)});
+    CHECK_FALSE(ConsistencyChecker::hasCombinationalOrInitCycle(ts));
+    // y[0] = y[1], y[1] = y[0]
+    ts.signals[y].def =
+        mkExpr(Op::Concat, Sort::bv(2), {mkExtract(ts.ref(y), 0, 0), mkExtract(ts.ref(y), 1, 1)});
+    CHECK(ConsistencyChecker::hasCombinationalOrInitCycle(ts));
+}
+
 TEST_CASE("VacuityChecker reports UNSAT transition relation, unknown vacuity, and TS warnings",
           "[vacuity]") {
     SECTION("unsatisfiable transition relation in VacuityChecker") {

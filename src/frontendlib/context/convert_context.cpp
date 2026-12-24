@@ -189,6 +189,20 @@ ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const 
     return id;
 }
 
+ir::ExprPtr ConvertContext::atStart() {
+    if (!atStart_) {
+        atStart_ = ts_.addSignal({
+            .name = "__mon_at_start",
+            .sort = ir::Sort::boolean(),
+            .kind = ir::SignalKind::State,
+            .next = ir::mkFalse(),
+            .init = ir::mkTrue(),
+            .isMonitor = true,
+        });
+    }
+    return ts_.ref(*atStart_);
+}
+
 ir::SignalId ConvertContext::synthesizeObligation(const std::string& prefix,
                                                   const ir::ExprPtr& next) {
     const auto id = synthesizeMonitor(prefix, ir::Sort::boolean(), ir::mkFalse(), next);

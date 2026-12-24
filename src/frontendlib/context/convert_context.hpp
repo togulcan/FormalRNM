@@ -133,6 +133,8 @@ public:
     /// A register that observes the design for an assertion or a sampled value function.
     ir::SignalId synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
                                    const ir::ExprPtr& init, const ir::ExprPtr& next);
+    /// True in cycle 0 (tick 0 in multi-clock mode) only.
+    ir::ExprPtr atStart();
     /// A one-bit monitor for a pending evaluation attempt, which `disable iff` cancels.
     ir::SignalId synthesizeObligation(const std::string& prefix, const ir::ExprPtr& next);
     /// Turns `disable iff` into a signal that is observed at every tick, not sampled.
@@ -251,6 +253,7 @@ private:
     std::optional<ir::SignalId> resetSigId_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
+    std::optional<ir::SignalId> atStart_;
     uint32_t unknownCounter_ = 0;
     bool finalizing_ = false;
 

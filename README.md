@@ -85,6 +85,7 @@ FormalRNM is tested on published designs of other projects, not only on its own 
 | [DragonPHY](tests/dragonphy/) (Stanford) — receiver datapath (16 lanes) and clock recovery loop of a high-speed link, behind a real-valued channel and ADC | Every lane recovers the transmitted bit in spite of interference and noise; phase detector range and phase steps stay within limits | Proven for all cycles |
 | [OpenTitan ADC](tests/opentitan_adc/) (lowRISC) — dual-channel ADC of the Earl Grey chip | Conversion result is within 1 LSB of the input voltage; conversion protocol | Proven for all cycles |
 | [OpenTitan ADC controller](tests/opentitan_adc_ctrl/) (lowRISC) — state machine, filters, and interrupts of the controller, connected to the ADC above | A wake-up filter fires only if the voltages at the pins are in its window; the controller respects the ADC's power-up time; OpenTitan's own assertions | Proven for all cycles |
+| [Complete OpenTitan ADC controller](tests/opentitan_adc_ctrl_ip/) (lowRISC) — the same controller with its bus interface, 32 registers, and 26 clock crossings (13,000 lines) | A filter fires only if the voltage at the pin is in the window that software wrote over the bus; the clock crossings work for unrelated clocks; OpenTitan's own assertions | Proven for all cycles; the complete controller runs with one clock, the clock crossings also with two |
 | [SAR ADC](tests/sar_adc/) — 8 bits, with a capacitor DAC model | Output code is within 1 LSB of the sampled voltage | Holds for one full conversion (28 clock ticks) |
 
 Each design also has a check that must fail, such as a receiver with too much noise or a power-up time that is too short, so that a tool that accepts everything would be noticed. The proofs hold for the assumptions stated in the checkers.
@@ -201,4 +202,4 @@ For contributor guidelines and advanced testing workflows, see [docs/DEVELOPMENT
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The designs in `tests/dragonphy/rtl`, `tests/opentitan_adc/rtl`, `tests/opentitan_adc_ctrl/rtl`, and `tests/sar_adc/rtl` belong to their authors and are under the Apache License 2.0, which is included in each folder.
+MIT — see [LICENSE](LICENSE). The designs in `tests/dragonphy/rtl`, `tests/opentitan_adc/rtl`, `tests/opentitan_adc_ctrl/rtl`, `tests/opentitan_adc_ctrl_ip/rtl`, and `tests/sar_adc/rtl` belong to their authors and are under the Apache License 2.0, which is included in each folder.

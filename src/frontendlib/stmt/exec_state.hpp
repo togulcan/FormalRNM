@@ -29,6 +29,8 @@ struct ProcessState {
     /// The non-blocking assignments made so far, if this is clocked code.
     const Env* pendingNba = nullptr;
     uint32_t callDepth = 0;
+    /// An `initial` block has passed a delay, so its variables have no time-0 value any more.
+    bool afterDelay = false;
 };
 
 /// Whether a subroutine has returned, and with which value.

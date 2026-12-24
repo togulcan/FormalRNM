@@ -86,6 +86,10 @@ void TargetWriter::writeAggregate(const ast::Expression& lhs, const LeafValueLis
 }
 
 void TargetWriter::checkWrite(const EnvKey& key, const Env& targetEnv) const {
+    if (process_.afterDelay && ctx_.findSignal(key)) {
+        throw ConvertError("assignment to '" + std::string(key.root->name) + key.path.str() +
+                           "' after a delay in an initial block is not supported");
+    }
     if (process_.region == Region::Function && ctx_.findSignal(key)) {
         throw ConvertError("a function called in an expression assigns '" +
                            std::string(key.root->name) + key.path.str() +

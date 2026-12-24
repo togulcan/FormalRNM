@@ -70,7 +70,6 @@ foreach {property message} {
     {$past(a, 65)}                      "bound (64)"
     {$past(a, 1, b, @(posedge c))}      "multiple clock domains"
     {$rose(a, @(posedge c))}            "multiple clock domains"
-    {$isunknown(v)}                     "$isunknown"
     {a |=> @(posedge b) c}              "clock"
     {a |=> @(negedge clk) c}            "clock"
 } {

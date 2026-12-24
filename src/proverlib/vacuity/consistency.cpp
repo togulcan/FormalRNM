@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "consistency.hpp"
 
+#include "bit_dependency.hpp"
 #include "coi.hpp"
 #include "dependency_graph.hpp"
 #include "unrolling_session.hpp"
@@ -35,8 +36,12 @@ bool ConsistencyChecker::hasCombinationalOrInitCycle(const ir::TransitionSystem&
     for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
         const auto& sig = ts.signals[id];
         const auto any = [](ir::SignalId) { return true; };
+        // Bits of a wire that are computed from other bits of it can still be ordered.
+        const auto unlessOrdered = [&](ir::SignalId dep) {
+            return dep != id || ir::hasBitLevelSelfLoop(sig, id);
+        };
         if (sig.kind == ir::SignalKind::Wire && sig.def)
-            graph.addReads(id, sig.def, any);
+            graph.addReads(id, sig.def, unlessOrdered);
         else if (sig.kind == ir::SignalKind::State && sig.init)
             graph.addReads(id, sig.init, any);
     }

@@ -66,8 +66,17 @@ struct TclShell::Impl {
             Tcl_DeleteInterp(interp);
     }
 
+    struct FlushAtExit {
+        std::ostream& out;
+        ~FlushAtExit() { out.flush(); }
+    };
+
     static int dispatch(ClientData cd, Tcl_Interp* ip, int objc, Tcl_Obj* const objv[]) {
         auto* bound = static_cast<BoundCommand*>(cd);
+        // `puts` has its own buffer. Flushing both keeps the output in order in a file or pipe.
+        if (Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT))
+            (void)Tcl_Flush(channel);
+        const FlushAtExit flush{bound->ctx->out};
         try {
             return bound->cmd->execute(ip, objc, objv, *bound->ctx);
         } catch (const std::exception& ex) {

@@ -115,13 +115,25 @@ void ProcessConverter::convertInitial(const ast::Statement& body, const std::str
     Env blocking;
     Env nba;
     const auto region = stmt_.enterRegion(Region::Initial);
+    const auto time = stmt_.startTime();
+    const size_t numProperties = ts().properties.size();
     stmt_.convert(body, {blocking, nba, ir::mkTrue()});
+    checkOnlyAtStart(numProperties);
     if (!nba.empty())
         throw ConvertError("non-blocking assignment (<=) is not supported in initial blocks");
     for (const auto& [key, val] : blocking) {
         if (auto id = ctx_.findSignal(key))
             ctx_.drivers().bindExplicitInit(*id, val, /*fromVarDecl=*/false, loc);
     }
+}
+
+void ProcessConverter::checkOnlyAtStart(size_t firstProperty) {
+    auto& properties = ts().properties;
+    if (firstProperty == properties.size())
+        return;
+    const ir::ExprPtr atStart = ctx_.atStart();
+    for (size_t i = firstProperty; i < properties.size(); ++i)
+        properties[i].enable = ir::mkAnd(atStart, properties[i].enable);
 }
 
 ProcessConverter::EventList ProcessConverter::signalEvents(const ast::TimingControl& timing,

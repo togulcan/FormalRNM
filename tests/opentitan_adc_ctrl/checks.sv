@@ -24,11 +24,7 @@ module adc_system_checks
   always_comb m_range0: assume (a0 >= 0.0 && a0 <= 2.3);
   always_comb m_range1: assume (a1 >= 0.0 && a1 <= 2.3);
 
-  // Software may enable, disable or reset the controller at any time, but sets the timing and the
-  // filters only once.
-  m_config: assume property (disable iff (1'b0) ##1
-      $stable(regs.adc_pd_ctl) && $stable(regs.adc_sample_ctl) && $stable(regs.adc_lp_sample_ctl) &&
-      $stable(regs.adc_chn0_filter_ctl) && $stable(regs.adc_chn1_filter_ctl));
+  // Every register may change in every cycle, but the power-up time is never below the minimum.
   always_comb m_powerup: assume (regs.adc_pd_ctl.pwrup_time.q >= MIN_POWERUP);
 
   // The voltages that the ADC sampled for the two result registers.

@@ -24,7 +24,8 @@ public:
     explicit ConsistencyChecker(const ir::TransitionSystem& ts) : ts_(ts) {}
 
     /// Returns true if the Wire::def / State::init dependency graph contains a cycle. Without
-    /// one, the transition relation cannot contradict itself.
+    /// one, the transition relation cannot contradict itself. A wire that reads itself counts
+    /// only if one of its bits depends on itself.
     static bool hasCombinationalOrInitCycle(const ir::TransitionSystem& ts);
 
     /// Checks the assumption-free transition relation `I(s_0) /\ T(s_0..s_t)`.

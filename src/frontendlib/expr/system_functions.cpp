@@ -38,6 +38,7 @@ const std::unordered_map<std::string_view, SystemFunctions::Handler>& SystemFunc
         {"$countones", &SystemFunctions::countOnes},
         {"$onehot", &SystemFunctions::countOnes},
         {"$onehot0", &SystemFunctions::countOnes},
+        {"$isunknown", &SystemFunctions::isUnknown},
         {"$itor", &SystemFunctions::intToReal},
         {"$rtoi", &SystemFunctions::realToInt},
         {"size", &SystemFunctions::arraySize},
@@ -115,6 +116,14 @@ ir::ExprPtr SystemFunctions::countOnes(const std::string& name, Args args, const
         return sums[0];
     return ir::mkExpr(name == "$onehot" ? ir::Op::Eq : ir::Op::Le, ir::Sort::boolean(),
                       {sums[0], ir::mkBV(1, 32, /*isSigned=*/true)});
+}
+
+/// Never true, because signals have no unknown bits in the model.
+ir::ExprPtr SystemFunctions::isUnknown(const std::string& name, Args args, const Env& env) {
+    onlyArg(name, args, env);
+    ctx_.diag().warnOnce(name + " is always 0 in the 2-state model, so assertions that a signal is "
+                                "known do not check anything");
+    return ir::mkFalse();
 }
 
 ir::ExprPtr SystemFunctions::intToReal(const std::string& name, Args args, const Env& env) {

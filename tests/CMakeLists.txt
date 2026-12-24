@@ -114,9 +114,11 @@ if(FORMALRNM_ENABLE_TCL)
   add_subdirectory(regression)
 
   # --- Published designs of other projects, with bound checkers ---------------
-  foreach(_design dragonphy opentitan_adc opentitan_adc_ctrl sar_adc)
+  foreach(_design dragonphy opentitan_adc opentitan_adc_ctrl opentitan_adc_ctrl_ip sar_adc)
     add_test(NAME "design: ${_design}"
              COMMAND $<TARGET_FILE:formalrnm> "${CMAKE_CURRENT_SOURCE_DIR}/${_design}/verify.tcl")
     set_tests_properties("design: ${_design}" PROPERTIES LABELS "design" TIMEOUT 900)
   endforeach()
+  # Proves properties in parallel (`set_jobs 4`).
+  set_tests_properties("design: opentitan_adc_ctrl_ip" PROPERTIES PROCESSORS 4)
 endif()

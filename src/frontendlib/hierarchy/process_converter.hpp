@@ -51,6 +51,8 @@ private:
     void convertLevelSensitive(const slang::ast::Statement& body, const EventList& events,
                                const std::string& loc);
     void convertInitial(const slang::ast::Statement& body, const std::string& loc);
+    /// Limits the properties from `firstProperty` on to cycle 0.
+    void checkOnlyAtStart(size_t firstProperty);
     void convertSequential(const slang::ast::Statement& body, bool isAlwaysFF,
                            const std::string& loc);
     /// Single-clock mode: one clock edge, optionally with one asynchronous reset edge.

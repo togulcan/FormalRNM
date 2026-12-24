@@ -148,4 +148,42 @@ expect_verdicts "string literals" {
     endmodule
 } {a_value HOLD a_compare HOLD a_short HOLD a_inside HOLD a_not_in FAIL a_member HOLD a_wrong FAIL}
 
+# Assertions in an initial block run once, at time 0. An assumption there does not hold forever.
+expect_verdicts "initial assertions" {
+    `timescale 1ns/1ps
+    module m (input logic clk, rst_n, d, output logic [3:0] q, output logic seen);
+      always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) q <= 0; else q <= q + 1;
+      always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) seen <= 0; else seen <= seen | d;
+      logic settled;
+      assign settled = 1'b1;
+      initial begin
+        a_start: assert (q == 0);
+        #1ps;
+        a_after_delay: assert (settled);
+        a_wrong: assert (q == 1);
+      end
+      initial m_start: assume (!d);
+      initial a_assumed: assert (!d);
+      a_not_ever: assert property (@(posedge clk) !seen);
+    endmodule
+} {a_start HOLD a_after_delay HOLD a_wrong FAIL a_assumed HOLD a_not_ever FAIL}
+foreach {tag body message} {
+    long_delay        {initial begin #5ns; assert (x); end}            "delay control"
+    late_assignment   {initial begin #1ps; x = 1; end}                 "after a delay"
+    initial_property  {initial assert property (@(posedge clk) x);}    "concurrent assertions"
+} {
+    expect_rejected $tag "`timescale 1ns/1ps\nmodule m (input logic clk); logic x;\n$body\nendmodule" \
+        $message
+}
+
+# There are no unknown bits in the model, so `$isunknown` is 0 (with a warning).
+expect_verdicts "isunknown" {
+    module m (input logic clk, input logic [3:0] x);
+      a_known:   assert property (@(posedge clk) !$isunknown(x));
+      a_unknown: assert property (@(posedge clk) $isunknown(x));
+    endmodule
+} {a_known HOLD a_unknown FAIL}
+
 regression_done
