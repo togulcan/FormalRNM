@@ -10,12 +10,10 @@ namespace formalrnm {
 class KInductionEngine final : public ModelChecker {
 public:
     Engine engineKind() const override { return Engine::KInduction; }
-    CheckReport check(const ir::TransitionSystem& ts, const CheckOptions& options) const override;
 
-private:
-    static PropertyResult proveSingleProperty(const ir::TransitionSystem& origTs,
-                                              const ir::Property& origProp,
-                                              const CheckOptions& options);
+protected:
+    void run(const ir::TransitionSystem& ts, const Targets& targets, const CheckOptions& options,
+             CheckReport& report) const override;
 };
 
 } // namespace formalrnm

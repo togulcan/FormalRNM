@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "ir_validator.hpp"
 
+#include "bit_dependency.hpp"
+#include "dependency_graph.hpp"
+
 #include <cstdint>
 #include <sstream>
 #include <unordered_set>
@@ -185,12 +188,14 @@ void validateExpr(const TransitionSystem& ts, const ExprPtr& e, const std::strin
 
         case Op::Extract:
             if (needArity(1)) {
-                if (!e->args[0]->sort.isBV() || !e->sort.isBV() ||
-                    !std::holds_alternative<SliceRange>(e->payload) || e->lo() > e->hi() ||
-                    e->hi() >= e->args[0]->sort.width ||
-                    e->sort.width != e->hi() - e->lo() + 1) {
-                    errors.push_back(ctx + ": Extract [" + std::to_string(e->hi()) + ":" +
-                                     std::to_string(e->lo()) + "] invalid for operand sort " +
+                const auto* range = std::get_if<SliceRange>(&e->payload);
+                if (!range) {
+                    errors.push_back(ctx + ": Extract without a bit range");
+                } else if (!e->args[0]->sort.isBV() || !e->sort.isBV() || range->lo > range->hi ||
+                           range->hi >= e->args[0]->sort.width ||
+                           e->sort.width != range->hi - range->lo + 1) {
+                    errors.push_back(ctx + ": Extract [" + std::to_string(range->hi) + ":" +
+                                     std::to_string(range->lo) + "] invalid for operand sort " +
                                      e->args[0]->sort.str() + " and result sort " + e->sort.str());
                 }
             }
@@ -215,151 +220,23 @@ void validateExpr(const TransitionSystem& ts, const ExprPtr& e, const std::strin
     }
 }
 
-void collectSelfRefsInSubexpr(const ExprPtr& e, SignalId selfId, uint32_t totalW, uint32_t outLo,
-                              uint32_t outHi, std::vector<std::vector<uint32_t>>& bitDeps,
-                              std::unordered_set<const Expr*>& visited) {
-    if (!e || !visited.insert(e.get()).second)
-        return;
-    if (e->op == Op::Extract && e->args.size() == 1 && e->args[0] && e->args[0]->op == Op::Var &&
-        e->args[0]->var() == selfId) {
-        for (uint32_t ob = outLo; ob <= outHi && ob < totalW; ++ob) {
-            for (uint32_t ib = e->lo(); ib <= e->hi() && ib < totalW; ++ib)
-                bitDeps[ob].push_back(ib);
-        }
-        return;
-    }
-    if (e->op == Op::Var && e->var() == selfId) {
-        for (uint32_t ob = outLo; ob <= outHi && ob < totalW; ++ob) {
-            for (uint32_t ib = 0; ib < totalW; ++ib)
-                bitDeps[ob].push_back(ib);
-        }
-        return;
-    }
-    for (const auto& arg : e->args)
-        collectSelfRefsInSubexpr(arg, selfId, totalW, outLo, outHi, bitDeps, visited);
-}
-
-void collectConcatBitDeps(const ExprPtr& e, SignalId selfId, uint32_t totalW, uint32_t outLo,
-                          uint32_t outHi, std::vector<std::vector<uint32_t>>& bitDeps) {
-    if (!e)
-        return;
-    if (e->op == Op::Concat) {
-        uint32_t curHi = outHi;
-        for (const auto& part : e->args) {
-            uint32_t pw = part->sort.width;
-            if (pw == 0 || curHi + 1 < pw)
-                break;
-            uint32_t partLo = curHi + 1 - pw;
-            collectConcatBitDeps(part, selfId, totalW, partLo, curHi, bitDeps);
-            if (partLo == 0)
-                break;
-            curHi = partLo - 1;
-        }
-        return;
-    }
-    std::unordered_set<const Expr*> visited;
-    collectSelfRefsInSubexpr(e, selfId, totalW, outLo, outHi, bitDeps, visited);
-}
-
-bool hasBitLevelSelfLoop(const Signal& sig, SignalId selfId) {
-    if (!sig.sort.isBV() || sig.sort.width == 0 || sig.sort.width > 128 || !sig.def)
-        return true;
-    const uint32_t w = sig.sort.width;
-    std::vector<std::vector<uint32_t>> bitDeps(w);
-    collectConcatBitDeps(sig.def, selfId, w, 0, w - 1, bitDeps);
-
-    std::vector<uint8_t> color(w, 0);
-    auto dfs = [&](auto&& self, uint32_t u) -> bool {
-        color[u] = 1;
-        for (uint32_t v : bitDeps[u]) {
-            if (v >= w)
-                continue;
-            if (color[v] == 1)
-                return true;
-            if (color[v] == 0 && self(self, v))
-                return true;
-        }
-        color[u] = 2;
-        return false;
-    };
-    for (uint32_t b = 0; b < w; ++b) {
-        if (color[b] == 0 && dfs(dfs, b))
-            return true;
-    }
-    return false;
-}
-
-void collectWireDeps(const TransitionSystem& ts, const ExprPtr& e,
-                     std::unordered_set<const Expr*>& visited, std::vector<SignalId>& deps) {
-    if (!e || !visited.insert(e.get()).second)
-        return;
-    if (e->op == Op::Var) {
-        if (e->var() < ts.signals.size() && ts.signals[e->var()].kind == SignalKind::Wire)
-            deps.push_back(e->var());
-        return;
-    }
-    for (const auto& a : e->args)
-        collectWireDeps(ts, a, visited, deps);
-}
-
 void detectCombinationalLoops(const TransitionSystem& ts, std::vector<std::string>& errors) {
-    const size_t n = ts.signals.size();
-    // 0 = unvisited, 1 = on DFS stack, 2 = completely explored (acyclic).
-    std::vector<uint8_t> color(n, 0);
-    std::vector<SignalId> stack;
-    std::vector<std::vector<SignalId>> adj(n);
-
-    for (SignalId id = 0; id < n; ++id) {
-        if (ts.signals[id].kind == SignalKind::Wire && ts.signals[id].def) {
-            std::unordered_set<const Expr*> visitedExprs;
-            std::vector<SignalId> rawDeps;
-            collectWireDeps(ts, ts.signals[id].def, visitedExprs, rawDeps);
-            std::unordered_set<SignalId> seen;
-            for (SignalId v : rawDeps) {
-                if (!seen.insert(v).second)
-                    continue;
-                if (v == id && !hasBitLevelSelfLoop(ts.signals[id], id))
-                    continue;
-                adj[id].push_back(v);
-            }
-        }
+    DependencyGraph graph(ts.signals.size());
+    for (SignalId id = 0; id < ts.signals.size(); ++id) {
+        const auto& sig = ts.signals[id];
+        if (sig.kind != SignalKind::Wire)
+            continue;
+        graph.addReads(id, sig.def, [&](SignalId dep) {
+            return ts.signals[dep].kind == SignalKind::Wire &&
+                   (dep != id || hasBitLevelSelfLoop(sig, id));
+        });
     }
-
-    auto dfs = [&](auto&& self, SignalId u) -> bool {
-        color[u] = 1;
-        stack.push_back(u);
-        for (SignalId v : adj[u]) {
-            if (color[v] == 1) {
-                // Reconstruct cycle path starting at v.
-                std::ostringstream oss;
-                oss << "combinational loop detected: ";
-                bool started = false;
-                for (SignalId node : stack) {
-                    if (node == v)
-                        started = true;
-                    if (started)
-                        oss << ts.signals[node].name << " -> ";
-                }
-                oss << ts.signals[v].name;
-                errors.push_back(oss.str());
-                return true;
-            }
-            if (color[v] == 0) {
-                if (self(self, v))
-                    return true;
-            }
-        }
-        stack.pop_back();
-        color[u] = 2;
-        return false;
-    };
-
-    for (SignalId id = 0; id < n; ++id) {
-        if (ts.signals[id].kind == SignalKind::Wire && color[id] == 0) {
-            stack.clear();
-            dfs(dfs, id);
-        }
-    }
+    graph.forEachCycle([&](const std::vector<SignalId>& cycle) {
+        std::string path;
+        for (SignalId id : cycle)
+            path += ts.signals[id].name + " -> ";
+        errors.push_back("combinational loop detected: " + path + ts.signals[cycle.front()].name);
+    });
 }
 
 } // namespace

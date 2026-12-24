@@ -7,10 +7,20 @@
 
 namespace formalrnm {
 
-class BmcEngine final : public ModelChecker {
+class BmcEngine : public ModelChecker {
 public:
     Engine engineKind() const override { return Engine::Bmc; }
-    CheckReport check(const ir::TransitionSystem& ts, const CheckOptions& options) const override;
+
+protected:
+    void run(const ir::TransitionSystem& ts, const Targets& targets, const CheckOptions& options,
+             CheckReport& report) const override;
+    bool checksAssumptions(const ir::TransitionSystem& ts,
+                           const CheckOptions& options) const override;
+
+private:
+    /// Searches all properties in one unrolling of the complete design.
+    void runShared(const ir::TransitionSystem& ts, const Targets& targets,
+                   const CheckOptions& options, CheckReport& report) const;
 };
 
 } // namespace formalrnm

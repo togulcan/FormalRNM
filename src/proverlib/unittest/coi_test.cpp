@@ -2,7 +2,7 @@
 // Unit tests for Cone-of-Influence (COI) pruning and counterexample lifting.
 
 #include "bmc.hpp"
-#include "cex_extractor.hpp"
+#include "trace_lifter.hpp"
 #include "coi.hpp"
 #include "ir.hpp"
 
@@ -238,12 +238,9 @@ TEST_CASE("COI counterexample lifting marks pruned signals unknown and warns whe
     prunedCex.failCycle = 0;
     prunedCex.cycles = {{.cycle = 0, .values = {TraceValue::bv("0101")}}};
 
-    std::vector<std::string> warnings;
-    auto cex = prover::CounterexampleExtractor::lift(prunedCex, ts, coi, &warnings);
+    auto cex = prover::TraceLifter(ts, coi).lift(prunedCex);
     CHECK(cex.hasUnknownSignals);
     CHECK_FALSE(cex.warning.empty());
-    REQUIRE(warnings.size() == 1);
-    CHECK(warnings[0] == cex.warning);
 
     REQUIRE(cex.cycles.size() == 1);
     REQUIRE(cex.cycles[0].values.size() == 3);

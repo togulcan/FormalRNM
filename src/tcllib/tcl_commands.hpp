@@ -6,15 +6,12 @@
 
 #include "tcl_command.hpp"
 
-#include <memory>
-#include <vector>
-
 namespace formalrnm::tcl {
 
-using TclCommandList = std::vector<std::unique_ptr<TclCommand>>;
-
 void registerDesignCommands(TclCommandList& cmds);
-void registerProverCommands(TclCommandList& cmds);
+void registerOptionCommands(TclCommandList& cmds);
+void registerCheckCommands(TclCommandList& cmds);
+void registerExportCommands(TclCommandList& cmds);
 void registerUtilityCommands(TclCommandList& cmds);
 
 } // namespace formalrnm::tcl

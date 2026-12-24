@@ -377,10 +377,10 @@ TEST_CASE("TclShell stress: all registered SessionOptionSpecs and interleaved ch
     REQUIRE(shell.eval(script));
     CHECK(shell.lastResult() == "alpha 1234 567890 uvlo_monitor");
 
-    // 2. Every option in sessionOptionSpecs() must be callable via BOTH `get_option`/`set_option`
+    // 2. Every option in optionSpecs() must be callable via BOTH `get_option`/`set_option`
     //    AND its auto-registered Tcl setter command (and `::frnm::` qualified form).
-    for (const auto& spec : sessionOptionSpecs()) {
-        std::string curVal = spec.get(shell.session());
+    for (const auto& spec : optionSpecs()) {
+        std::string curVal = spec.get(shell.session().config());
         REQUIRE(shell.eval("get_option " + std::string(spec.name)));
         CHECK(shell.lastResult() == curVal);
         REQUIRE(shell.eval("set_option " + std::string(spec.name) + " " + curVal));

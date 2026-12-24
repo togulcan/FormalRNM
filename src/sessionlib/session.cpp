@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "session.hpp"
 
-#include "model_checker.hpp"
 #include "vcd.hpp"
 
 #include <stdexcept>
@@ -30,68 +29,74 @@ void Session::invalidateProof() {
         state_ = State::Converted;
 }
 
-Session& Session::read(std::string file) {
+FrontendOptions& Session::editFrontend() {
     invalidateElaboration();
-    frontend_.files.push_back(std::move(file));
+    return config_.frontend;
+}
+
+ConvertOptions& Session::editConvert() {
+    invalidateConversion();
+    return config_.convert;
+}
+
+CheckOptions& Session::editCheck() {
+    invalidateProof();
+    return config_.check;
+}
+
+Session& Session::read(std::string file) {
+    editFrontend().files.push_back(std::move(file));
     return *this;
 }
 
 Session& Session::readFiles(std::vector<std::string> files) {
-    invalidateElaboration();
+    auto& staged = editFrontend().files;
     for (auto& f : files)
-        frontend_.files.push_back(std::move(f));
+        staged.push_back(std::move(f));
     return *this;
 }
 
 Session& Session::addDefine(std::string define) {
-    invalidateElaboration();
-    frontend_.defines.push_back(std::move(define));
+    editFrontend().defines.push_back(std::move(define));
     return *this;
 }
 
 Session& Session::addIncludeDir(std::string dir) {
-    invalidateElaboration();
-    frontend_.includeDirs.push_back(std::move(dir));
+    editFrontend().includeDirs.push_back(std::move(dir));
     return *this;
 }
 
 Session& Session::setParam(std::string name, std::string value) {
     if (name.empty() || value.empty())
         throw std::invalid_argument("parameter name and value must be non-empty");
-    invalidateElaboration();
-    frontend_.params[std::move(name)] = std::move(value);
+    editFrontend().params[std::move(name)] = std::move(value);
     return *this;
 }
 
 Session& Session::clearParams() {
-    invalidateElaboration();
-    frontend_.params.clear();
+    editFrontend().params.clear();
     return *this;
 }
 
 Session& Session::setTop(std::string topModule) {
-    invalidateElaboration();
-    frontend_.top = std::move(topModule);
+    editFrontend().top = std::move(topModule);
     return *this;
 }
 
 Session& Session::clearTop() {
-    invalidateElaboration();
-    frontend_.top.reset();
+    editFrontend().top.reset();
     return *this;
 }
 
 Session& Session::applyJob(const JobConfig& job) {
     reset();
-    frontend_ = job.frontend;
-    convert_ = job.convert;
-    check_ = job.check;
+    config_ = job;
     return *this;
 }
 
 bool Session::elaborate() {
     invalidateElaboration();
-    auto res = FrontendDriver(frontend_).elaborate();
+    auto res = FrontendDriver(config_.frontend).elaborate();
     diagnostics_ = std::move(res.diagnostics);
     if (!res.ok())
         return false;
@@ -109,172 +114,154 @@ const ir::TransitionSystem& Session::convert() {
             throw std::runtime_error("elaboration failed:\n" + diagnostics_);
     }
 
-    ts_ = AstConverter(*design_, convert_).convert();
+    ts_ = AstConverter(*design_, config_.convert).convert();
     report_.reset();
     state_ = State::Converted;
     return *ts_;
 }
 
+void Session::ensureConverted() {
+    if (state_ < State::Converted)
+        convert();
+}
+
 Session& Session::setReset(std::string signal, bool activeLow) {
-    if (signal.empty())
-        throw std::invalid_argument("reset signal name must be non-empty");
-    if (signal[0] == '!') {
+    if (signal.starts_with('!')) {
         signal.erase(signal.begin());
         if (signal.empty())
             throw std::invalid_argument("reset signal name must be non-empty after '!'");
     }
-    convert_.reset = ResetConfig{.signal = std::move(signal), .activeLow = activeLow};
-    invalidateConversion();
+    if (signal.empty())
+        throw std::invalid_argument("reset signal name must be non-empty");
+    editConvert().reset = ResetConfig{.signal = std::move(signal), .activeLow = activeLow};
     return *this;
 }
 
 Session& Session::clearReset() {
-    convert_.reset.reset();
-    convert_.autoAsyncReset = true;
-    invalidateConversion();
+    editConvert().reset.reset();
+    editConvert().autoAsyncReset = true;
     return *this;
 }
 
 Session& Session::disableReset() {
-    convert_.reset.reset();
-    convert_.autoAsyncReset = false;
-    invalidateConversion();
+    editConvert().reset.reset();
+    editConvert().autoAsyncReset = false;
     return *this;
 }
 
 Session& Session::setAutoAsyncReset(bool enable) {
-    convert_.autoAsyncReset = enable;
-    invalidateConversion();
+    editConvert().autoAsyncReset = enable;
     return *this;
 }
 
 Session& Session::setMultiClock(bool enable) {
-    convert_.multiClock = enable;
-    invalidateConversion();
+    editConvert().multiClock = enable;
     return *this;
 }
 
 Session& Session::setMaxLoopIterations(uint32_t limit) {
     if (limit == 0)
         throw std::invalid_argument("max_loop_iterations must be positive");
-    convert_.maxLoopIterations = limit;
-    invalidateConversion();
+    editConvert().maxLoopIterations = limit;
     return *this;
 }
 
 Session& Session::setMaxInlineDepth(uint32_t depth) {
     if (depth == 0)
         throw std::invalid_argument("max_inline_depth must be positive");
-    convert_.maxInlineDepth = depth;
-    invalidateConversion();
+    editConvert().maxInlineDepth = depth;
     return *this;
 }
 
 Session& Session::setDepth(uint32_t depth) {
-    check_.depth = depth;
-    invalidateProof();
+    editCheck().depth = depth;
     return *this;
 }
 
 Session& Session::setEngine(Engine engine) {
-    check_.engine = engine;
-    invalidateProof();
+    editCheck().engine = engine;
     return *this;
 }
 
 Session& Session::setEnableCoi(bool enable) {
-    check_.enableCoi = enable;
-    invalidateProof();
+    editCheck().enableCoi = enable;
     return *this;
 }
 
 Session& Session::setCheckVacuity(bool enable) {
-    check_.checkVacuity = enable;
-    invalidateProof();
+    editCheck().checkVacuity = enable;
     return *this;
 }
 
 Session& Session::setStrictVacuity(bool enable) {
-    check_.strictVacuity = enable;
-    invalidateProof();
+    editCheck().strictVacuity = enable;
     return *this;
 }
 
 Session& Session::setSimplePath(bool enable) {
-    check_.simplePath = enable;
-    invalidateProof();
+    editCheck().simplePath = enable;
     return *this;
 }
 
 Session& Session::setTimeoutMs(uint32_t timeoutMs) {
-    check_.timeoutMs = timeoutMs;
-    invalidateProof();
+    editCheck().timeoutMs = timeoutMs;
     return *this;
 }
 
 Session& Session::setRlimit(uint64_t rlimit) {
-    check_.rlimit = rlimit;
-    invalidateProof();
+    editCheck().rlimit = rlimit;
     return *this;
 }
 
 Session& Session::setJobs(uint32_t jobs) {
-    check_.jobs = jobs;
-    invalidateProof();
+    editCheck().jobs = jobs;
     return *this;
 }
 
 Session& Session::selectProperty(std::string propertyName) {
-    check_.property = std::move(propertyName);
-    invalidateProof();
+    editCheck().property = std::move(propertyName);
     return *this;
 }
 
 Session& Session::clearPropertySelection() {
-    check_.property.reset();
-    invalidateProof();
+    editCheck().property.reset();
     return *this;
 }
 
 Session& Session::setShowMonitors(bool show) {
-    check_.showMonitors = show;
+    config_.check.showMonitors = show; // presentation only: results stay valid
     return *this;
 }
 
 Session& Session::setOption(std::string_view name, std::string_view value) {
-    const auto* spec = findSessionOption(name);
-    if (!spec)
-        throw std::invalid_argument("unknown session option: '" + std::string(name) + "'");
-    spec->set(*this, value);
+    const OptionSpec& spec = requireOption(name);
+    spec.set(config_, value);
+    if (spec.affectsConversion())
+        invalidateConversion();
+    else if (spec.name != "show_monitors") // see setShowMonitors
+        invalidateProof();
     return *this;
 }
 
 std::string Session::getOption(std::string_view name) const {
-    const auto* spec = findSessionOption(name);
-    if (!spec)
-        throw std::invalid_argument("unknown session option: '" + std::string(name) + "'");
-    return spec->get(*this);
+    return requireOption(name).get(config_);
 }
 
 const CheckReport& Session::prove() {
-    if (state_ < State::Converted)
-        convert();
-    report_ = ModelChecker::create(check_.engine)->check(*ts_, check_);
+    ensureConverted();
+    report_ = check(*ts_, config_.check);
     state_ = State::Proved;
     return *report_;
 }
 
-std::optional<uint32_t> Session::checkAssumptions() {
-    if (state_ < State::Converted)
-        convert();
-    return VacuityChecker(*ts_).checkAssumptions(check_.depth, check_.enableCoi, check_.timeoutMs,
-                                                 check_.rlimit);
+ConsistencyChecker::Outcome Session::checkAssumptions() {
+    ensureConverted();
+    return ConsistencyChecker(*ts_).checkAssumptions(config_.check);
 }
 
 VacuityReport Session::checkVacuity() {
-    if (state_ < State::Converted)
-        convert();
-    return VacuityChecker(*ts_).check(check_);
+    ensureConverted();
+    return VacuityChecker(*ts_).check(config_.check);
 }
 
 bool Session::writeVcd(const std::string& path,
@@ -282,7 +269,7 @@ bool Session::writeVcd(const std::string& path,
     if (!ts_ || !report_)
         throw std::logic_error("cannot write VCD before prove() has run");
 
-    VcdWriter writer(*ts_, check_.showMonitors);
+    VcdWriter writer(*ts_, config_.check.showMonitors);
     std::vector<const PropertyResult*> candidates;
     for (const auto& res : report_->results)
         candidates.push_back(&res);
@@ -299,43 +286,26 @@ bool Session::writeVcd(const std::string& path,
     return false;
 }
 
-std::string Session::exportSmt(SmtFormat format, const std::optional<std::string>& propertyName,
-                               const std::optional<SmtExportOptions>& overrideOptions) {
-    if (state_ < State::Converted)
-        convert();
-    SmtExportOptions opts;
-    if (overrideOptions) {
-        opts = *overrideOptions;
-    } else {
-        opts.format = format;
-        opts.depth = check_.depth;
-        opts.enableCoi = check_.enableCoi;
-        opts.property = propertyName ? propertyName : check_.property;
-    }
-    return SmtExporter(*ts_).exportString(opts);
+SmtExportOptions Session::exportOptions() const {
+    SmtExportOptions options;
+    options.depth = config_.check.depth;
+    options.enableCoi = config_.check.enableCoi;
+    options.property = config_.check.property;
+    return options;
 }
 
-void Session::writeSmt(const std::string& path, SmtFormat format,
-                       const std::optional<std::string>& propertyName,
-                       const std::optional<SmtExportOptions>& overrideOptions) {
-    if (state_ < State::Converted)
-        convert();
-    SmtExportOptions opts;
-    if (overrideOptions) {
-        opts = *overrideOptions;
-    } else {
-        opts.format = format;
-        opts.depth = check_.depth;
-        opts.enableCoi = check_.enableCoi;
-        opts.property = propertyName ? propertyName : check_.property;
-    }
-    SmtExporter(*ts_).writeFile(path, opts);
+std::string Session::exportSmt(const SmtExportOptions& options) {
+    ensureConverted();
+    return SmtExporter(*ts_).exportString(options);
+}
+
+void Session::writeSmt(const std::string& path, const SmtExportOptions& options) {
+    ensureConverted();
+    SmtExporter(*ts_).writeFile(path, options);
 }
 
 void Session::reset() {
-    frontend_ = {};
-    convert_ = {};
-    check_ = {};
+    config_ = {};
     invalidateElaboration();
 }
 

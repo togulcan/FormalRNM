@@ -81,12 +81,14 @@ TEST_CASE("parseCliArgs parses run command with overrides", "[cli]") {
 
     CHECK(cmd.kind == CliCommand::Kind::RunJob);
     CHECK(cmd.jobFile == "examples/uvlo_monitor.toml");
-    CHECK(cmd.overrideDepth == 20);
-    CHECK(cmd.overrideEngine == Engine::KInduction);
-    CHECK(cmd.overrideEnableCoi == false);
-    CHECK(cmd.overrideProperty == "p_reset_when_low");
-    CHECK(cmd.overrideVcd == "cex.vcd");
-    CHECK(cmd.overrideDumpIr == true);
+    JobConfig job;
+    cmd.applyOverrides(job);
+    CHECK(job.check.depth == 20);
+    CHECK(job.check.engine == Engine::KInduction);
+    CHECK(job.check.enableCoi == false);
+    CHECK(job.check.property == "p_reset_when_low");
+    CHECK(job.vcdPath == "cex.vcd");
+    CHECK(job.dumpIr == true);
 }
 
 TEST_CASE("parseCliArgs parses elaborate command", "[cli]") {
@@ -251,8 +253,10 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
                                          FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.toml",
                                          "--no-vacuity", "--strict-vacuity"};
         auto runCmd = CliParser().parse(static_cast<int>(runToml.size()), runToml.data());
-        CHECK(runCmd.overrideCheckVacuity == false);
-        CHECK(runCmd.overrideStrictVacuity == true);
+        JobConfig job;
+        runCmd.applyOverrides(job);
+        CHECK(job.check.checkVacuity == false);
+        CHECK(job.check.strictVacuity == true);
 
         std::vector<const char*> badRunTcl{"formalrnm", "run", "script.tcl", "--strict-vacuity"};
         CHECK_THROWS_AS(CliParser().parse(static_cast<int>(badRunTcl.size()), badRunTcl.data()),

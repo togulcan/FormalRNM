@@ -3,7 +3,8 @@
 // Command dispatcher executing parsed `CliCommand` requests.
 #pragma once
 
-#include "cli_parser.hpp"
+#include "cli_command.hpp"
+#include "session.hpp"
 
 #include <iosfwd>
 
@@ -25,6 +26,9 @@ public:
     int execute(const CliCommand& cmd);
 
 private:
+    /// Applies and elaborates `job`, and prints the diagnostics. Returns false on failure.
+    bool load(Session& session, const JobConfig& job);
+
     int runElaborate(const JobConfig& job);
     int runCheck(const JobConfig& job);
     int runExport(const CliCommand& cmd);

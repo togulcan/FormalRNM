@@ -1,40 +1,37 @@
 // SPDX-License-Identifier: MIT
 #include "cli_runner.hpp"
 
+#include "cli_parser.hpp"
 #include "tcl_shell.hpp"
 
 #include <slang/ast/symbols/InstanceSymbols.h>
 
 #include <iostream>
-#include <stdexcept>
+#include <exception>
 
 namespace formalrnm {
 
 CliRunner::CliRunner(std::ostream& out, std::ostream& err) : out_(out), err_(err) {}
 
+bool CliRunner::load(Session& session, const JobConfig& job) {
+    session.applyJob(job);
+    const bool ok = session.elaborate();
+    err_ << session.lastDiagnostics();
+    return ok;
+}
+
 int CliRunner::runElaborate(const JobConfig& job) {
     Session session;
-    session.applyJob(job);
-    if (!session.elaborate()) {
-        err_ << session.lastDiagnostics();
+    if (!load(session, job))
         return 2;
-    }
-    if (!session.lastDiagnostics().empty())
-        err_ << session.lastDiagnostics();
     out_ << "Elaborated top module: " << session.design()->top().name << '\n';
     return 0;
 }
 
 int CliRunner::runCheck(const JobConfig& job) {
     Session session;
-    session.applyJob(job);
-
-    if (!session.elaborate()) {
-        err_ << session.lastDiagnostics();
+    if (!load(session, job))
         return 2;
-    }
-    if (!session.lastDiagnostics().empty())
-        err_ << session.lastDiagnostics();
 
     const auto& ts = session.convert();
     if (job.dumpIr)
@@ -42,11 +39,8 @@ int CliRunner::runCheck(const JobConfig& job) {
 
     const auto& report = session.prove();
     out_ << formatReport(ts, report, job.check.showMonitors);
-
-    if (job.vcdPath) {
-        if (session.writeVcd(*job.vcdPath))
-            out_ << "Wrote counterexample VCD to " << *job.vcdPath << '\n';
-    }
+    if (job.vcdPath && session.writeVcd(*job.vcdPath))
+        out_ << "Wrote counterexample VCD to " << *job.vcdPath << '\n';
 
     // Scripts and CI jobs look only at the exit code, so a run that established nothing must not
     // look like a success: no property to check, or assumptions that exclude every behaviour.
@@ -56,80 +50,25 @@ int CliRunner::runCheck(const JobConfig& job) {
 
 int CliRunner::runExport(const CliCommand& cmd) {
     Session session;
-    session.applyJob(cmd.job);
-
-    if (!session.elaborate()) {
-        err_ << session.lastDiagnostics();
+    if (!load(session, cmd.job))
         return 2;
-    }
-    if (!session.lastDiagnostics().empty())
-        err_ << session.lastDiagnostics();
 
-    SmtExportOptions opts;
-    opts.format = cmd.exportFormat;
-    opts.depth = cmd.job.check.depth;
-    opts.enableCoi = cmd.job.check.enableCoi;
-    opts.property = cmd.job.check.property;
-    opts.logic = cmd.exportLogic;
-    opts.includeGetModel = cmd.exportGetModel;
-
+    SmtExportOptions options = session.exportOptions();
+    options.format = cmd.exportFormat;
+    options.logic = cmd.exportLogic;
+    options.includeGetModel = cmd.exportGetModel;
     if (cmd.exportOutput) {
-        session.writeSmt(*cmd.exportOutput, opts.format, opts.property, opts);
-        out_ << "Wrote " << toString(opts.format) << " export to " << *cmd.exportOutput << '\n';
+        session.writeSmt(*cmd.exportOutput, options);
+        out_ << "Wrote " << toString(options.format) << " export to " << *cmd.exportOutput << '\n';
     } else {
-        out_ << session.exportSmt(opts.format, opts.property, opts);
+        out_ << session.exportSmt(options);
     }
     return 0;
 }
 
 int CliRunner::runJob(const CliCommand& cmd) {
-    auto job = JobConfigLoader::loadFile(cmd.jobFile);
-    if (cmd.overrideDepth)
-        job.check.depth = *cmd.overrideDepth;
-    if (cmd.overrideEngine)
-        job.check.engine = *cmd.overrideEngine;
-    if (cmd.overrideEnableCoi)
-        job.check.enableCoi = *cmd.overrideEnableCoi;
-    if (cmd.overrideCheckVacuity)
-        job.check.checkVacuity = *cmd.overrideCheckVacuity;
-    if (cmd.overrideStrictVacuity)
-        job.check.strictVacuity = *cmd.overrideStrictVacuity;
-    if (cmd.overrideSimplePath)
-        job.check.simplePath = *cmd.overrideSimplePath;
-    if (cmd.overrideTimeoutMs)
-        job.check.timeoutMs = *cmd.overrideTimeoutMs;
-    if (cmd.overrideRlimit)
-        job.check.rlimit = *cmd.overrideRlimit;
-    if (cmd.overrideJobs)
-        job.check.jobs = *cmd.overrideJobs;
-    if (cmd.overrideMaxLoopIterations)
-        job.convert.maxLoopIterations = *cmd.overrideMaxLoopIterations;
-    if (cmd.overrideMultiClock)
-        job.convert.multiClock = true;
-    if (cmd.overrideMaxInlineDepth)
-        job.convert.maxInlineDepth = *cmd.overrideMaxInlineDepth;
-    if (cmd.overrideProperty)
-        job.check.property = *cmd.overrideProperty;
-    if (cmd.overrideVcd)
-        job.vcdPath = *cmd.overrideVcd;
-    if (cmd.overrideDumpIr)
-        job.dumpIr = *cmd.overrideDumpIr;
-    if (cmd.overrideShowMonitors)
-        job.check.showMonitors = *cmd.overrideShowMonitors;
-    if (cmd.overrideNoReset) {
-        job.convert.reset.reset();
-        job.convert.autoAsyncReset = false;
-    } else if (cmd.overrideReset) {
-        bool activeLow = cmd.overrideResetActiveLow.value_or(
-            job.convert.reset ? job.convert.reset->activeLow : true);
-        job.convert.reset = ResetConfig{.signal = *cmd.overrideReset, .activeLow = activeLow};
-    } else if (cmd.overrideResetActiveLow) {
-        if (!job.convert.reset) {
-            throw std::runtime_error(
-                "'--reset-active-low'/'--reset-active-high' requires a configured reset signal");
-        }
-        job.convert.reset->activeLow = *cmd.overrideResetActiveLow;
-    }
+    JobConfig job = JobConfigLoader::loadFile(cmd.jobFile);
+    cmd.applyOverrides(job);
     return runCheck(job);
 }
 

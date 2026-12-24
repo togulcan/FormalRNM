@@ -12,7 +12,7 @@
 #include "frontend.hpp"
 #include "ir.hpp"
 #include "job_config.hpp"
-#include "session_options.hpp"
+#include "option_registry.hpp"
 #include "smt_exporter.hpp"
 
 #include <cstdint>
@@ -82,7 +82,7 @@ public:
     Session& clearPropertySelection();
     Session& setShowMonitors(bool show);
 
-    /// Unified string-keyed option access backed by `sessionOptionSpecs()`.
+    /// Unified string-keyed option access backed by `optionSpecs()`.
     Session& setOption(std::string_view name, std::string_view value);
     std::string getOption(std::string_view name) const;
 
@@ -91,8 +91,7 @@ public:
     const CheckReport& prove();
 
     /// Checks whether all `Assume` constraints remain jointly satisfiable up to `depth`.
-    /// Returns the earliest conflicting cycle, or `std::nullopt` if consistent.
-    std::optional<uint32_t> checkAssumptions();
+    ConsistencyChecker::Outcome checkAssumptions();
 
     /// Runs standalone assumption consistency + assertion trigger reachability checking.
     VacuityReport checkVacuity();
@@ -103,22 +102,23 @@ public:
     bool writeVcd(const std::string& path,
                   const std::optional<std::string>& propertyName = std::nullopt) const;
 
+    /// Export options that follow from the configuration: depth, COI, and selected property.
+    SmtExportOptions exportOptions() const;
+
     /// Exports the converted transition system as an SMT-LIB2, VMT, or CHC string.
     /// Automatically calls `convert()` if not yet converted.
-    std::string exportSmt(SmtFormat format = SmtFormat::Smt2,
-                          const std::optional<std::string>& propertyName = std::nullopt,
-                          const std::optional<SmtExportOptions>& overrideOptions = std::nullopt);
+    std::string exportSmt(const SmtExportOptions& options);
 
     /// Writes the exported SMT-LIB2, VMT, or CHC encoding to `path`.
-    void writeSmt(const std::string& path, SmtFormat format = SmtFormat::Smt2,
-                  const std::optional<std::string>& propertyName = std::nullopt,
-                  const std::optional<SmtExportOptions>& overrideOptions = std::nullopt);
+    void writeSmt(const std::string& path, const SmtExportOptions& options);
 
     // --- Inspection & lifecycle ---------------------------------------------
     State state() const { return state_; }
-    const FrontendOptions& frontendOptions() const { return frontend_; }
-    const ConvertOptions& convertOptions() const { return convert_; }
-    const CheckOptions& checkOptions() const { return check_; }
+    /// The complete configuration.
+    const JobConfig& config() const { return config_; }
+    const FrontendOptions& frontendOptions() const { return config_.frontend; }
+    const ConvertOptions& convertOptions() const { return config_.convert; }
+    const CheckOptions& checkOptions() const { return config_.check; }
     const std::string& lastDiagnostics() const { return diagnostics_; }
 
     const Design* design() const { return design_.get(); }
@@ -130,14 +130,18 @@ public:
     void reset();
 
 private:
+    /// The inputs of a stage. Asking for them drops the results that depend on them.
+    FrontendOptions& editFrontend();
+    ConvertOptions& editConvert();
+    CheckOptions& editCheck();
+
+    void ensureConverted();
     void invalidateElaboration();
     void invalidateConversion();
     void invalidateProof();
 
     State state_ = State::Empty;
-    FrontendOptions frontend_;
-    ConvertOptions convert_;
-    CheckOptions check_;
+    JobConfig config_;
     std::string diagnostics_;
     std::unique_ptr<Design> design_;
     std::optional<ir::TransitionSystem> ts_;

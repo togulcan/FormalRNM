@@ -42,6 +42,25 @@ struct Signal {
     /// Set for the global clock of a single-clock design and its aliases, unless the design reads
     /// the clock as data. Each cycle ends with this edge, and the signal's value has no meaning.
     ClockEdge clockEdge = ClockEdge::None;
+
+    /// Calls `fn` on each expression of the signal; expressions that are absent are skipped.
+    template <typename Fn>
+    void forEachExpr(Fn&& fn) {
+        visitExprs(*this, fn);
+    }
+    template <typename Fn>
+    void forEachExpr(Fn&& fn) const {
+        visitExprs(*this, fn);
+    }
+
+private:
+    template <typename Self, typename Fn>
+    static void visitExprs(Self& self, Fn&& fn) {
+        for (auto* e : {&self.def, &self.init, &self.next}) {
+            if (*e)
+                fn(*e);
+        }
+    }
 };
 
 } // namespace formalrnm::ir

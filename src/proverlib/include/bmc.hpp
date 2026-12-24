@@ -5,10 +5,13 @@
 #pragma once
 
 #include "bmc_engine.hpp"
+#include "check_options.hpp"
+#include "consistency.hpp"
 #include "kinduction_engine.hpp"
 #include "model_checker.hpp"
 #include "report.hpp"
 #include "report_formatter.hpp"
+#include "spacer_engine.hpp"
 #include "vacuity.hpp"
 
 namespace formalrnm {

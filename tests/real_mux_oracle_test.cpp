@@ -6,14 +6,11 @@
 // and must be proven (and any other value refuted).
 
 #include "bmc.hpp"
-#include "convert.hpp"
-#include "frontend.hpp"
+#include "frontend_test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <numeric>
@@ -173,8 +170,6 @@ std::string equalsTable(const std::string& e, const std::vector<Rat>& table) {
 
 TEST_CASE("Real expressions over multiplexers have their exact value", "[reals][oracle]") {
     constexpr int kPerModule = 8;
-    const auto path = std::filesystem::temp_directory_path() /
-                      ("formalrnm_real_mux_" + std::to_string(std::random_device{}()) + ".sv");
     int distinct = 0;
     for (uint32_t seed = 1; seed <= 40; ++seed) {
         Generator gen(seed);
@@ -219,11 +214,7 @@ TEST_CASE("Real expressions over multiplexers have their exact value", "[reals][
         }
         sv += "endmodule\n";
         INFO("seed " << seed << "\n" << sv);
-        std::ofstream(path) << sv;
-        auto elab = elaborate({.files = {path.string()}});
-        INFO(elab.diagnostics);
-        REQUIRE(elab.ok());
-        const auto rep = check(convert(*elab.design),
+        const auto rep = check(test::convertInline(sv),
                                {.depth = 1, .checkVacuity = false, .timeoutMs = 60000, .jobs = 1});
         REQUIRE(rep.results.size() == 2 * kPerModule);
         for (const auto& r : rep.results) {
@@ -232,7 +223,6 @@ TEST_CASE("Real expressions over multiplexers have their exact value", "[reals][
                   (r.name.starts_with("p_right") ? "PASS" : "FAIL"));
         }
     }
-    std::filesystem::remove(path);
     std::cout << "[REAL ORACLE] expressions=" << 40 * kPerModule << " selector-dependent="
               << distinct << '\n';
     CHECK(distinct >= 100);

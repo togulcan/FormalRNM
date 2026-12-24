@@ -9,5 +9,6 @@ NB_MODULE(_formalrnm, m) {
 
     formalrnm::pybind::bindIrTypes(m);
     formalrnm::pybind::bindProverTypes(m);
+    formalrnm::pybind::bindJobTypes(m);
     formalrnm::pybind::bindSessionTypes(m);
 }

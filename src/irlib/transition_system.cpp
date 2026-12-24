@@ -48,6 +48,14 @@ std::vector<const Property*> TransitionSystem::selectCheckables(
     return out;
 }
 
+TransitionSystem TransitionSystem::withoutContents() const {
+    TransitionSystem out;
+    out.top = top;
+    out.warnings = warnings;
+    out.eventDriven = eventDriven;
+    return out;
+}
+
 bool TransitionSystem::hasState() const {
     for (const auto& sig : signals) {
         if (sig.kind == SignalKind::State)

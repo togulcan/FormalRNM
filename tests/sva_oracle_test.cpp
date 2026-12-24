@@ -5,15 +5,12 @@
 // lowers the same properties to monitor registers.
 
 #include "bmc.hpp"
-#include "convert.hpp"
-#include "frontend.hpp"
+#include "frontend_test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <array>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -32,25 +29,6 @@ constexpr int kCycles = 16;
 /// `$past` depth used at most. Properties are disabled before this cycle, so that the documented
 /// "no check until history exists" rule does not matter here.
 constexpr int kHistory = 3;
-
-ir::TransitionSystem compile(const std::string& sv) {
-    static int counter = 0;
-    const auto path = std::filesystem::temp_directory_path() /
-                      ("formalrnm_sva_oracle_" + std::to_string(std::random_device{}()) + "_" +
-                       std::to_string(++counter) + ".sv");
-    std::ofstream(path) << sv;
-    struct Cleanup {
-        std::filesystem::path p;
-        ~Cleanup() {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-        }
-    } cleanup{path};
-    auto elab = elaborate({.files = {path.string()}});
-    INFO(elab.diagnostics);
-    REQUIRE(elab.ok());
-    return convert(*elab.design);
-}
 
 using Wave = std::array<bool, kCycles>;
 
@@ -350,7 +328,7 @@ TEST_CASE("Random SVA properties agree with the attempts on the waveform", "[sva
             props.push_back(gen.next(i));
         const std::string sv = gen.design(props);
         INFO("seed " << seed << "\n" << sv);
-        const auto rep = check(compile(sv), {.depth = kCycles,
+        const auto rep = check(test::convertInline(sv), {.depth = kCycles,
                                              .enableCoi = seed % 2 == 0,
                                              .checkVacuity = false,
                                              .jobs = 1});

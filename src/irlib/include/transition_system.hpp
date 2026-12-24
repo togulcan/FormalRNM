@@ -39,6 +39,19 @@ struct TransitionSystem {
     std::vector<const Property*> selectCheckables(const std::optional<std::string>& name) const;
     bool hasState() const;
 
+    /// Calls `fn` on every expression of every signal and property.
+    template <typename Fn>
+    void forEachExpr(Fn&& fn) {
+        for (auto& sig : signals)
+            sig.forEachExpr(fn);
+        for (auto& prop : properties)
+            prop.forEachExpr(fn);
+    }
+
+    /// A copy without signals and properties. Passes that rebuild a system start from it, so that
+    /// attributes added to this struct are not lost on the way.
+    TransitionSystem withoutContents() const;
+
 private:
     std::unordered_map<std::string, SignalId> byName;
 

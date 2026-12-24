@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "ir_printer.hpp"
 
+#include "expr_visitor.hpp"
+
+#include <algorithm>
+#include <limits>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
 namespace formalrnm::ir {
 
@@ -49,7 +55,76 @@ const char* IrPrinter::opName(Op op) {
     return "?";
 }
 
-void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
+namespace {
+
+/// Writes one expression, with names for shared subexpressions if it would become too long.
+class ExprWriter {
+public:
+    ExprWriter(const TransitionSystem& ts, const ExprPtr& root) : ts_(ts) {
+        if (treeSize(root) > IrPrinter::kMaxInlineNodes)
+            findShared(root);
+    }
+
+    std::string write(const ExprPtr& root) {
+        std::ostringstream os;
+        printNode(os, root);
+        // Printing a definition may give names to further nodes.
+        for (size_t i = 0; i < named_.size(); ++i) {
+            os << (i == 0 ? " where " : ", ") << '%' << i + 1 << " = ";
+            const ExprPtr definition = named_[i]; // a copy: `named_` may grow meanwhile
+            printNode(os, definition);
+        }
+        return os.str();
+    }
+
+private:
+    /// Shared nodes with fewer nodes than this are repeated: a name would not be shorter.
+    static constexpr size_t kMinNamedNodes = 8;
+
+    /// Number of nodes of `e` written out in full, limited to avoid an overflow.
+    size_t treeSize(const ExprPtr& e) {
+        if (auto it = sizes_.find(e.get()); it != sizes_.end())
+            return it->second;
+        size_t size = 1;
+        for (const auto& arg : e->args)
+            size = std::min(size + treeSize(arg), std::numeric_limits<size_t>::max() / 2);
+        sizes_.emplace(e.get(), size);
+        return size;
+    }
+
+    void findShared(const ExprPtr& e) {
+        if (!visited_.insert(e.get()).second) {
+            if (treeSize(e) >= kMinNamedNodes)
+                names_.emplace(e.get(), 0);
+            return;
+        }
+        for (const auto& arg : e->args)
+            findShared(arg);
+    }
+
+    void print(std::ostream& os, const ExprPtr& e) {
+        const auto it = names_.find(e.get());
+        if (it == names_.end()) {
+            printNode(os, e);
+            return;
+        }
+        if (it->second == 0) {
+            named_.push_back(e);
+            it->second = named_.size();
+        }
+        os << '%' << it->second;
+    }
+
+    void printNode(std::ostream& os, const ExprPtr& e);
+
+    const TransitionSystem& ts_;
+    std::unordered_map<const Expr*, size_t> sizes_;
+    VisitedSet visited_;
+    std::unordered_map<const Expr*, size_t> names_; ///< Number of a shared node, or 0 before use.
+    std::vector<ExprPtr> named_;                    ///< Node `%i` at position `i - 1`.
+};
+
+void ExprWriter::printNode(std::ostream& os, const ExprPtr& e) {
     switch (e->op) {
         case Op::ConstBV: {
             const auto& b = e->bits();
@@ -61,16 +136,16 @@ void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
         case Op::ConstReal: os << e->text(); return;
         case Op::Var: os << ts_.signals.at(e->var()).name; return;
         case Op::Extract:
-            printExpr(os, e->args[0]);
+            print(os, e->args[0]);
             os << '[' << e->hi() << ':' << e->lo() << ']';
             return;
         case Op::Ite:
             os << '(';
-            printExpr(os, e->args[0]);
+            print(os, e->args[0]);
             os << " ? ";
-            printExpr(os, e->args[1]);
+            print(os, e->args[1]);
             os << " : ";
-            printExpr(os, e->args[2]);
+            print(os, e->args[2]);
             os << ')';
             return;
         default: break;
@@ -78,14 +153,14 @@ void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
 
     if (e->args.size() == 2 && e->op != Op::Concat) {
         os << '(';
-        printExpr(os, e->args[0]);
-        os << ' ' << opName(e->op) << ' ';
-        printExpr(os, e->args[1]);
+        print(os, e->args[0]);
+        os << ' ' << IrPrinter::opName(e->op) << ' ';
+        print(os, e->args[1]);
         os << ')';
         return;
     }
 
-    os << opName(e->op);
+    os << IrPrinter::opName(e->op);
     if (e->op == Op::ZExt || e->op == Op::SExt || e->op == Op::RealToIntRound ||
         e->op == Op::RealToIntTrunc)
         os << '<' << e->sort.width << '>';
@@ -93,16 +168,14 @@ void IrPrinter::printExpr(std::ostream& os, const ExprPtr& e) const {
     for (size_t i = 0; i < e->args.size(); ++i) {
         if (i)
             os << ", ";
-        printExpr(os, e->args[i]);
+        print(os, e->args[i]);
     }
     os << ')';
 }
 
-std::string IrPrinter::formatExpr(const ExprPtr& e) const {
-    std::ostringstream os;
-    printExpr(os, e);
-    return os.str();
-}
+} // namespace
+
+std::string IrPrinter::formatExpr(const ExprPtr& e) const { return ExprWriter(ts_, e).write(e); }
 
 std::string IrPrinter::dump() const {
     std::ostringstream os;

@@ -1,14 +1,20 @@
 # tcllib: Tcl scripting and interactive REPL shell bound to Session.
 add_library(
   tcllib STATIC
+  tcl_args.cpp
+  tcl_command.cpp
   tcl_shell.cpp
-  tcl_design_commands.cpp
-  tcl_prover_commands.cpp
-  tcl_utility_commands.cpp)
+  commands/check_commands.cpp
+  commands/design_commands.cpp
+  commands/export_commands.cpp
+  commands/option_commands.cpp
+  commands/utility_commands.cpp)
 add_library(formalrnm::tcllib ALIAS tcllib)
 
 target_include_directories(
-  tcllib PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  tcllib
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tcllib PUBLIC formalrnm::sessionlib)
 if(FORMALRNM_ENABLE_TCL)
   target_link_libraries(tcllib PRIVATE formalrnm::tcl)

@@ -7,12 +7,11 @@
 #include "bmc.hpp"
 #include "convert.hpp"
 #include "frontend.hpp"
+#include "frontend_test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -35,19 +34,9 @@ ir::TransitionSystem load(const std::string& path, bool multiClock) {
 }
 
 ir::TransitionSystem compile(const std::string& sv, bool multiClock) {
-    static int counter = 0;
-    const auto path = std::filesystem::temp_directory_path() /
-                      ("formalrnm_mc_oracle_" + std::to_string(std::random_device{}()) + "_" +
-                       std::to_string(++counter) + ".sv");
-    std::ofstream(path) << sv;
-    struct Cleanup {
-        std::filesystem::path p;
-        ~Cleanup() {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-        }
-    } cleanup{path};
-    return load(path.string(), multiClock);
+    ConvertOptions opts;
+    opts.multiClock = multiClock;
+    return test::convertInline(sv, {}, opts);
 }
 
 constexpr int kTicks = 14;

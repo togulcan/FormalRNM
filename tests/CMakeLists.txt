@@ -16,7 +16,8 @@ add_test(NAME "smoke: slang + z3" COMMAND smoke_test)
 
 # --- End-to-end regression suite across examples/ ---------------------------
 add_executable(e2e_regression_tests e2e_regression_test.cpp)
-target_link_libraries(e2e_regression_tests PRIVATE formalrnm::frontendlib
+target_link_libraries(e2e_regression_tests PRIVATE formalrnm::exportlib
+                                                  formalrnm::frontendlib
                                                    formalrnm::proverlib
                                                    Catch2::Catch2WithMain)
 target_compile_definitions(e2e_regression_tests PRIVATE ${FORMALRNM_TEST_DEFS})
@@ -24,24 +25,34 @@ formalrnm_apply_warnings(e2e_regression_tests)
 add_test(NAME "regression: e2e" COMMAND e2e_regression_tests "[e2e]")
 
 # --- Independent Z3-free trace replay, COI/engine & vacuity audit -----------
-add_executable(verification_audit_tests verification_audit_test.cpp)
-target_link_libraries(verification_audit_tests PRIVATE formalrnm::frontendlib
+add_executable(
+  verification_audit_tests
+  audit/audit_designs.cpp
+  audit/expression_audit_test.cpp
+  audit/semantics_audit_test.cpp
+  audit/spacer_audit_test.cpp
+  audit/trace_replay_audit_test.cpp)
+target_link_libraries(verification_audit_tests PRIVATE formalrnm::frontend_testing
                                                        formalrnm::proverlib
                                                        Catch2::Catch2WithMain)
 target_compile_definitions(verification_audit_tests PRIVATE ${FORMALRNM_TEST_DEFS})
 formalrnm_apply_warnings(verification_audit_tests)
 add_test(NAME "audit: trace replay and cross-checks"
-         COMMAND verification_audit_tests "[audit]~[spacer]")
+         COMMAND verification_audit_tests "[audit]~[spacer]~[oracle]~[semantics]~[vacuity]")
+add_test(NAME "audit: vacuity sweep" COMMAND verification_audit_tests "[vacuity]")
+add_test(NAME "audit: language semantics"
+         COMMAND verification_audit_tests "[oracle],[semantics]")
 add_test(NAME "audit: spacer" COMMAND verification_audit_tests "[spacer]")
 # Z3 is built without frame pointers, so ASan's fast unwinder stops at `memory::allocate` and the
-# LeakSanitizer suppression in verification_audit_test.cpp could not match the leaking function.
+# LeakSanitizer suppression in spacer_audit_test.cpp could not match the leaking function.
 # The slow unwinder is affordable only with few frames, and not for the other audit tests.
 set_tests_properties("audit: spacer" PROPERTIES ENVIRONMENT_MODIFICATION
     "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=5")
 
 # --- Proof engines against exhaustive explicit-state search ------------------
 add_executable(engine_oracle_tests engine_oracle_test.cpp)
-target_link_libraries(engine_oracle_tests PRIVATE formalrnm::proverlib
+target_link_libraries(engine_oracle_tests PRIVATE formalrnm::exportlib
+                                                 formalrnm::proverlib
                                                   Catch2::Catch2WithMain)
 formalrnm_apply_warnings(engine_oracle_tests)
 add_test(NAME "oracle: BMC and k-induction vs exhaustive search"
@@ -51,7 +62,7 @@ add_test(NAME "oracle: Spacer vs exhaustive search"
 
 # --- Multi-clock mode against waveform oracles and single-clock mode ---------
 add_executable(multiclock_oracle_tests multiclock_oracle_test.cpp)
-target_link_libraries(multiclock_oracle_tests PRIVATE formalrnm::frontendlib
+target_link_libraries(multiclock_oracle_tests PRIVATE formalrnm::frontend_testing
                                                       formalrnm::proverlib
                                                       Catch2::Catch2WithMain)
 target_compile_definitions(multiclock_oracle_tests PRIVATE ${FORMALRNM_TEST_DEFS})
@@ -61,7 +72,7 @@ add_test(NAME "oracle: clock mode agreement" COMMAND multiclock_oracle_tests "[m
 
 # --- SVA operators and sequences against evaluation attempts on waveforms ----
 add_executable(sva_oracle_tests sva_oracle_test.cpp)
-target_link_libraries(sva_oracle_tests PRIVATE formalrnm::frontendlib
+target_link_libraries(sva_oracle_tests PRIVATE formalrnm::frontend_testing
                                                formalrnm::proverlib
                                                Catch2::Catch2WithMain)
 formalrnm_apply_warnings(sva_oracle_tests)
@@ -69,7 +80,7 @@ add_test(NAME "oracle: SVA properties" COMMAND sva_oracle_tests)
 
 # --- Real arithmetic over multiplexers against exact rational values ---------
 add_executable(real_mux_oracle_tests real_mux_oracle_test.cpp)
-target_link_libraries(real_mux_oracle_tests PRIVATE formalrnm::frontendlib
+target_link_libraries(real_mux_oracle_tests PRIVATE formalrnm::frontend_testing
                                                     formalrnm::proverlib
                                                     Catch2::Catch2WithMain)
 formalrnm_apply_warnings(real_mux_oracle_tests)

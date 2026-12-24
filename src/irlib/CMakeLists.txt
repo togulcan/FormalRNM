@@ -1,5 +1,16 @@
 # irlib: Zero-dependency mixed-domain TransitionSystem IR (BitVec + Real).
-add_library(irlib STATIC transition_system.cpp ir_printer.cpp ir_simplify.cpp ir_validator.cpp)
+add_library(
+  irlib STATIC
+  bit_dependency.cpp
+  bit_ops.cpp
+  dependency_graph.cpp
+  expr.cpp
+  expr_interner.cpp
+  ir_printer.cpp
+  ir_validator.cpp
+  rational.cpp
+  signal_remapper.cpp
+  transition_system.cpp)
 add_library(formalrnm::irlib ALIAS irlib)
 
 target_include_directories(

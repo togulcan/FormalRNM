@@ -228,7 +228,7 @@ strict_vacuity = true
     Session vs;
     vs.read(FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv").setTop("uvlo_monitor").setDepth(8);
     vs.setCheckVacuity(true).setStrictVacuity(false);
-    CHECK_FALSE(vs.checkAssumptions().has_value());
+    CHECK_FALSE(vs.checkAssumptions().conflictCycle.has_value());
     auto vacRep = vs.checkVacuity();
     CHECK(vacRep.assumptionsConsistent);
 
@@ -255,7 +255,7 @@ TEST_CASE("Session cover witness VCD export and contradictory assume checks", "[
         .setTop("contradictory_assumes")
         .setDepth(5);
     REQUIRE(s.elaborate());
-    CHECK(s.checkAssumptions() == 0);
+    CHECK(s.checkAssumptions().conflictCycle == 0);
     auto badVac = s.checkVacuity();
     CHECK_FALSE(badVac.assumptionsConsistent);
     CHECK(badVac.assumeConflictCycle == 0);
@@ -410,7 +410,7 @@ depth = 10
 
     CHECK_THROWS_AS(s.setOption("nonexistent_opt", "1"), std::invalid_argument);
     CHECK_THROWS_AS(s.getOption("nonexistent_opt"), std::invalid_argument);
-    CHECK(sessionOptionSpecs().size() >= 12);
+    CHECK(optionSpecs().size() >= 12);
 }
 
 TEST_CASE("Session exportSmt and writeSmt auto-convert and emit SMT2, VMT, and CHC",
@@ -418,18 +418,18 @@ TEST_CASE("Session exportSmt and writeSmt auto-convert and emit SMT2, VMT, and C
     Session s;
     s.read(FORMALRNM_EXAMPLES_DIR "/uvlo_monitor.sv").setTop("uvlo_monitor").setDepth(4);
 
-    std::string smt2 = s.exportSmt(SmtFormat::Smt2, "p_no_glitch_reset");
+    std::string smt2 = s.exportSmt({.format = SmtFormat::Smt2, .property = "p_no_glitch_reset"});
     CHECK(s.state() == Session::State::Converted);
     CHECK(smt2.find("(check-sat)") != std::string::npos);
 
-    std::string vmt = s.exportSmt(SmtFormat::Vmt, "p_no_glitch_reset");
+    std::string vmt = s.exportSmt({.format = SmtFormat::Vmt, .property = "p_no_glitch_reset"});
     CHECK(vmt.find(":init true") != std::string::npos);
     CHECK(vmt.find(":trans true") != std::string::npos);
 
     auto outPath = std::filesystem::temp_directory_path() / "formalrnm_session_export_test.smt2";
     std::error_code ec;
     std::filesystem::remove(outPath, ec);
-    s.writeSmt(outPath.string(), SmtFormat::Chc, "p_no_glitch_reset");
+    s.writeSmt(outPath.string(), {.format = SmtFormat::Chc, .property = "p_no_glitch_reset"});
     REQUIRE(std::filesystem::exists(outPath));
     {
         std::ifstream is(outPath);

@@ -24,6 +24,25 @@ struct Property {
     ExprPtr antecedent; ///< Optional trigger antecedent from top-level `|->` / `->` (1-bit).
     std::string location;
     bool concurrent = false;
+
+    /// Calls `fn` on each expression of the property; expressions that are absent are skipped.
+    template <typename Fn>
+    void forEachExpr(Fn&& fn) {
+        visitExprs(*this, fn);
+    }
+    template <typename Fn>
+    void forEachExpr(Fn&& fn) const {
+        visitExprs(*this, fn);
+    }
+
+private:
+    template <typename Self, typename Fn>
+    static void visitExprs(Self& self, Fn&& fn) {
+        for (auto* e : {&self.enable, &self.antecedent, &self.cond}) {
+            if (*e)
+                fn(*e);
+        }
+    }
 };
 
 inline const char* toString(Property::Kind k) {

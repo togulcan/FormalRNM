@@ -8,8 +8,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <string>
 
 using namespace formalrnm;
 using namespace formalrnm::ir;
@@ -165,7 +167,7 @@ TEST_CASE("VacuityChecker detects immediate and delayed contradictory assumption
             .enable = mkTrue(),
         });
 
-        CHECK(VacuityChecker(ts).checkAssumptions(5) == 0);
+        CHECK(ConsistencyChecker(ts).checkAssumptions({.depth = 5}).conflictCycle == 0);
         auto vacRep = VacuityChecker(ts).check({.depth = 5});
         CHECK_FALSE(vacRep.assumptionsConsistent);
         CHECK(vacRep.assumeConflictCycle == 0);
@@ -205,8 +207,8 @@ TEST_CASE("VacuityChecker detects immediate and delayed contradictory assumption
             .enable = mkTrue(),
         });
 
-        CHECK_FALSE(VacuityChecker(ts).checkAssumptions(3).has_value());
-        CHECK(VacuityChecker(ts).checkAssumptions(6) == 3);
+        CHECK_FALSE(ConsistencyChecker(ts).checkAssumptions({.depth = 3}).conflictCycle.has_value());
+        CHECK(ConsistencyChecker(ts).checkAssumptions({.depth = 6}).conflictCycle == 3);
 
         auto rep = check(ts, {.depth = 6, .strictVacuity = true});
         CHECK_FALSE(rep.assumptionsConsistent);
@@ -360,7 +362,7 @@ TEST_CASE("Empty target, depth=0, and checkVacuity=false boundary behavior", "[c
             CHECK(rep.assumeConflictCycle == 0);
             CHECK_FALSE(rep.warnings.empty());
         }
-        CHECK(VacuityChecker(ts).checkAssumptions(3) == 0);
+        CHECK(ConsistencyChecker(ts).checkAssumptions({.depth = 3}).conflictCycle == 0);
     }
 
     SECTION("depth=0 handles Assert, Cover, and contradictory Assume cleanly") {
@@ -391,7 +393,7 @@ TEST_CASE("Empty target, depth=0, and checkVacuity=false boundary behavior", "[c
         auto vacRep = VacuityChecker(ts).check({.depth = 0});
         CHECK(vacRep.assumptionsConsistent);
         CHECK(vacRep.properties.size() == 1);
-        CHECK_FALSE(VacuityChecker(ts).checkAssumptions(0).has_value());
+        CHECK_FALSE(ConsistencyChecker(ts).checkAssumptions({.depth = 0}).conflictCycle.has_value());
     }
 
     SECTION("checkVacuity=false suppresses warnings and vacuous flags") {
@@ -494,8 +496,8 @@ TEST_CASE("VacuityChecker reports UNSAT transition relation, unknown vacuity, an
             .enable = mkTrue(),
         });
 
-        CHECK(VacuityChecker::hasCombinationalOrInitCycle(ts));
-        CHECK(VacuityChecker(ts).checkTransitionRelation(4) == 0);
+        CHECK(ConsistencyChecker::hasCombinationalOrInitCycle(ts));
+        CHECK(ConsistencyChecker(ts).checkTransitionRelation({.depth = 4}).conflictCycle == 0);
         auto vrep = VacuityChecker(ts).check({.depth = 4});
         CHECK_FALSE(vrep.transitionRelationConsistent);
         CHECK(vrep.trConflictCycle == 0);
@@ -545,4 +547,37 @@ TEST_CASE("VacuityChecker reports UNSAT transition relation, unknown vacuity, an
         CHECK(txt.find("[UNKNOWN] p_unk (nl.sv:10)") != std::string::npos);
         CHECK(txt.find("[VACUOUS]") == std::string::npos);
     }
+}
+
+TEST_CASE("a solver that gives up on the assumptions leaves a warning", "[vacuity][limits]") {
+    TransitionSystem ts;
+    ts.top = "unconfirmed_assumptions";
+    const auto a =
+        ts.ref(ts.addSignal({.name = "a", .sort = Sort::bv(32), .kind = SignalKind::Input}));
+    const auto b =
+        ts.ref(ts.addSignal({.name = "b", .sort = Sort::bv(32), .kind = SignalKind::Input}));
+    ts.properties.push_back({
+        .kind = Property::Kind::Assume,
+        .name = "a_heavy",
+        .cond = mkExpr(Op::Eq, Sort::boolean(),
+                       {mkExpr(Op::Mul, Sort::bv(32), {a, b}), mkBV(0x1234567u, 32)}),
+        .enable = mkTrue(),
+    });
+    ts.properties.push_back({
+        .kind = Property::Kind::Assert,
+        .name = "p_a",
+        .cond = mkExpr(Op::Ne, Sort::boolean(), {a, mkBV(0, 32)}),
+        .enable = mkTrue(),
+    });
+
+    const auto warned = [&](uint64_t rlimit) {
+        const auto report = check(ts, {.depth = 1, .rlimit = rlimit});
+        CHECK(report.assumptionsConsistent);
+        return std::ranges::any_of(report.warnings, [](const std::string& warning) {
+            return warning.find("could not confirm that the assumptions are satisfiable") !=
+                   std::string::npos;
+        });
+    };
+    CHECK(warned(1));
+    CHECK_FALSE(warned(0));
 }

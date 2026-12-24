@@ -2,7 +2,7 @@
 // Usage of every Tcl command: wrong calls must fail with a Tcl error and change nothing, and each
 // option of `prove` and of the export commands must do what the matching `set_*` command does.
 
-#include "session_options.hpp"
+#include "option_registry.hpp"
 #include "tcl_shell.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -40,7 +40,7 @@ struct Shell {
     }
     std::string options() {
         std::string all;
-        for (const auto& spec : sessionOptionSpecs())
+        for (const auto& spec : optionSpecs())
             all += ok("get_option " + std::string(spec.name)) + " ";
         return all;
     }
@@ -81,7 +81,7 @@ TEST_CASE("Tcl commands refuse wrong arguments", "[tcl]") {
              "help x", "quit x", "no_such_command",
          })
         sh.fail(call);
-    for (const auto& spec : sessionOptionSpecs()) {
+    for (const auto& spec : optionSpecs()) {
         const std::string cmd(spec.tclCommand);
         CHECK(contains(sh.fail(cmd), "usage: " + cmd));
         sh.fail(cmd + " 1 2");

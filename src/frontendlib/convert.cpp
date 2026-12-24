@@ -5,10 +5,14 @@
 #include "convert.hpp"
 
 #include "assertion_converter.hpp"
+#include "clock_alias.hpp"
 #include "convert_context.hpp"
 #include "expr_converter.hpp"
+#include "hierarchy_converter.hpp"
+#include "ir_simplify.hpp"
+#include "net_resolver.hpp"
+#include "signal_collector.hpp"
 #include "stmt_converter.hpp"
-#include "symbol_converter.hpp"
 
 #include <utility>
 
@@ -19,23 +23,20 @@ AstConverter::AstConverter(Design& design, ConvertOptions options) :
 
 ir::TransitionSystem AstConverter::convert() {
     frontend::ConvertContext ctx(design_, options_);
-    frontend::ExprConverter exprConverter(ctx);
-    frontend::AssertionConverter assertionConverter(ctx, exprConverter);
-    frontend::StmtConverter stmtConverter(ctx, exprConverter, assertionConverter);
-    exprConverter.setStmtConverter(&stmtConverter);
-    frontend::SymbolConverter symbolConverter(ctx, exprConverter, stmtConverter);
-
+    frontend::ExprConverter expr(ctx);
+    frontend::AssertionConverter assertions(ctx, expr);
+    frontend::StmtConverter stmt(ctx, expr, assertions);
     const auto& top = ctx.topInstance();
 
     // Pass 1: Flatten hierarchy and register all variables/nets.
-    symbolConverter.collectHierarchy(top);
+    frontend::SignalCollector(ctx, expr).collect(top);
     ctx.configureReset();
 
     // Pass 2: Convert port connections, continuous assigns, procedural blocks, and properties.
-    symbolConverter.convertHierarchy(top);
+    frontend::HierarchyConverter(ctx, expr, stmt).convert(top);
 
     // Pass 3: Resolve multi-driver/user-defined nets and inout aliases.
-    symbolConverter.resolveNets();
+    frontend::NetResolver(ctx, stmt.subroutines()).resolve();
 
     // Pass 4: Finalize deferred initializers independent of source order, validate
     // single global clock domain/edge, and detect combinational/initializer loops.
@@ -53,8 +54,8 @@ ir::TransitionSystem AstConverter::convert() {
 
     // Pass 6: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
     ir::simplify(ts);
-    ctx.pruneLocals(ts);
-    frontend::ConvertContext::markClock(ts);
+    ctx.locals().prune(ts);
+    frontend::markClock(ts);
 
     // Re-verify invariants after simplification.
     try {

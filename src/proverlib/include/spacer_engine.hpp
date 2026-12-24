@@ -8,17 +8,22 @@
 //   - a reported violation only counts once BMC has found the trace (FAIL / COVERED).
 #pragma once
 
-#include "model_checker.hpp"
+#include "bmc_engine.hpp"
+
+#include <cstdint>
 
 namespace formalrnm {
 
-class SpacerEngine final : public ModelChecker {
+class SpacerEngine final : public BmcEngine {
 public:
     /// Limit per property when `CheckOptions::timeoutMs` is 0: Spacer may otherwise never stop.
     static constexpr uint32_t kDefaultTimeoutMs = 10000;
 
     Engine engineKind() const override { return Engine::Spacer; }
-    CheckReport check(const ir::TransitionSystem& ts, const CheckOptions& options) const override;
+
+protected:
+    void run(const ir::TransitionSystem& ts, const Targets& targets, const CheckOptions& options,
+             CheckReport& report) const override;
 };
 
 } // namespace formalrnm

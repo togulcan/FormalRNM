@@ -6,13 +6,38 @@ Each library under `src/` owns its `include/` headers and `unittest/` suite:
 
 | Library | Depends On | Owns |
 | :--- | :--- | :--- |
-| `irlib` | STL only | Mixed-domain `TransitionSystem` IR (`BitVec` + exact rational `Real`) |
-| `frontendlib` | `irlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST conversion |
-| `proverlib` | `irlib`, `Z3` | Z3 BMC, k-Induction & Spacer engines, COI pruning, vacuity checks, reporting & VCD writer |
-| `sessionlib` | `frontendlib`, `proverlib`, `tomlplusplus` | Stateful `Session` lifecycle & TOML job loader |
+| `supportlib` | STL only | Helpers without domain knowledge: worker pool, number parsing |
+| `irlib` | STL only | Mixed-domain `TransitionSystem` IR (`BitVec` + exact rational `Real`): expressions, builders, interner, validator, printer |
+| `transformlib` | `irlib` | IR to IR passes: simplifier, cone-of-influence pruning |
+| `reportlib` | `irlib` | Results without a solver: `CheckReport`, traces, text reports, VCD writer |
+| `exportlib` | `irlib`, `transformlib` | SMT-LIB2, VMT, and CHC writers |
+| `frontendlib` | `irlib`, `transformlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST conversion |
+| `proverlib` | `irlib`, `transformlib`, `reportlib`, `exportlib`, `supportlib`, `Z3` | Z3 encoding, BMC, k-Induction & Spacer engines, consistency and vacuity checks |
+| `configlib` | `frontendlib`, `proverlib`, `supportlib`, `tomlplusplus` | `JobConfig`, the table of named options, TOML job loader |
+| `sessionlib` | `configlib`, `exportlib`, `reportlib` | Stateful `Session` lifecycle |
 | `tcllib` | `sessionlib`, `libtcl` | Embedded Tcl interpreter & interactive REPL |
 | `clilib` | `sessionlib`, `tcllib` | CLI argument parser & subcommand dispatcher |
 | `pybindlib` | `sessionlib`, `nanobind` | Python module `_formalrnm` & waveform plotting helpers |
+
+A library may use only the libraries above it in this table. The larger ones are divided further:
+
+| Folder | Contents |
+| :--- | :--- |
+| `frontendlib/context` | State shared by all converters: signals, drivers, clocks, multi-clock mode |
+| `frontendlib/types` | Types, aggregate layout, constant evaluation |
+| `frontendlib/expr`, `stmt`, `hierarchy`, `assertion` | One converter per kind of syntax |
+| `proverlib/encoding` | IR to Z3 terms, and Z3 models back to traces |
+| `proverlib/search` | Unrolling, solver limits, and the search for one property |
+| `proverlib/engines` | One class per engine, derived from `ModelChecker` |
+| `proverlib/vacuity` | Contradictory designs or assumptions, unreachable triggers |
+| `tcllib/commands` | Tcl commands, by topic |
+
+### Where to Add Things
+
+- **Proof engine:** derive from `ModelChecker` (`proverlib/include/model_checker.hpp`) implement `engineKind` and `run`, and create it in `ModelChecker::create`. The base class selects the properties, checks the design for contradictions, and collects the warnings.
+- **Option:** add a row to `optionSpecs()` (`configlib/option_registry.cpp`); Tcl `set_option` then knows it. TOML keys are read in `job_config.cpp`, and command-line flags are rows in `clilib/cli_options.cpp`.
+- **Export format:** add a writer class next to `chc_writer.cpp` in `exportlib`, and create it in `smt_writer.cpp`.
+- **Tcl command:** add it to the file of its topic in `tcllib/commands`.
 
 See [SEMANTICS.md](SEMANTICS.md) for FormalRNM's formal semantics, clock/reset rules, and solver limitations.
 
@@ -65,7 +90,7 @@ ctest --preset conan-relwithdebinfo --output-on-failure -j$(nproc)
 
 ### Unit Tests Only
 ```bash
-# All C++ unit tests (ir, frontend, convert, bmc, vcd, session, tcl, cli)
+# All C++ unit tests (ir, frontend, convert, bmc, report, session, tcl, cli, ...)
 ctest --preset conan-relwithdebinfo --output-on-failure -R "^unit:"
 
 # C++ + Python unit tests
@@ -131,6 +156,13 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "^oracle:"
 
 To search for new bugs, raise the number of seeds in the test's main loop.
 
+### Audits
+`tests/audit/` replays every trace of all examples and regression designs without Z3, compares engines with each other, and compares expressions with slang's own constant evaluation.
+
+```bash
+ctest --preset conan-relwithdebinfo --output-on-failure -R "^audit:"
+```
+
 ### Stress Tests
 `tests/stress/fuzz.py` generates designs whose verdicts are known in advance and compares every verdict, including the cycle of each failure. Checks that must fail are part of every design, so a tool that passes everything is caught as well.
 
@@ -160,7 +192,7 @@ Run individual test executables with Catch2 tag or name filters:
 ./build/RelWithDebInfo/src/frontendlib/unittest/frontendlib_tests "[frontend]"
 ./build/RelWithDebInfo/src/frontendlib/unittest/frontendlib_tests "[convert]"
 ./build/RelWithDebInfo/src/proverlib/unittest/proverlib_tests "[bmc]"
-./build/RelWithDebInfo/src/proverlib/unittest/proverlib_tests "[vcd]"
+./build/RelWithDebInfo/src/reportlib/unittest/reportlib_tests "[vcd]"
 ./build/RelWithDebInfo/src/proverlib/unittest/proverlib_tests "*counter*"
 ./build/RelWithDebInfo/src/sessionlib/unittest/sessionlib_tests "[session]~[e2e]"
 ./build/RelWithDebInfo/src/tcllib/unittest/tcllib_tests "[tcl]~[e2e]"
@@ -171,7 +203,7 @@ Run individual test executables with Catch2 tag or name filters:
 
 ## Adding New Tests
 
-- **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
+- **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[report]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`). `frontend_test_helpers.hpp` (library `formalrnm::frontend_testing`) compiles inline SystemVerilog.
 - **Unsupported construct:** Add a line with the expected message to `tests/regression/frontend/rejection_messages.tcl`.
 - **Command-line option:** Add a row to the table in `src/clilib/unittest/cli_options_test.cpp`, which checks the accepted commands and that `run` and `check` behave the same.
 - **Co-simulation design:** Add a module to `tests/cosim/single_clock/` or `tests/cosim/multi_clock/`. Use scalar or packed ports, name clocks `clk` or `clk_a`/`clk_b`, and name resets `rst`, `rst_n`, `rst_a_n`, or similar.

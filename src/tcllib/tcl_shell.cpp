@@ -43,7 +43,9 @@ struct TclShell::Impl {
                                "{rename ::read ::tcl::read}");
 
         tcl::registerDesignCommands(commands);
-        tcl::registerProverCommands(commands);
+        tcl::registerOptionCommands(commands);
+        tcl::registerCheckCommands(commands);
+        tcl::registerExportCommands(commands);
         tcl::registerUtilityCommands(commands);
 
         for (auto& cmd : commands) {
