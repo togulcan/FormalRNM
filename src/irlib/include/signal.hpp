@@ -26,6 +26,9 @@ inline const char* toString(SignalKind k) {
     return "?";
 }
 
+/// The edge that separates two cycles, for signals that are the global clock.
+enum class ClockEdge : uint8_t { None, Pos, Neg };
+
 struct Signal {
     std::string name; ///< Hierarchical name relative to the top, e.g. "u_cmp.trip".
     Sort sort;
@@ -36,6 +39,9 @@ struct Signal {
     std::string location;
     bool isTopPort = false;
     bool isMonitor = false; ///< Synthesized during AST conversion (e.g. for `|=>`, $past).
+    /// Set for the global clock of a single-clock design and its aliases, unless the design reads
+    /// the clock as data. Each cycle ends with this edge, and the signal's value has no meaning.
+    ClockEdge clockEdge = ClockEdge::None;
 };
 
 } // namespace formalrnm::ir

@@ -23,6 +23,9 @@ struct TransitionSystem {
     // input changes is redundant and engines may skip it.
     bool eventDriven = false;
 
+    /// What one step of a trace is called in messages.
+    const char* stepName() const { return eventDriven ? "tick" : "cycle"; }
+
     SignalId addSignal(Signal s);
     std::optional<SignalId> find(const std::string& name) const;
     ExprPtr ref(SignalId id) const { return mkVar(id, signals.at(id).sort); }

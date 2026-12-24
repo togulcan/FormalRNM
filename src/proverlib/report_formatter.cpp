@@ -17,12 +17,14 @@ std::string ReportFormatter::formatTrace(const Counterexample& cex) const {
     for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
         if (!includeMonitors_ && ts_.signals[id].isMonitor)
             continue;
+        if (ts_.signals[id].clockEdge != ir::ClockEdge::None)
+            continue; // every row is one clock edge; the clock has no value of its own
         cols.push_back(id);
     }
 
     std::vector<std::string> headers;
     headers.reserve(cols.size() + 1);
-    headers.emplace_back("cycle");
+    headers.emplace_back(ts_.stepName());
     for (ir::SignalId id : cols)
         headers.push_back(ts_.signals[id].name);
 
@@ -83,7 +85,7 @@ std::string ReportFormatter::formatReport(const CheckReport& report) const {
         if (res.status == CheckStatus::Proven && res.inductionK)
             out << " (k=" << *res.inductionK << ')';
         if ((res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex)
-            out << " at cycle " << res.cex->failCycle;
+            out << " at " << ts_.stepName() << ' ' << res.cex->failCycle;
         if (res.vacuous)
             out << " [VACUOUS]";
         if (!res.detail.empty())
@@ -102,12 +104,12 @@ std::string ReportFormatter::formatVacuityReport(const VacuityReport& report) co
         out << "[WARN] " << w << '\n';
 
     if (!report.transitionRelationConsistent) {
-        out << "[ERROR] Transition relation unsatisfiable at cycle "
+        out << "[ERROR] Transition relation unsatisfiable at " << ts_.stepName() << ' '
             << report.trConflictCycle.value_or(0) << '\n';
     } else if (report.assumptionsConsistent) {
         out << "[OK] Assumptions consistent up to depth " << report.depth << '\n';
     } else {
-        out << "[UNSAT] Assumptions conflict at cycle "
+        out << "[UNSAT] Assumptions conflict at " << ts_.stepName() << ' '
             << report.assumeConflictCycle.value_or(0) << '\n';
     }
 
@@ -122,7 +124,7 @@ std::string ReportFormatter::formatVacuityReport(const VacuityReport& report) co
         if (!p.location.empty())
             out << " (" << p.location << ')';
         if (p.triggered && p.firstTriggerCycle)
-            out << " — first triggered at cycle " << *p.firstTriggerCycle;
+            out << " — first triggered at " << ts_.stepName() << ' ' << *p.firstTriggerCycle;
         else if (p.triggerUnknown)
             out << " — trigger check inconclusive"
                 << (p.detail.empty() ? "" : " (" + p.detail + ")");

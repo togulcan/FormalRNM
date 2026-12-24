@@ -125,14 +125,9 @@ struct TraceValue {
     bool isBV() const { return kind == ir::Sort::Kind::BitVec; }
     bool isUnknown() const { return unknown; }
 
-    /// Human-readable representation (e.g. "4'b1010", "2.42", or "?" when unknown).
-    std::string str() const {
-        if (unknown)
-            return "?";
-        if (isReal())
-            return rational;
-        return std::to_string(bits.size()) + "'b" + bits;
-    }
+    /// Human-readable representation: "4'b1010", "2.42", "1/3 (~0.333333)", or "?" when unknown.
+    /// Reals are never rounded silently: those without a short exact decimal keep the fraction.
+    std::string str() const;
 
     /// Parses bit-vector value into uint64_t (returns nullopt for Real, unknown, or width > 64).
     std::optional<uint64_t> asUint64() const {

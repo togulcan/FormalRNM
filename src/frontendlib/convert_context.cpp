@@ -195,9 +195,9 @@ void ConvertContext::configureReset() {
     resetSigId_ = *id;
 }
 
-ir::SignalId ConvertContext::resolveWireAlias(ir::SignalId id) const {
-    for (uint32_t hop = 0; hop < 64 && id < ts_.signals.size(); ++hop) {
-        const auto& sig = ts_.signals[id];
+ir::SignalId ConvertContext::resolveWireAlias(const ir::TransitionSystem& ts, ir::SignalId id) {
+    for (uint32_t hop = 0; hop < 64 && id < ts.signals.size(); ++hop) {
+        const auto& sig = ts.signals[id];
         if (sig.kind != ir::SignalKind::Wire || !sig.def || sig.def->op != ir::Op::Var)
             break;
         if (sig.def->var() == id)
@@ -720,7 +720,7 @@ void ConvertContext::applyAsyncResets() {
     }
 }
 
-void ConvertContext::validateClocks() const {
+void ConvertContext::validateClocks() {
     if (clockUses_.empty())
         return;
 
@@ -759,6 +759,63 @@ void ConvertContext::validateClocks() const {
                 " " + canonSig.name + ")'" + formatLocSuffix(use.location) +
                 "; use --multiclock to model them");
         }
+    }
+    ts_.signals.at(*globalClock).clockEdge =
+        globalPosEdge ? ir::ClockEdge::Pos : ir::ClockEdge::Neg;
+}
+
+void ConvertContext::markClock(ir::TransitionSystem& ts) {
+    const auto it = std::find_if(ts.signals.begin(), ts.signals.end(), [](const ir::Signal& s) {
+        return s.clockEdge != ir::ClockEdge::None;
+    });
+    if (it == ts.signals.end())
+        return;
+    const auto clock = static_cast<ir::SignalId>(it - ts.signals.begin());
+
+    std::vector<bool> isClock(ts.signals.size());
+    for (ir::SignalId id = 0; id < ts.signals.size(); ++id)
+        isClock[id] = resolveWireAlias(ts, id) == clock;
+
+    auto readsClock = [&](std::initializer_list<ir::ExprPtr> exprs) {
+        std::vector<ir::SignalId> vars;
+        std::unordered_set<const ir::Expr*> visited;
+        for (const auto& e : exprs)
+            collectExprVars(e, vars, visited);
+        return std::any_of(vars.begin(), vars.end(), [&](ir::SignalId v) { return isClock[v]; });
+    };
+    std::string reader; // prefer a name from the source to one of a synthesized monitor
+    for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
+        const auto& sig = ts.signals[id];
+        if (isClock[id] || !readsClock({sig.def, sig.next, sig.init}))
+            continue;
+        if (!sig.isMonitor) {
+            reader = "'" + sig.name + "'";
+            break;
+        }
+        reader = "an assertion";
+    }
+    if (reader.empty() || reader == "an assertion") {
+        for (const auto& prop : ts.properties) {
+            if (readsClock({prop.cond, prop.enable, prop.antecedent})) {
+                reader = "'" + prop.name + "'" + formatLocSuffix(prop.location);
+                break;
+            }
+        }
+    }
+
+    if (!reader.empty()) {
+        ts.signals[clock].clockEdge = ir::ClockEdge::None;
+        ts.warnings.push_back("clock '" + ts.signals[clock].name + "' is read as data by " +
+                              reader +
+                              "; in single-clock mode it then has an arbitrary value in every "
+                              "cycle, so failures and covers may be spurious (use --multiclock to "
+                              "model its waveform)");
+        return;
+    }
+    const auto edge = ts.signals[clock].clockEdge;
+    for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
+        if (isClock[id])
+            ts.signals[id].clockEdge = edge;
     }
 }
 
@@ -874,7 +931,7 @@ void ConvertContext::bindUndrivenBits() {
         }
         if (unknown) {
             addWarning("bits " + ranges + " of '" + ts_.signals[id].name +
-                       "' have no driver and are modelled as arbitrary values each cycle");
+                       "' have no driver and are modelled as arbitrary values each " + stepName());
         }
     }
 }
@@ -1003,8 +1060,8 @@ ir::SignalId ConvertContext::synthesizeUnknown(const ir::Sort& sort, const std::
     driverInfos_.resize(ts_.signals.size());
 
     std::string msg = "X/Z literal" + formatLocSuffix(loc) +
-                      " is modelled as an arbitrary value each cycle (sound for assertions; a "
-                      "cover that depends on it may not be reachable in simulation)";
+                      " is modelled as an arbitrary value each " + stepName() +
+                      " (sound for assertions; a cover that depends on it may not be reachable in simulation)";
     if (std::find(ts_.warnings.begin(), ts_.warnings.end(), msg) == ts_.warnings.end())
         addWarning(std::move(msg));
     return id;

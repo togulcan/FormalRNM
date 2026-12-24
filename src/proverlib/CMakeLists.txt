@@ -11,6 +11,7 @@ add_library(
   kinduction_engine.cpp
   spacer_engine.cpp
   model_checker.cpp
+  report.cpp
   report_formatter.cpp
   smt_exporter.cpp
   vcd.cpp)

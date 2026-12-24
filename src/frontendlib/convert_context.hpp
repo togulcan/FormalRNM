@@ -231,7 +231,8 @@ public:
     bool resetActiveLow() const { return options_.reset && options_.reset->activeLow; }
 
     /// Follows pure pass-through Wire aliases (e.g. child port `u_ch.clk -> clk`).
-    ir::SignalId resolveWireAlias(ir::SignalId id) const;
+    ir::SignalId resolveWireAlias(ir::SignalId id) const { return resolveWireAlias(ts_, id); }
+    static ir::SignalId resolveWireAlias(const ir::TransitionSystem& ts, ir::SignalId id);
 
     ir::TransitionSystem& ts() { return ts_; }
     const ir::TransitionSystem& ts() const { return ts_; }
@@ -269,6 +270,7 @@ public:
                                           bool& isPosEdge) const;
     void recordSingleClockEvent(const slang::ast::TimingControl& timing);
     bool multiClock() const { return options_.multiClock; }
+    std::string stepName() const { return multiClock() ? "tick" : "cycle"; }
     /// Multi-clock mode: resolves one sensitivity-list entry (edge or level-sensitive).
     ClockEvent resolveEvent(const slang::ast::SignalEventControl& ev) const;
     void setRegionEvents(std::vector<ClockEvent> events);
@@ -279,6 +281,10 @@ public:
     /// Drops properties added after `count` (used when a branch is converted speculatively).
     void truncateProperties(size_t count);
     void recordClockUse(ir::SignalId sigId, bool isPosEdge, std::string location);
+
+    /// Marks the aliases of the global clock in the simplified `ts` (converted by this context).
+    /// If the design reads the clock as data, it warns and removes the mark instead.
+    static void markClock(ir::TransitionSystem& ts);
 
     /// Pass 4: resolve deferred initializers independent of source order, validate
     /// single global clock domain/edge, and reject combinational/init loops.
@@ -359,7 +365,7 @@ private:
     ir::SignalId resolveCanonicalClockSignal(ir::SignalId id) const;
     void finalizeInitializers();
     void applyAsyncResets();
-    void validateClocks() const;
+    void validateClocks();
     void validateCombinationalLoops() const;
 
     Design& design_;

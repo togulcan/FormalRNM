@@ -261,7 +261,7 @@ def prove(work, source, top, ins, outs, rows, expected, multiclock, formalrnm):
     compared = write_wrapper(path, source, top, ins, outs, rows, expected, multiclock)
     status, text = check(formalrnm, path, len(rows), multiclock, is_generated(top))
     if status.get("cosim_match") == "FAIL":
-        t = int(re.search(r"cosim_match \(.*?cycle (\d+)", text).group(1))
+        t = int(re.search(r"cosim_match \(.*? at (?:cycle|tick) (\d+)", text).group(1))
         detail = work / "wrap_detail.sv"
         write_wrapper(detail, source, top, ins, outs, rows, expected, multiclock, only_tick=t)
         try:

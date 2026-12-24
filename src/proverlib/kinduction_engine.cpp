@@ -159,9 +159,7 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
         if (trConflict) {
             report.transitionRelationConsistent = false;
             report.trConflictCycle = *trConflict;
-            std::string msg = "transition relation is unsatisfiable at cycle " +
-                              std::to_string(*trConflict) +
-                              " (e.g. combinational loop or contradictory signal definitions)";
+            std::string msg = VacuityChecker::transitionConflictMessage(ts, *trConflict);
             report.warnings.push_back(msg);
             report.results.reserve(targets.size());
             for (const auto* prop : targets) {
@@ -183,8 +181,7 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
             report.assumptionsConsistent = false;
             report.assumeConflictCycle = *conflict;
             report.warnings.push_back(
-                "assumptions become unsatisfiable at cycle " + std::to_string(*conflict) +
-                " (assertions from this cycle onward pass vacuously)");
+                VacuityChecker::assumptionConflictMessage(ts, *conflict));
         }
     }
 

@@ -57,7 +57,8 @@ __all__ = [
 ]
 
 _SV_INT_RE = re.compile(r"^\s*\d*'([bBoOdDhH])([0-9a-fA-F_]+)\s*$")
-_FRAC_RE = re.compile(r"^\s*[-+]?\d+\s*/\s*\d+\s*$")
+# A trace shows a fraction without a short exact decimal as `1/3 (~0.333333)`.
+_FRAC_RE = re.compile(r"^\s*([-+]?\d+)\s*/\s*(\d+)\s*(?:\(~[^)]*\)\s*)?$")
 
 
 def parse_sv_value(raw: str) -> float | int | str:
@@ -69,8 +70,9 @@ def parse_sv_value(raw: str) -> float | int | str:
         base = {"b": 2, "o": 8, "d": 10, "h": 16}[base_ch]
         return int(digits, base)
 
-    if _FRAC_RE.match(raw):
-        return float(Fraction(raw.replace(" ", "")))
+    m = _FRAC_RE.match(raw)
+    if m:
+        return float(Fraction(int(m.group(1)), int(m.group(2))))
 
     try:
         return float(raw)

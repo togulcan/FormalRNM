@@ -18,6 +18,8 @@ public:
     explicit VcdWriter(const ir::TransitionSystem& ts, bool includeMonitors = false);
 
     /// Writes a counterexample trace in IEEE 1364 VCD format (`reg` for BitVec, `real` for Real).
+    /// Cycle N starts at time N. If the design has a global clock (`Signal::clockEdge`), cycle N
+    /// lasts from 10*N to 10*(N+1) instead and ends with the active clock edge that samples it.
     void write(std::ostream& os, const Counterexample& cex) const;
 
     /// Writes directly to a file path. Throws on I/O error.

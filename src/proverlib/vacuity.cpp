@@ -87,9 +87,8 @@ std::optional<uint32_t> VacuityChecker::checkTransitionRelation(uint32_t depth, 
         if (res == z3::unsat)
             return t;
         if (res == z3::unknown && inconclusive && inconclusive->empty()) {
-            *inconclusive = "could not confirm that the transition relation is satisfiable at "
-                            "cycle " +
-                            std::to_string(t) +
+            *inconclusive = "could not confirm that the transition relation is satisfiable at " +
+                            std::string(ts_.stepName()) + " " + std::to_string(t) +
                             " (solver returned unknown); passing results may be vacuous";
         }
     }
@@ -121,6 +120,17 @@ std::optional<uint32_t> VacuityChecker::checkAssumptions(uint32_t depth, bool en
     return std::nullopt;
 }
 
+std::string VacuityChecker::transitionConflictMessage(const ir::TransitionSystem& ts, uint32_t t) {
+    return std::string("transition relation is unsatisfiable at ") + ts.stepName() + " " +
+           std::to_string(t) + " (e.g. combinational loop or contradictory signal definitions)";
+}
+
+std::string VacuityChecker::assumptionConflictMessage(const ir::TransitionSystem& ts, uint32_t t) {
+    const std::string step = ts.stepName();
+    return "assumptions become unsatisfiable at " + step + " " + std::to_string(t) +
+           " (assertions from this " + step + " onward pass vacuously)";
+}
+
 VacuityReport VacuityChecker::check(const CheckOptions& options) const {
     VacuityReport report;
     report.depth = options.depth;
@@ -149,9 +159,7 @@ VacuityReport VacuityChecker::check(const CheckOptions& options) const {
     if (trConflict) {
         report.transitionRelationConsistent = false;
         report.trConflictCycle = *trConflict;
-        std::string msg = "transition relation is unsatisfiable at cycle " +
-                          std::to_string(*trConflict) +
-                          " (e.g. combinational loop or contradictory signal definitions)";
+        std::string msg = transitionConflictMessage(ts_, *trConflict);
         report.warnings.push_back(msg);
         for (const auto* prop : targets) {
             report.properties.push_back({

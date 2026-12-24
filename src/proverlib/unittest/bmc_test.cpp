@@ -766,9 +766,33 @@ TEST_CASE("TraceValue represents typed BitVec and Real values", "[bmc][trace]") 
     auto r = TraceValue::real("121/50", 2.42);
     CHECK(r.isReal());
     CHECK_FALSE(r.isBV());
-    CHECK(r.str() == "121/50");
+    CHECK(r.str() == "2.42");
+    CHECK(r.rational == "121/50");
     CHECK(r.approx == 2.42);
     CHECK_FALSE(r.asUint64().has_value());
+}
+
+TEST_CASE("TraceValue prints reals as exact decimals or as a fraction", "[bmc][trace]") {
+    auto str = [](const char* exact, double approx) {
+        return TraceValue::real(exact, approx).str();
+    };
+    CHECK(str("5/2", 2.5) == "2.5");
+    CHECK(str("29/20", 1.45) == "1.45");
+    CHECK(str("-1/20", -0.05) == "-0.05");
+    CHECK(str("-7/4", -1.75) == "-1.75");
+    CHECK(str("1001/10", 100.1) == "100.1");
+    CHECK(str("1/1000000000000", 1e-12) == "0.000000000001"); // 12 decimals
+    CHECK(str("123456789012345678901234567890/4", 3.08641972530864e28) ==
+          "30864197253086419725308641972.5");
+    // Integers and text that is already decimal stay as they are.
+    CHECK(str("0", 0.0) == "0");
+    CHECK(str("-3", -3.0) == "-3");
+    CHECK(str("2.50", 2.5) == "2.50");
+    // Never rounded silently.
+    CHECK(str("1/3", 1.0 / 3) == "1/3 (~0.333333)");
+    CHECK(str("-22/7", -22.0 / 7) == "-22/7 (~-3.14286)");
+    CHECK(str("1/8192", 1.0 / 8192) == "1/8192 (~0.00012207)"); // 13 decimals
+    CHECK(str("1/18446744073709551616", 0x1p-64) == "1/18446744073709551616 (~5.42101e-20)");
 }
 
 TEST_CASE("formatReport formats PASS and UNKNOWN statuses consistently", "[bmc][trace]") {
@@ -811,6 +835,21 @@ TEST_CASE("formatTrace renders cycle table and filters monitor signals", "[bmc]"
     ReportFormatter fmt(ts, /*includeMonitors=*/false);
     CHECK(fmt.formatTrace(cex) == hidden);
     CHECK(ReportFormatter(ts, /*includeMonitors=*/true).formatTrace(cex) == shown);
+}
+
+TEST_CASE("formatTrace omits the global clock and counts ticks in multi-clock mode", "[bmc]") {
+    TransitionSystem ts;
+    ts.top = "clk_fmt";
+    ts.addSignal({.name = "clk", .sort = Sort::boolean(), .clockEdge = ClockEdge::Pos});
+    ts.addSignal({.name = "v", .sort = Sort::real()});
+    Counterexample cex;
+    cex.cycles = {{.cycle = 0, .values = {TraceValue::bv("0"), TraceValue::real("5/2", 2.5)}}};
+
+    CHECK(formatTrace(ts, cex) == "cycle | v  \n------+----\n0     | 2.5\n");
+
+    ts.signals[0].clockEdge = ClockEdge::None;
+    ts.eventDriven = true;
+    CHECK(formatTrace(ts, cex) == "tick | clk  | v  \n-----+------+----\n0    | 1'b0 | 2.5\n");
 }
 
 TEST_CASE("ModelChecker::create dispatches polymorphic BmcEngine and KInductionEngine", "[bmc]") {

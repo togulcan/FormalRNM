@@ -42,7 +42,11 @@ class Documentation(unittest.TestCase):
             res = run([FORMALRNM, "check", "voltage_monitor.sv", "--depth", "5", "--vcd", "cex.vcd"],
                       cwd=tmp)
             self.assertEqual(res.returncode, 1, res.stderr)
-            self.assertIn("$enddefinitions", (pathlib.Path(tmp) / "cex.vcd").read_text())
+            vcd = (pathlib.Path(tmp) / "cex.vcd").read_text()
+        # The clock toggles, with one rising edge for each of the two cycles.
+        clk = re.search(r"^\$var reg 1 (\S+) clk \$end$", vcd, re.M).group(1)
+        changes = vcd.split("$enddefinitions $end\n")[1].splitlines()
+        self.assertEqual([c[0] for c in changes if c in (f"0{clk}", f"1{clk}")], list("0101"))
         # Solver versions may pick other trace values; verdicts, layout and length are fixed.
         self.assertEqual(verdicts(res.stdout), verdicts(documented))
 

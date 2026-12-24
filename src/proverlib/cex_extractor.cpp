@@ -85,6 +85,7 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : kDefaultLiftTimeoutMs);
+    const std::string step = origTs.stepName();
     std::string failReason;
     try {
         Counterexample lifted;
@@ -112,8 +113,8 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                 z3::check_result chk = solver.check();
                 if (chk != z3::sat) {
                     failReason = (chk == z3::unsat)
-                                     ? "unsat at cycle 0"
-                                     : ("unknown at cycle 0: " + solver.reason_unknown());
+                                     ? "unsat at " + step + " 0"
+                                     : ("unknown at " + step + " 0: " + solver.reason_unknown());
                     ok = false;
                     break;
                 }
@@ -131,8 +132,8 @@ Counterexample CounterexampleExtractor::lift(const Counterexample& prunedCex,
                 z3::check_result chk = solver.check();
                 if (chk != z3::sat) {
                     failReason = (chk == z3::unsat)
-                                     ? ("unsat at cycle " + std::to_string(t))
-                                     : ("unknown at cycle " + std::to_string(t) + ": " +
+                                     ? ("unsat at " + step + " " + std::to_string(t))
+                                     : ("unknown at " + step + " " + std::to_string(t) + ": " +
                                         solver.reason_unknown());
                     ok = false;
                     break;

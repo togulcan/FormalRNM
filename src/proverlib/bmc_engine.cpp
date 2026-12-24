@@ -80,7 +80,8 @@ void stepPropertyAtCycle(prover::UnrollingSession& session, uint32_t t, const ir
     }
 }
 
-void finalizePropertyState(PropertyCheckState& st, const CheckOptions& options,
+void finalizePropertyState(const ir::TransitionSystem& ts, PropertyCheckState& st,
+                           const CheckOptions& options,
                            std::optional<uint32_t> assumeConflictCycle) {
     auto& res = st.result;
     if (res.isCover() && res.status == CheckStatus::Unreachable) {
@@ -96,7 +97,8 @@ void finalizePropertyState(PropertyCheckState& st, const CheckOptions& options,
             res.vacuous = true;
             if (assumeConflictCycle) {
                 res.detail = "precondition never triggered before assumptions became unsatisfiable "
-                             "at cycle " +
+                             "at " +
+                             std::string(ts.stepName()) + " " +
                              std::to_string(*assumeConflictCycle);
             } else {
                 res.detail = "precondition never triggered within depth " +
@@ -130,7 +132,7 @@ PropertyResult checkSinglePropertyCoi(const ir::TransitionSystem& origTs,
         stepPropertyAtCycle(session, t, *target.prop, options, st, &origTs, &target);
     }
 
-    finalizePropertyState(st, options, assumeConflictCycle);
+    finalizePropertyState(origTs, st, options, assumeConflictCycle);
     return std::move(st.result);
 }
 
@@ -156,9 +158,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
         if (trConflict) {
             report.transitionRelationConsistent = false;
             report.trConflictCycle = *trConflict;
-            std::string msg = "transition relation is unsatisfiable at cycle " +
-                              std::to_string(*trConflict) +
-                              " (e.g. combinational loop or contradictory signal definitions)";
+            std::string msg = VacuityChecker::transitionConflictMessage(ts, *trConflict);
             report.warnings.push_back(msg);
             report.results.reserve(targets.size());
             for (const auto* prop : targets) {
@@ -181,8 +181,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
                 report.assumptionsConsistent = false;
                 report.assumeConflictCycle = *conflict;
                 report.warnings.push_back(
-                    "assumptions become unsatisfiable at cycle " + std::to_string(*conflict) +
-                    " (assertions from this cycle onward pass vacuously)");
+                    VacuityChecker::assumptionConflictMessage(ts, *conflict));
             }
         }
         return report;
@@ -197,8 +196,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
                 report.assumptionsConsistent = false;
                 report.assumeConflictCycle = *conflict;
                 report.warnings.push_back(
-                    "assumptions become unsatisfiable at cycle " + std::to_string(*conflict) +
-                    " (assertions from this cycle onward pass vacuously)");
+                    VacuityChecker::assumptionConflictMessage(ts, *conflict));
             }
         }
 
@@ -242,8 +240,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
             report.assumptionsConsistent = false;
             report.assumeConflictCycle = *conflict;
             report.warnings.push_back(
-                "assumptions become unsatisfiable at cycle " + std::to_string(*conflict) +
-                " (assertions from this cycle onward pass vacuously)");
+                VacuityChecker::assumptionConflictMessage(ts, *conflict));
             effectiveDepth = std::min(effectiveDepth, *conflict);
         }
     }
@@ -256,8 +253,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
                 report.assumptionsConsistent = false;
                 report.assumeConflictCycle = t;
                 report.warnings.push_back(
-                    "assumptions become unsatisfiable at cycle " + std::to_string(t) +
-                    " (assertions from this cycle onward pass vacuously)");
+                    VacuityChecker::assumptionConflictMessage(ts, t));
                 break;
             }
         }
@@ -280,7 +276,7 @@ CheckReport BmcEngine::check(const ir::TransitionSystem& ts, const CheckOptions&
 
     report.results.reserve(targets.size());
     for (auto& st : states) {
-        finalizePropertyState(st, options, report.assumeConflictCycle);
+        finalizePropertyState(ts, st, options, report.assumeConflictCycle);
         prover::appendResultWarnings(st.result, report.warnings);
         report.results.push_back(std::move(st.result));
     }

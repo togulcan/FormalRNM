@@ -136,6 +136,7 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertAlmostEqual(fr.parse_sv_value("2.42"), 2.42)
         self.assertAlmostEqual(fr.parse_sv_value("-0.05"), -0.05)
         self.assertAlmostEqual(fr.parse_sv_value("121/50"), 2.42)
+        self.assertEqual(fr.parse_sv_value(str(fr.TraceValue.real("-1/3", -1 / 3))), -1 / 3)
         self.assertEqual(fr.parse_sv_value("x"), "x")
 
     def test_cex_to_waveforms(self):
@@ -180,7 +181,7 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         raw_wf = fr.cex_to_waveforms(
             ["vdd", "comp_low", "uvlo_rst_n"], cex, parse_numbers=False
         )
-        self.assertEqual(raw_wf["vdd"][2], "493/200")
+        self.assertEqual(raw_wf["vdd"][2], "2.465")
         self.assertEqual(raw_wf["comp_low"][1], "1'b1")
 
     def test_session_prove_and_waveforms_e2e(self):

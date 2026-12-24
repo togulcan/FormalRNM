@@ -2202,3 +2202,62 @@ TEST_CASE("convert handles initial + always @* order-independently and applies m
     CHECK(def->bits()[1] == true);
     CHECK(def->bits()[7] == true);
 }
+
+TEST_CASE("convert marks the global clock unless the design reads it as data",
+          "[convert][clock]") {
+    auto edgeOf = [](const TransitionSystem& ts, const std::string& name) {
+        return ts.signals.at(ts.find(name).value()).clockEdge;
+    };
+    auto clockWarnings = [](const TransitionSystem& ts) {
+        std::vector<std::string> out;
+        for (const auto& w : ts.warnings) {
+            if (w.find("is read as data") != std::string::npos)
+                out.push_back(w);
+        }
+        return out;
+    };
+    // `extra` is placed in a design with a clocked child behind a pass-through port.
+    auto design = [](const std::string& extra, const std::string& edge = "posedge") {
+        return "module child (input logic ck, input logic d, output logic q);\n"
+               "  always_ff @(" + edge + " ck) q <= d;\nendmodule\n"
+               "module m (input logic clk, input logic en, output logic q, output logic g);\n"
+               "  child u (.ck(clk), .d(en), .q(q));\n" + extra + "\nendmodule\n";
+    };
+
+    SECTION("a clock that is only used for its edge is marked, with its aliases") {
+        auto ts = convertInline(design("assign g = en; p: assert property (@(posedge clk) q |=> 1);"));
+        CHECK(edgeOf(ts, "clk") == ClockEdge::Pos);
+        CHECK(edgeOf(ts, "u.ck") == ClockEdge::Pos);
+        CHECK(edgeOf(ts, "en") == ClockEdge::None);
+        CHECK(edgeOf(ts, "q") == ClockEdge::None);
+        CHECK(clockWarnings(ts).empty());
+
+        auto neg = convertInline(design("assign g = en;", "negedge"));
+        CHECK(edgeOf(neg, "clk") == ClockEdge::Neg);
+        CHECK(edgeOf(neg, "u.ck") == ClockEdge::Neg);
+    }
+    SECTION("a clock that is read as data keeps its value and is reported") {
+        const std::pair<std::string, std::string> cases[] = {
+            {"assign g = clk & en;", "'g'"},
+            {"assign g = u.ck & en;", "'g'"},
+            {"always_ff @(posedge clk) g <= ~clk;", "'g'"},
+            {"p_lvl: assert property (@(posedge clk) !clk);", "'p_lvl' at "},
+            {"p_past: assert property (@(posedge clk) en |=> $past(clk));", "an assertion;"},
+        };
+        for (const auto& [extra, reader] : cases) {
+            INFO(extra);
+            auto ts = convertInline(design(extra));
+            CHECK(edgeOf(ts, "clk") == ClockEdge::None);
+            CHECK(edgeOf(ts, "u.ck") == ClockEdge::None);
+            auto warnings = clockWarnings(ts);
+            REQUIRE(warnings.size() == 1);
+            INFO(warnings[0]);
+            CHECK(warnings[0].find("read as data by " + reader) != std::string::npos);
+        }
+    }
+    SECTION("multi-clock mode has no global clock") {
+        auto ts = convertInline(design("assign g = clk & en;"), {}, {.multiClock = true});
+        CHECK(edgeOf(ts, "clk") == ClockEdge::None);
+        CHECK(clockWarnings(ts).empty());
+    }
+}

@@ -32,6 +32,9 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
   - `fork` blocks (`join`, `join_any`, `join_none`): parallel processes have no fixed order.
 - Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`.
 
+- **Clock value:** Only the edge of the clock is modelled, not its level. If the design also reads the clock as data (`assign g = clk & en;`), the value read is arbitrary in every cycle, with a warning. This is sound for assertions, but failures and covers may be spurious. Multi-clock mode models the waveform.
+- **Traces:** Each row of a counterexample is one clock cycle and shows the values just before the clock edge that ends it. The table has no column for the clock, unless the design reads it as data. In the VCD file cycle *N* lasts from 10*N* to 10(*N*+1) ns, and the clock has its active edge at the end of each cycle.
+
 ### Multi-clock mode (`--multiclock`, `set_multiclock 1`, `multiclock = true` under `[design]`)
 
 Clocks become ordinary signals whose edges the solver chooses, so clocks may have any phase and frequency relation unless `assume`s restrict them.
@@ -43,6 +46,7 @@ Clocks become ordinary signals whose edges the solver chooses, so clocks may hav
 - **Asynchronous resets** are ordinary events; in addition, a register holds its reset value for as long as the reset is active.
 - **Assertions:** A concurrent assertion is evaluated at the edges of its own clock on values from before the tick (preponed sampling), and `$past` counts edges of that clock. `disable iff` uses current values and cancels pending obligations at any tick, not only at clock edges. Immediate assertions in combinational code are checked on the settled values of every tick.
 - **Rejected:** Clocks that depend without delay on a register they trigger themselves (such as a self-timed ring), because the number of delta stages has no bound.
+- **Traces:** Each row of a counterexample is one tick and shows the values after the tick has settled, including the clocks. In the VCD file tick *N* starts at *N* ns. Messages count ticks as well (`[FAIL] p at tick 3`); in the Python API the number is still called `cycle` and `fail_cycle`.
 - k-induction closes less often in this mode, because any number of ticks may separate two edges of a clock. Try `--engine spacer`.
 
 These rules are checked against Icarus Verilog by the co-simulation test (`tests/cosim`).
@@ -109,4 +113,5 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
 - **Idle ticks:** In multi-clock mode the engines skip ticks in which no input in the property's cone of influence changes. Such ticks cannot change any state, so no violation or cover is lost.
 - **Exit code:** `check` and `run` exit with 0 only if something was established. A design without properties, or with assumptions that contradict each other within the depth, gives 1, even without `--strict-vacuity`.
 - **Resource limits & parallelism:** Per-query Z3 `timeout` (`--timeout <ms>`) and `rlimit` (`--rlimit <N>`) bounds cleanly return `[UNKNOWN]`. Completing a counterexample with the signals outside the cone of influence is limited to 10 s by default; if it does not finish, those signals are shown as unknown. Also, independent properties check in parallel (`--jobs <N>` / `set_jobs <N>`) with deterministic output ordering.
+- **Real values in traces** are exact. They are printed as a decimal if 12 decimals suffice (`1.45`), and otherwise as a fraction with an approximation (`1/3 (~0.333333)`). VCD files contain the nearest double.
 - **Vacuity and COI lifting:** Assumption inconsistency and untriggered assertions produce warnings (or failures under `--strict-vacuity`). If Z3 returns `unknown` during a vacuity trigger check, the property is reported as inconclusive rather than falsely flagged vacuous. If COI counterexample lifting fails, pruned signals are marked explicitly unknown (`?` in tables, `'x'` in VCD) with a diagnostic warning—never silently fabricated as zeros.

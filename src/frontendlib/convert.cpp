@@ -54,6 +54,7 @@ ir::TransitionSystem AstConverter::convert() {
     // Pass 6: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
     ir::simplify(ts);
     ctx.pruneLocals(ts);
+    frontend::ConvertContext::markClock(ts);
 
     // Re-verify invariants after simplification.
     try {

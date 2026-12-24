@@ -169,3 +169,36 @@ endmodule
     CHECK(sh.ok("check_assumes -depth 3") == "OK");
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("Assumption and vacuity checks count ticks in multi-clock mode", "[tcl][e2e]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("formalrnm_tcl_ticks_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "m.sv").string();
+    std::ofstream(path) << R"(
+module m (input logic clk);
+  logic [2:0] n = 0;
+  always_ff @(posedge clk) n <= n + 3'd1;
+`ifdef CONFLICT
+  always_comb assume (n > 3'd3);
+  always_comb assume (n < 3'd2);
+`endif
+  p_one: assert property (@(posedge clk) n == 3'd1 |-> n[0]);
+endmodule
+)";
+    for (const bool multiClock : {false, true}) {
+        const std::string step = multiClock ? "tick " : "cycle ";
+        Shell sh;
+        const std::string mode = std::string("; set_multiclock ") + (multiClock ? "1" : "0");
+        sh.ok("read_sv " + path + mode + "; elaborate");
+        sh.ok("check_vacuity -depth 6");
+        sh.ok("reset; read_sv -DCONFLICT " + path + mode + "; elaborate");
+        CHECK(sh.ok("check_assumes -depth 6") == "UNSAT");
+        const std::string text = sh.out.str();
+        INFO(text);
+        CHECK(contains(text, "[UNSAT] Assumptions conflict at " + step));
+        CHECK(contains(text, "first triggered at " + step));
+        CHECK(!contains(text, multiClock ? "cycle" : "tick"));
+    }
+    std::filesystem::remove_all(dir);
+}

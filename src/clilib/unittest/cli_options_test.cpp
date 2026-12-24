@@ -306,3 +306,57 @@ endmodule
     std::ifstream is(path);
     CHECK(std::string(std::istreambuf_iterator<char>(is), {}) == plain.out);
 }
+
+TEST_CASE("Output counts ticks in multi-clock mode and cycles otherwise", "[cli][e2e]") {
+    TempDir tmp;
+    // A failure, a cover, an undriven bit, and an X value.
+    const std::string traces = tmp.write("traces.sv", R"(
+module m (input logic clk, input logic d, output logic [1:0] q, output logic x);
+  logic r = 0;
+  always_ff @(posedge clk) r <= 1'b1;
+  assign q[0] = r;
+  assign x = d ? r : 1'bx;
+  p_fail: assert property (@(posedge clk) !r);
+  p_bits: assert property (@(posedge clk) q[1] || x);
+  c_hit:  cover property (@(posedge clk) r);
+endmodule
+)");
+    // Contradictory assumptions. (A conflict that needs clock edges would not do: in multi-clock
+    // mode the clock can stop before it.)
+    const std::string conflict = tmp.write("conflict.sv", R"(
+module m (input logic clk);
+  logic [2:0] n = 0;
+  always_ff @(posedge clk) n <= n + 3'd1;
+  always_comb assume (n > 3'd3);
+  always_comb assume (n < 3'd2);
+  p_dead: assert property (@(posedge clk) n == 3'd5 |-> n[0]);
+endmodule
+)");
+    const auto check = [](const Output& res, bool multiClock, const std::string& expected) {
+        INFO(res.out << res.err);
+        const std::string mine = multiClock ? "tick" : "cycle";
+        const std::string other = multiClock ? "cycle" : "tick";
+        CHECK(contains(res.out, expected + mine));
+        for (const auto& text : {res.out, res.err}) {
+            CHECK(!contains(text, other));
+            CHECK(!contains(text, other == "tick" ? "Tick" : "Cycle"));
+        }
+    };
+    for (const bool multiClock : {false, true}) {
+        const Args mode = multiClock ? Args{"--multiclock"} : Args{};
+        for (const Args& engine : {Args{}, Args{"--no-coi"}, Args{"--kinduction"},
+                                   Args{"--engine", "spacer"}}) {
+            const Args options = Args{"--depth", "6"} + engine + mode;
+            INFO(str(options));
+            const auto res = invoke(Args{"check", traces} + options);
+            check(res, multiClock, "[FAIL] p_fail (traces.sv:7) at ");
+            check(res, multiClock, "[COVERED] c_hit (traces.sv:9) at ");
+            check(res, multiClock, "\n"); // table header
+            CHECK(contains(res.out, multiClock ? "arbitrary values each tick"
+                                               : "arbitrary values each cycle"));
+            check(invoke(Args{"check", conflict} + options), multiClock,
+                  "assumptions become unsatisfiable at ");
+        }
+        check(invoke(Args{"export", traces, "--depth", "2"} + mode), multiClock, "Depth: 2 ");
+    }
+}

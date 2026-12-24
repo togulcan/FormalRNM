@@ -64,15 +64,15 @@ Output:
 ```text
 [PASS] p_hysteresis (voltage_monitor.sv:21)
 [FAIL] p_clear_at_nominal (voltage_monitor.sv:27) at cycle 1
-cycle | clk  | rst_n | vdd   | low_vdd
-------+------+-------+-------+--------
-0     | 1'b0 | 1'b1  | 29/20 | 1'b0
-1     | 1'b0 | 1'b1  | 5/2   | 1'b1
+cycle | rst_n | vdd  | low_vdd
+------+-------+------+--------
+0     | 1'b1  | 1.45 | 1'b0
+1     | 1'b1  | 2.5  | 1'b1
 
 Wrote counterexample VCD to cex.vcd
 ```
 
-In cycle 0, `vdd` drops to `1.45 V` (`29/20`), tripping `low_vdd`. In cycle 1, `vdd` returns to `2.50 V` (`5/2`), which is still inside the hysteresis band, so `low_vdd` stays high and violates `p_clear_at_nominal`.
+Each row shows the values just before one rising edge of `clk`, so the table has no `clk` column; the VCD file shows the clock toggling. In cycle 0, `vdd` is `1.45 V`, so `low_vdd` trips at the clock edge that ends the cycle. In cycle 1, `vdd` is back at `2.5 V`, but `low_vdd` is still high, which violates `p_clear_at_nominal`.
 
 More complete examples—including a UVLO monitor, LDO regulator, DAC ramp checker, window supervisor, and hierarchical PMIC—are available in [`examples/`](examples/).
 

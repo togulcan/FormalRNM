@@ -34,6 +34,10 @@ public:
     std::optional<uint32_t> checkAssumptions(uint32_t depth, bool enableCoi = true,
                                              uint32_t timeoutMs = 0, uint64_t rlimit = 0) const;
 
+    /// Messages for a conflict that one of the two checks above found at step `t`.
+    static std::string transitionConflictMessage(const ir::TransitionSystem& ts, uint32_t t);
+    static std::string assumptionConflictMessage(const ir::TransitionSystem& ts, uint32_t t);
+
     /// Runs assumption consistency checking and per-assertion trigger reachability
     /// (recording the earliest witness trace for each triggered assertion).
     VacuityReport check(const CheckOptions& options = {}) const;

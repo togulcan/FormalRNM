@@ -4,6 +4,7 @@
 #include "vcd.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <filesystem>
 #include <fstream>
@@ -204,4 +205,36 @@ TEST_CASE("VcdWriter stress: 200+ signals unique IDs, deep hierarchy scopes, wid
     CHECK(cycle1Changes == 1);
     // 128-bit wide BV change at cycle 2 emitted cleanly.
     CHECK(out.find("b" + std::string(128, '1') + " !") != std::string::npos);
+}
+
+TEST_CASE("writeVcd gives the global clock one active edge at the end of each cycle", "[vcd]") {
+    TransitionSystem ts;
+    ts.top = "clk_dut";
+    const bool posedge = GENERATE(true, false);
+    const auto edge = posedge ? ClockEdge::Pos : ClockEdge::Neg;
+    ts.addSignal({.name = "clk", .sort = Sort::boolean(), .clockEdge = edge});
+    ts.addSignal({.name = "q", .sort = Sort::boolean(), .kind = SignalKind::State});
+    ts.addSignal({.name = "u.clk", .sort = Sort::boolean(), .kind = SignalKind::Wire,
+                  .clockEdge = edge});
+
+    // The solver's values of the clock are arbitrary and must not show up.
+    Counterexample cex;
+    cex.failCycle = 1;
+    cex.cycles = {
+        {.cycle = 0, .values = {TraceValue::bv("1"), TraceValue::bv("0"), TraceValue::bv("1")}},
+        {.cycle = 1, .values = {TraceValue::bv("1"), TraceValue::bv("1"), TraceValue::bv("1")}},
+    };
+    std::ostringstream os;
+    writeVcd(os, ts, cex);
+    const std::string out = os.str();
+    const std::string marker = "$enddefinitions $end\n";
+    const std::string changes = out.substr(out.find(marker) + marker.size());
+    CHECK(changes == (posedge ? "#0\n0!\n0#\n0\"\n"
+                                "#10\n1!\n1#\n1\"\n"
+                                "#15\n0!\n0#\n"
+                                "#20\n1!\n1#\n"
+                              : "#0\n1!\n1#\n0\"\n"
+                                "#10\n0!\n0#\n1\"\n"
+                                "#15\n1!\n1#\n"
+                                "#20\n0!\n0#\n"));
 }

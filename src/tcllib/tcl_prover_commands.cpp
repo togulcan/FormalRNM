@@ -178,7 +178,8 @@ public:
 
         auto conflict = ctx.session.checkAssumptions();
         if (conflict) {
-            ctx.out << "[UNSAT] Assumptions conflict at cycle " << *conflict << '\n';
+            ctx.out << "[UNSAT] Assumptions conflict at " << ctx.session.transitionSystem()->stepName() << ' '
+                    << *conflict << '\n';
             return setStringResult(ip, "UNSAT");
         }
         ctx.out << "[OK] Assumptions consistent up to depth " << ctx.session.checkOptions().depth

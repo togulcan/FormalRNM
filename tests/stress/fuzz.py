@@ -29,7 +29,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from rtl_gen import Design  # noqa: E402
 from sva_gen import SvaDesign  # noqa: E402
 
-RESULT = re.compile(r"^\[([A-Z]+)\] (\S+) \([^)]*\)(?: at cycle (\d+))?", re.M)
+RESULT = re.compile(r"^\[([A-Z]+)\] (\S+) \([^)]*\)(?: at (?:cycle|tick) (\d+))?", re.M)
 HOLDS = {"PASS", "PROVEN"}
 
 

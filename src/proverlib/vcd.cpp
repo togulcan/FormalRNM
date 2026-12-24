@@ -7,6 +7,10 @@
 
 namespace formalrnm {
 
+namespace {
+constexpr uint64_t kClockPeriod = 10;
+} // namespace
+
 VcdWriter::VcdWriter(const ir::TransitionSystem& ts, bool includeMonitors) :
     ts_(ts), includeMonitors_(includeMonitors) {}
 
@@ -85,6 +89,8 @@ void VcdWriter::write(std::ostream& os, const Counterexample& cex) const {
 
     ScopeNode root;
     std::vector<VcdVarEntry> active;
+    std::vector<std::string> clockIds;
+    char edgeLevel = '1'; // clock level after its active edge
     active.reserve(ts_.signals.size());
 
     for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
@@ -96,20 +102,37 @@ void VcdWriter::write(std::ostream& os, const Counterexample& cex) const {
         entry.idCode = encodeVcdId(active.size());
         entry.sort = sig.sort;
         insertIntoScope(root, entry, sig.name);
+        if (sig.clockEdge != ir::ClockEdge::None) {
+            clockIds.push_back(entry.idCode);
+            edgeLevel = sig.clockEdge == ir::ClockEdge::Pos ? '1' : '0';
+        }
         active.push_back(std::move(entry));
     }
 
     const std::string topName = ts_.top.empty() ? "top" : ts_.top;
     emitScope(os, topName, root);
+    if (!clockIds.empty()) {
+        os << "$comment Cycle N lasts from " << kClockPeriod << "*N to " << kClockPeriod
+           << "*(N+1) ns; the clock edge at its end samples its values $end\n";
+    }
     os << "$enddefinitions $end\n";
+
+    const uint64_t cycleLength = clockIds.empty() ? 1 : kClockPeriod;
+    auto setClocks = [&](bool afterEdge) {
+        for (const auto& id : clockIds)
+            os << (afterEdge ? edgeLevel : (edgeLevel == '1' ? '0' : '1')) << id << '\n';
+    };
 
     std::vector<std::string> prevFormatted(active.size());
     for (size_t ci = 0; ci < cex.cycles.size(); ++ci) {
         const auto& row = cex.cycles[ci];
-        os << '#' << row.cycle << '\n';
+        const uint64_t start = row.cycle * cycleLength;
+        os << '#' << start << '\n';
+        setClocks(/*afterEdge=*/ci > 0);
         for (size_t i = 0; i < active.size(); ++i) {
             const auto& v = active[i];
-            if (v.sigId >= row.values.size())
+            if (v.sigId >= row.values.size() ||
+                ts_.signals[v.sigId].clockEdge != ir::ClockEdge::None)
                 continue;
             std::string formatted = formatValue(row.values[v.sigId], v.sort, v.idCode);
             if (formatted.empty())
@@ -119,6 +142,14 @@ void VcdWriter::write(std::ostream& os, const Counterexample& cex) const {
                 prevFormatted[i] = std::move(formatted);
             }
         }
+        if (!clockIds.empty() && ci > 0) {
+            os << '#' << start + cycleLength / 2 << '\n';
+            setClocks(/*afterEdge=*/false);
+        }
+    }
+    if (!clockIds.empty() && !cex.cycles.empty()) {
+        os << '#' << (cex.cycles.back().cycle + uint64_t{1}) * cycleLength << '\n';
+        setClocks(/*afterEdge=*/true);
     }
 }
 
