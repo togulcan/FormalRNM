@@ -3,6 +3,7 @@ add_library(
   irlib STATIC
   bit_dependency.cpp
   bit_ops.cpp
+  definition_order.cpp
   dependency_graph.cpp
   expr.cpp
   expr_interner.cpp

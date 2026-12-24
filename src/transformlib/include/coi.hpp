@@ -17,6 +17,10 @@
 
 namespace formalrnm {
 
+/// Marks every signal that can influence the given properties, now or through earlier cycles.
+std::vector<bool> coneOfInfluence(const ir::TransitionSystem& ts,
+                                  const std::vector<const ir::Property*>& props);
+
 struct CoiResult {
     ir::TransitionSystem pruned;
     /// Maps pruned SignalId -> original SignalId.

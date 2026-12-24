@@ -22,6 +22,9 @@ struct TransitionSystem {
     // Multi-clock mode: state changes only in reaction to input changes, so a cycle in which no
     // input changes is redundant and engines may skip it.
     bool eventDriven = false;
+    /// Real operations are those of the source, on 64-bit floating-point numbers. Such a system
+    /// serves to replay traces and must not be proven, since the solver computes exactly.
+    bool floatingPoint = false;
 
     /// What one step of a trace is called in messages.
     const char* stepName() const { return eventDriven ? "tick" : "cycle"; }

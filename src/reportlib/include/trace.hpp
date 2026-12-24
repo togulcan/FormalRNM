@@ -86,12 +86,20 @@ struct TraceCycle {
     std::vector<TraceValue> values;
 };
 
+/// What a trace does when it is replayed with 64-bit floating-point numbers, as in a simulator.
+enum class FloatReplay : uint8_t {
+    NotRun,        ///< The design has no reals, or a value that matters is unknown.
+    Reproduced,    ///< The assertion fails, or the cover is reached, in some cycle of the trace.
+    NotReproduced, ///< It does not, because of rounding. Other traces still may.
+};
+
 struct Counterexample {
     uint32_t failCycle = 0;
     std::vector<TraceCycle> cycles;
     /// True if the values of signals outside the cone of influence could not be reconstructed.
     bool hasUnknownSignals = false;
     std::string warning; ///< Diagnostic explaining why pruned signals are marked '?'.
+    FloatReplay floatReplay = FloatReplay::NotRun; ///< Filled in by `Session::prove`.
 };
 
 } // namespace formalrnm

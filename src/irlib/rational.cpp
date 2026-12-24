@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "rational.hpp"
 
+#include <charconv>
+#include <cmath>
 #include <limits>
 #include <numeric>
+#include <system_error>
 
 namespace formalrnm::ir {
 
@@ -245,6 +248,22 @@ std::optional<int> cmpSmallRat(SmallRat a, SmallRat b) {
     if (*lhs > *rhs)
         return 1;
     return 0;
+}
+
+std::optional<double> parseDouble(std::string_view text) {
+    if (const auto slash = text.find('/'); slash != std::string_view::npos) {
+        const auto num = parseDouble(text.substr(0, slash));
+        const auto den = parseDouble(text.substr(slash + 1));
+        if (!num || !den || *den == 0.0)
+            return std::nullopt;
+        return *num / *den;
+    }
+    double value = 0.0;
+    const char* const end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (ec != std::errc{} || ptr != end || !std::isfinite(value))
+        return std::nullopt;
+    return value;
 }
 
 } // namespace formalrnm::ir

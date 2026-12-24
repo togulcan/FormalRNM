@@ -21,6 +21,8 @@ public:
     static bool supports(ir::Op op);
 
 private:
+    /// For `TransitionSystem::floatingPoint`: rewrites nothing, and folds constants with rounding.
+    static ir::ExprPtr buildRounded(ir::Op op, const ir::ExprPtr& l, const ir::ExprPtr& r);
     ir::ExprPtr mergeOrDistributeIte(ir::Op op, const ir::ExprPtr& l, const ir::ExprPtr& r) const;
 
     const ir::TransitionSystem& ts_;

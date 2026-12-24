@@ -88,7 +88,15 @@ public:
     /// Throws ConvertError on unsupported constructs or IR validation failures.
     ir::TransitionSystem convert();
 
+    /// Converts the design for replaying traces as a simulator would: real operations stay as
+    /// written, and those on constants are computed with 64-bit floating-point numbers. `convert`
+    /// instead rewrites them exactly (`x / 10.0` to `x * (1/10)`), which rounds differently.
+    /// The result has the same properties, but must not be proven.
+    ir::TransitionSystem convertForReplay();
+
 private:
+    ir::TransitionSystem run(bool floatingPoint);
+
     Design& design_;
     ConvertOptions options_;
 };

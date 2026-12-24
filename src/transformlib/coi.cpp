@@ -9,11 +9,8 @@
 
 namespace formalrnm {
 
-namespace {
-
-/// Marks every signal that can influence the given properties, now or through earlier cycles.
-std::vector<bool> liveSignals(const ir::TransitionSystem& ts,
-                              const std::vector<const ir::Property*>& props) {
+std::vector<bool> coneOfInfluence(const ir::TransitionSystem& ts,
+                                  const std::vector<const ir::Property*>& props) {
     std::vector<bool> live(ts.signals.size(), false);
     std::vector<ir::SignalId> worklist;
     ir::VisitedSet visited;
@@ -35,8 +32,6 @@ std::vector<bool> liveSignals(const ir::TransitionSystem& ts,
     return live;
 }
 
-} // namespace
-
 CoiPruner::CoiPruner(const ir::TransitionSystem& ts) : ts_(ts) {}
 
 CoiResult CoiPruner::buildResult(const std::vector<const ir::Property*>& keptProps) const {
@@ -45,7 +40,7 @@ CoiResult CoiPruner::buildResult(const std::vector<const ir::Property*>& keptPro
     result.origToPruned.assign(ts_.signals.size(), std::nullopt);
     result.pruned = ts_.withoutContents();
 
-    const std::vector<bool> live = liveSignals(ts_, keptProps);
+    const std::vector<bool> live = coneOfInfluence(ts_, keptProps);
     for (ir::SignalId origId = 0; origId < ts_.signals.size(); ++origId) {
         if (!live[origId])
             continue;

@@ -53,6 +53,7 @@ TransitionSystem TransitionSystem::withoutContents() const {
     out.top = top;
     out.warnings = warnings;
     out.eventDriven = eventDriven;
+    out.floatingPoint = floatingPoint;
     return out;
 }
 

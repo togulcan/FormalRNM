@@ -6,8 +6,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <slang/ast/symbols/InstanceSymbols.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <string>
 
 using namespace formalrnm;
 
@@ -437,4 +440,92 @@ TEST_CASE("Session exportSmt and writeSmt auto-convert and emit SMT2, VMT, and C
         CHECK(text.find("(set-logic HORN)") != std::string::npos);
     }
     std::filesystem::remove(outPath, ec);
+}
+
+namespace {
+
+/// Proves the design in `source` with the given options and returns the outcomes of the replays.
+std::map<std::string, FloatReplay> replayOutcomes(Session& s, const std::string& source,
+                                                  const std::string& name) {
+    const auto path = std::filesystem::temp_directory_path() / (name + ".sv");
+    std::ofstream(path) << source;
+    s.read(path.string());
+    const bool ok = s.elaborate();
+    std::filesystem::remove(path);
+    INFO(s.lastDiagnostics());
+    REQUIRE(ok);
+    std::map<std::string, FloatReplay> out;
+    for (const auto& res : s.prove().results) {
+        INFO(res.name);
+        REQUIRE(res.cex.has_value());
+        out[res.name] = res.cex->floatReplay;
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Session replays traces with floating-point numbers", "[session][replay]") {
+    // Ten steps of 0.1 give exactly 1.0, but 0.9999999999999999 in a simulator.
+    const std::string source = R"(
+        module accumulate(input logic clk, input logic rst_n, input real vin);
+          real v; logic [4:0] n;
+          always_ff @(posedge clk or negedge rst_n)
+            if (!rst_n) begin v <= 0.0; n <= 0; end
+            else if (n < 20) begin v <= v + 0.1; n <= n + 1; end
+          default clocking @(posedge clk); endclocking
+          a_exact: assert property (disable iff (!rst_n) n == 10 |-> v != 1.0);
+          a_both:  assert property (disable iff (!rst_n) v < 0.55);
+          c_exact: cover property (n == 10 && v == 1.0);
+          c_both:  cover property (v > 0.55);
+          a_div:   assert property (vin == 3.0 |-> vin / 10.0 != 0.3);
+          a_mul:   assert property (vin == 3.0 |-> vin * 0.1 != 0.3);
+          a_const: assert property (0.1 + 0.2 != 0.3 || vin > 5.0);
+        endmodule)";
+    // The simulator divides 3.0 by 10.0, which gives 0.3; the proof multiplies by exactly 1/10.
+    const std::map<std::string, FloatReplay> expected = {
+        {"a_exact", FloatReplay::NotReproduced}, {"a_both", FloatReplay::Reproduced},
+        {"c_exact", FloatReplay::NotReproduced}, {"c_both", FloatReplay::Reproduced},
+        {"a_div", FloatReplay::Reproduced},      {"a_mul", FloatReplay::NotReproduced},
+        {"a_const", FloatReplay::NotReproduced},
+    };
+
+    for (const Engine engine : {Engine::Bmc, Engine::KInduction, Engine::Spacer}) {
+        for (const bool coi : {true, false}) {
+            INFO(toString(engine) << ", COI " << coi);
+            Session s;
+            s.setDepth(12).setEngine(engine).setEnableCoi(coi);
+            CHECK(replayOutcomes(s, source, "formalrnm_replay") == expected);
+            const auto& warnings = s.lastReport()->warnings;
+            CHECK(std::ranges::count_if(warnings, [](const std::string& w) {
+                      return w.find("because of rounding") != std::string::npos;
+                  }) == 4);
+        }
+    }
+}
+
+TEST_CASE("Session replays traces in multi-clock mode", "[session][replay]") {
+    Session s;
+    s.setMultiClock(true).setDepth(10);
+    const auto outcomes = replayOutcomes(s, R"(
+        module two_clocks(input logic clk_a, input logic clk_b);
+          real v = 0.0, w = 0.0;
+          always @(posedge clk_a) v <= v + 0.1;
+          always @(posedge clk_b) w <= v;
+          always_comb begin
+            a_exact: assert (w != 0.3); // 0.30000000000000004
+            a_both:  assert (w < 0.25);
+          end
+        endmodule)", "formalrnm_replay_multiclock");
+    CHECK(outcomes.at("a_exact") == FloatReplay::NotReproduced);
+    CHECK(outcomes.at("a_both") == FloatReplay::Reproduced);
+}
+
+TEST_CASE("Session replays nothing in a design without reals", "[session][replay]") {
+    Session s;
+    const auto outcomes = replayOutcomes(s, R"(
+        module digital(input logic [3:0] a);
+          always_comb p: assert (a != 4'd3);
+        endmodule)", "formalrnm_replay_digital");
+    CHECK(outcomes.at("p") == FloatReplay::NotRun);
 }

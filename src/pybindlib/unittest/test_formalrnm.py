@@ -206,6 +206,22 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertEqual(wf["uvlo_rst_n"][-1], 0)
         self.assertGreaterEqual(wf["vdd"][-1], 2.46)
 
+    def test_replay_in_floating_point(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rounding.sv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("module rounding(input real a);\n"
+                        "  always_comb begin\n"
+                        "    p_exact: assert (!(a == 3.0 && a * 0.1 == 0.3));\n"
+                        "    p_both: assert (a < 2.0);\n"
+                        "  end\n"
+                        "endmodule\n")
+            report = fr.Session().read(path).prove()
+        self.assertEqual(report["p_exact"].status, fr.CheckStatus.FAIL)
+        self.assertEqual(report["p_exact"].cex.float_replay, fr.FloatReplay.NOT_REPRODUCED)
+        self.assertEqual(report["p_both"].cex.float_replay, fr.FloatReplay.REPRODUCED)
+        self.assertEqual([w.split(":")[0] for w in report.warnings], ["p_exact"])
+
     def test_session_kinduction_unbounded_proof(self):
         s = fr.Session()
         s.read(str(EXAMPLES_DIR / "ldo_regulator.sv")).set_top("ldo_regulator")

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "session.hpp"
 
+#include "float_replay.hpp"
 #include "vcd.hpp"
 
 #include <stdexcept>
@@ -255,8 +256,22 @@ std::string Session::getOption(std::string_view name) const {
 const CheckReport& Session::prove() {
     ensureConverted();
     report_ = check(*ts_, config_.check);
+    replayTraces();
     state_ = State::Proved;
     return *report_;
+}
+
+void Session::replayTraces() {
+    if (!needsFloatReplay(*ts_, *report_))
+        return;
+    try {
+        const auto source = AstConverter(*design_, config_.convert).convertForReplay();
+        FloatReplayer(source, *ts_).annotate(*report_);
+    } catch (const ConvertError& err) {
+        // For example a loop over reals that rounding makes longer than the limit.
+        report_->warnings.push_back(
+            std::string("traces were not replayed with floating-point numbers: ") + err.what());
+    }
 }
 
 ConsistencyChecker::Outcome Session::checkAssumptions() {

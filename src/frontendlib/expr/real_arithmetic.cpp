@@ -3,8 +3,10 @@
 
 #include "cond_alias.hpp"
 #include "rational.hpp"
+#include "real_literal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -257,7 +259,29 @@ bool RealArithmetic::supports(ir::Op op) {
     return isArithmetic(op) || isComparison(op);
 }
 
+ir::ExprPtr RealArithmetic::buildRounded(ir::Op op, const ir::ExprPtr& l, const ir::ExprPtr& r) {
+    const ir::Sort sort = isComparison(op) ? ir::Sort::boolean() : ir::Sort::real();
+    const auto a = l->op == ir::Op::ConstReal ? ir::parseDouble(l->text()) : std::nullopt;
+    const auto b = r->op == ir::Op::ConstReal ? ir::parseDouble(r->text()) : std::nullopt;
+    if (a && b) {
+        if (isComparison(op))
+            return comparisonResult(op, *a < *b ? -1 : (*a > *b ? 1 : 0));
+        double value = 0.0;
+        switch (op) {
+            case ir::Op::Add: value = *a + *b; break;
+            case ir::Op::Sub: value = *a - *b; break;
+            case ir::Op::Mul: value = *a * *b; break;
+            default: value = *a / *b; break;
+        }
+        if (std::isfinite(value)) // infinities have no literal
+            return ir::mkReal(exactRealText(value));
+    }
+    return ir::mkExpr(op, sort, {l, r});
+}
+
 ir::ExprPtr RealArithmetic::build(ir::Op op, const ir::ExprPtr& l, const ir::ExprPtr& r) const {
+    if (ts_.floatingPoint)
+        return buildRounded(op, l, r);
     if (auto folded = foldConstants(op, l, r))
         return folded;
 

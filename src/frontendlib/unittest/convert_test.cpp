@@ -449,3 +449,28 @@ TEST_CASE("convert marks the global clock unless the design reads it as data",
         CHECK(clockWarnings(ts).empty());
     }
 }
+
+TEST_CASE("Conversion for a replay keeps real operations as written", "[convert]") {
+    const auto design = test::elaborateInline(R"(
+        module m(input real a, output real quotient, product, folded);
+          assign quotient = a / 10.0;
+          assign product = a * 0.1 * 3.0;
+          assign folded = 0.1 + 0.2;
+        endmodule)");
+    AstConverter converter(*design);
+    const auto def = [](const ir::TransitionSystem& ts, const char* name) {
+        return ts.signals[ts.find(name).value()].def;
+    };
+
+    const auto exact = converter.convert();
+    CHECK_FALSE(exact.floatingPoint);
+    CHECK(def(exact, "quotient")->op == ir::Op::Mul); // by exactly 1/10
+    CHECK(def(exact, "product")->args[0]->op == ir::Op::Var);
+    CHECK(def(exact, "folded")->text() == "3/10");
+
+    const auto rounded = converter.convertForReplay();
+    CHECK(rounded.floatingPoint);
+    CHECK(def(rounded, "quotient")->op == ir::Op::Div);
+    CHECK(def(rounded, "product")->args[0]->op == ir::Op::Mul);
+    CHECK(def(rounded, "folded")->text() == "0.30000000000000004");
+}

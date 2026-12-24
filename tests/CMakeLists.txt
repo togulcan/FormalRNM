@@ -70,6 +70,14 @@ formalrnm_apply_warnings(multiclock_oracle_tests)
 add_test(NAME "oracle: multi-clock assertions" COMMAND multiclock_oracle_tests "[oracle]")
 add_test(NAME "oracle: clock mode agreement" COMMAND multiclock_oracle_tests "[modes]")
 
+# --- Floating-point replay against slang's constant evaluation ---------------
+add_executable(float_replay_oracle_tests float_replay_oracle_test.cpp)
+target_link_libraries(float_replay_oracle_tests PRIVATE formalrnm::frontend_testing
+                                                        formalrnm::replaylib
+                                                        Catch2::Catch2WithMain)
+formalrnm_apply_warnings(float_replay_oracle_tests)
+add_test(NAME "oracle: floating-point replay" COMMAND float_replay_oracle_tests)
+
 # --- SVA operators and sequences against evaluation attempts on waveforms ----
 add_executable(sva_oracle_tests sva_oracle_test.cpp)
 target_link_libraries(sva_oracle_tests PRIVATE formalrnm::frontend_testing

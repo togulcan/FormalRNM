@@ -12,6 +12,7 @@ Under the hood, FormalRNM uses **[slang](https://github.com/MikePopoloski/slang)
 - **Run bounded or unbounded proofs:** Check properties up to a cycle bound (BMC) or prove them for all cycles with k-induction (`--kinduction`) or Spacer/IC3 (`--engine spacer`).
 - **Handle more than one clock:** Verify clock-domain crossings, divided clocks, and event-driven models such as `always @(posedge comp_out)` with `--multiclock`.
 - **Debug with waveforms:** Save counterexample traces as `.vcd` files for GTKWave or Surfer, or print them in the terminal with `--show-trace`.
+- **Recognise rounding effects:** Proofs use exact numbers, while simulators round. Every trace is replayed with 64-bit floating-point numbers, and a warning tells you if the failure disappears.
 - **Automate your flow:** Run one-shot CLI checks, TOML job configs, Tcl scripts (or an interactive shell), or Python scripts.
 
 ## Quick Example

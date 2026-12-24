@@ -49,6 +49,11 @@ void bindProverTypes(nb::module_& m) {
         .value("UNKNOWN", CheckStatus::Unknown)
         .def("__str__", [](CheckStatus s) { return std::string(toString(s)); });
 
+    nb::enum_<FloatReplay>(m, "FloatReplay")
+        .value("NOT_RUN", FloatReplay::NotRun)
+        .value("REPRODUCED", FloatReplay::Reproduced)
+        .value("NOT_REPRODUCED", FloatReplay::NotReproduced);
+
     nb::class_<TraceValue>(m, "TraceValue")
         .def_static("bv", &TraceValue::bv, nb::arg("bits"))
         .def_static("real", &TraceValue::real, nb::arg("rational"), nb::arg("approx"))
@@ -82,6 +87,7 @@ void bindProverTypes(nb::module_& m) {
         .def_rw("cycles", &Counterexample::cycles)
         .def_ro("has_unknown_signals", &Counterexample::hasUnknownSignals)
         .def_ro("warning", &Counterexample::warning)
+        .def_ro("float_replay", &Counterexample::floatReplay)
         .def("__len__", [](const Counterexample& c) { return c.cycles.size(); })
         .def("__repr__", [](const Counterexample& c) {
             return "Counterexample(fail_cycle=" + std::to_string(c.failCycle) + ", len=" +

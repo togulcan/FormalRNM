@@ -88,7 +88,8 @@ public:
     std::string getOption(std::string_view name) const;
 
     // --- Stage 4: Prove & Trace export --------------------------------------
-    /// Runs the configured verification engine on the converted transition system.
+    /// Runs the configured verification engine on the converted transition system. The traces
+    /// of a design with reals are then replayed in floating point (`Counterexample::floatReplay`).
     const CheckReport& prove();
 
     /// Checks whether all `Assume` constraints remain jointly satisfiable up to `depth`.
@@ -137,6 +138,8 @@ private:
     CheckOptions& editCheck();
 
     void ensureConverted();
+    /// Replays the traces of the report with floating-point numbers, as a simulator would.
+    void replayTraces();
     void invalidateElaboration();
     void invalidateConversion();
     void invalidateProof();

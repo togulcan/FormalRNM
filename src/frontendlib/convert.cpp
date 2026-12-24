@@ -22,7 +22,16 @@ AstConverter::AstConverter(Design& design, ConvertOptions options) :
     design_(design), options_(std::move(options)) {}
 
 ir::TransitionSystem AstConverter::convert() {
+    return run(/*floatingPoint=*/false);
+}
+
+ir::TransitionSystem AstConverter::convertForReplay() {
+    return run(/*floatingPoint=*/true);
+}
+
+ir::TransitionSystem AstConverter::run(bool floatingPoint) {
     frontend::ConvertContext ctx(design_, options_);
+    ctx.ts().floatingPoint = floatingPoint;
     frontend::ExprConverter expr(ctx);
     frontend::AssertionConverter assertions(ctx, expr);
     frontend::StmtConverter stmt(ctx, expr, assertions);
@@ -51,6 +60,9 @@ ir::TransitionSystem AstConverter::convert() {
     } catch (const ir::IrValidationError& err) {
         throw ConvertError(err.what());
     }
+
+    if (floatingPoint)
+        return ts; // the simplifier computes with exact numbers
 
     // Pass 6: Constant-fold, eliminate redundant width extensions, and hash-cons all expressions.
     ir::simplify(ts);

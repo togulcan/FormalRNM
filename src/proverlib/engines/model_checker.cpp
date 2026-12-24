@@ -27,6 +27,9 @@ void appendResultWarnings(const PropertyResult& res, std::vector<std::string>& w
 
 CheckReport ModelChecker::check(const ir::TransitionSystem& ts,
                                 const CheckOptions& options) const {
+    if (ts.floatingPoint)
+        throw std::logic_error("a system for replaying traces cannot be proven");
+
     CheckReport report;
     report.depth = options.depth;
     report.engine = engineKind();

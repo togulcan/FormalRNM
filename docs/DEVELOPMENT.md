@@ -13,8 +13,9 @@ Each library under `src/` owns its `include/` headers and `unittest/` suite:
 | `exportlib` | `irlib`, `transformlib` | SMT-LIB2, VMT, and CHC writers |
 | `frontendlib` | `irlib`, `transformlib`, `slang` | SV-RNM elaboration (`-DFORMAL`, `-G`) & AST conversion |
 | `proverlib` | `irlib`, `transformlib`, `reportlib`, `exportlib`, `supportlib`, `Z3` | Z3 encoding, BMC, k-Induction & Spacer engines, consistency and vacuity checks |
+| `replaylib` | `irlib`, `transformlib`, `reportlib` | Replay of traces with 64-bit floating-point numbers, as a simulator computes |
 | `configlib` | `frontendlib`, `proverlib`, `supportlib`, `tomlplusplus` | `JobConfig`, the table of named options, TOML job loader |
-| `sessionlib` | `configlib`, `exportlib`, `reportlib` | Stateful `Session` lifecycle |
+| `sessionlib` | `configlib`, `exportlib`, `reportlib`, `replaylib` | Stateful `Session` lifecycle |
 | `tcllib` | `sessionlib`, `libtcl` | Embedded Tcl interpreter & interactive REPL |
 | `clilib` | `sessionlib`, `tcllib` | CLI argument parser & subcommand dispatcher |
 | `pybindlib` | `sessionlib`, `nanobind` | Python module `_formalrnm` & waveform plotting helpers |
@@ -171,6 +172,7 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "^oracle:"
 | `engine_oracle_test.cpp` | BMC, k-induction, Spacer, vacuity check, SMT-LIB2 export | Exhaustive search over all states of small systems |
 | `simplify_oracle_test.cpp` | IR simplifier, up to 80 bits and exact reals | The unsimplified term, by proof |
 | `real_mux_oracle_test.cpp` | Frontend rewriting of real expressions with conditionals | Exact rational values for every selector value |
+| `float_replay_oracle_test.cpp` | Floating-point replay of real expressions, to the last bit | slang's constant evaluation |
 | `sva_oracle_test.cpp` | SVA sequences, implications, connectives, `disable iff`, sampled value functions | Evaluation attempts enumerated on the waveform |
 | `multiclock_oracle_test.cpp` | Assertions under several clocks; single-clock and multi-clock verdicts | Edges and samples read off the waveform |
 

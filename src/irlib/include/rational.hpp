@@ -26,4 +26,9 @@ std::optional<SmallRat> mulSmallRat(SmallRat a, SmallRat b);
 std::optional<SmallRat> divSmallRat(SmallRat a, SmallRat b);
 std::optional<int> cmpSmallRat(SmallRat a, SmallRat b);
 
+/// The 64-bit floating-point number for a decimal or a fraction (`1/3`), or nullopt if `text` is
+/// neither or too large. The nearest one, except that a fraction of numbers above 2^53 is rounded
+/// more than once.
+std::optional<double> parseDouble(std::string_view text);
+
 } // namespace formalrnm::ir
