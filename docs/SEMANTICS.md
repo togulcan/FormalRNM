@@ -7,6 +7,7 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - `real` signals and constants are encoded as **exact mathematical rationals** in Z3 (`Real` sort), not IEEE-754 binary64 floating-point numbers.
 - Exact decimal identities such as `0.1 + 0.2 == 0.3` and `(1.0 / 3.0) * 3.0 == 1.0` hold in FormalRNM, whereas binary floating-point simulators incur rounding error.
 - **Implication for simulation correlation:** Near exact comparator thresholds, FormalRNM can disagree with a double-precision simulator, and a counterexample witness containing exact rational values (e.g., `121/50` or a point infinitesimally close to a boundary) may not reproduce identically in IEEE-754 simulation.
+- Parameters are the exception: the SystemVerilog elaborator computes `localparam real LSB = 2.3 / 1023.0;` with doubles, and the proof uses the rounded result. A property at an exact boundary may therefore fail by a tiny amount. Write the division in the property itself if it must be exact.
 - A real literal stands for the decimal number as written (`0.1` is exactly 1/10). slang provides only the nearest double, so literals with more than 17 significant digits are exact only if they are multiples of 2⁻²⁰.
 - Implicit `real -> int` conversion rounds half away from zero, and `$rtoi` truncates toward zero (matching IEEE 1800), encoded with linear integer constraints.
 

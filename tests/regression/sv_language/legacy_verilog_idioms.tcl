@@ -132,4 +132,20 @@ set failed [catch {foreach f $files {read_sv $f}; elaborate -top m; convert} err
 file delete -- {*}$files
 if {$failed} { error "REGRESSION FAILED: mixed timescales: $err" }
 
+# String literals are numbers made of characters. A shorter one gets zeros on the left.
+expect_verdicts "string literals" {
+    module m #(parameter KIND = "Status") (input logic clk, input logic [23:0] x);
+      logic [31:0] name;
+      assign name = "ab";
+      default clocking @(posedge clk); endclocking
+      a_value:   assert property (name == 32'h0000_6162);
+      a_compare: assert property (x == "abc" |-> x[7:0] == "c" && x[23:16] == 8'h61);
+      a_short:   assert property (x == "bc" |-> x[23:16] == 0);
+      a_inside:  assert property (KIND inside {"Event", "Status"});
+      a_not_in:  assert property (KIND inside {"Event", "Statu"});
+      a_member:  assert property (x inside {"abc", "bc"} |-> x[15:0] == "bc");
+      a_wrong:   assert property (x inside {"abc", "bc"} |-> x == "abc");
+    endmodule
+} {a_value HOLD a_compare HOLD a_short HOLD a_inside HOLD a_not_in FAIL a_member HOLD a_wrong FAIL}
+
 regression_done

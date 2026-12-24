@@ -123,6 +123,17 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "sar_adc_1lsb_proof"
 ./build/RelWithDebInfo/src/formalrnm tests/regression/arithmetic/sar_adc_1lsb_proof.tcl
 ```
 
+### Published Designs
+`tests/dragonphy`, `tests/opentitan_adc`, `tests/opentitan_adc_ctrl`, and `tests/sar_adc` verify designs of other projects. `rtl/` holds their unmodified files; our checkers are next to it, and `verify.tcl` states the expected verdicts.
+
+```bash
+ctest --preset conan-relwithdebinfo --output-on-failure -L design
+```
+
+If k-induction cannot prove a property of a large design, prove lemmas about its counters and registers first and assume them in a second run, as `tests/opentitan_adc_ctrl` does.
+
+To add a design, check first that its licence allows a copy here. Keep its licence file, and record the repository and commit in the folder's `README.md`.
+
 ### Co-Simulation Against Icarus Verilog
 `tests/cosim/cosim.py` simulates each design in Icarus with random stimulus, then has FormalRNM prove that the same inputs give the same outputs. CMake registers it as `cosim: icarus` if `iverilog` and `vvp` are found at configure time and the Python bindings are enabled.
 

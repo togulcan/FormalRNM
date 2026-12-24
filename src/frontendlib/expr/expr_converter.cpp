@@ -67,6 +67,8 @@ ir::ExprPtr ExprConverter::convertNode(const ast::Expression& expr, const Env& e
             return convertInteger(expr.as<ast::UnbasedUnsizedIntegerLiteral>().getValue(), expr);
         case ast::ExpressionKind::RealLiteral:
             return ir::mkReal(exactRealText(expr.as<ast::RealLiteral>().getValue()));
+        case ast::ExpressionKind::StringLiteral: // a packed array of characters (IEEE 1800 §5.9)
+            return convertInteger(expr.as<ast::StringLiteral>().getIntValue().integer(), expr);
         case ast::ExpressionKind::NamedValue:
         case ast::ExpressionKind::HierarchicalValue:
             return convertNamedValue(expr.as<ast::ValueExpressionBase>(), env);

@@ -76,6 +76,23 @@ Each row shows the values just before one rising edge of `clk`, so the table has
 
 More complete examples—including a UVLO monitor, LDO regulator, DAC ramp checker, window supervisor, and hierarchical PMIC—are available in [`examples/`](examples/).
 
+## Verified on Real Designs
+
+FormalRNM is tested on published designs of other projects, not only on its own examples. The design files are unmodified; properties are attached to them with `bind`. Each folder has the checkers, the origin of the sources, and a script that reproduces the results:
+
+| Design | What is checked | Result |
+| --- | --- | --- |
+| [DragonPHY](tests/dragonphy/) (Stanford) — receiver datapath (16 lanes) and clock recovery loop of a high-speed link, behind a real-valued channel and ADC | Every lane recovers the transmitted bit in spite of interference and noise; phase detector range and phase steps stay within limits | Proven for all cycles |
+| [OpenTitan ADC](tests/opentitan_adc/) (lowRISC) — dual-channel ADC of the Earl Grey chip | Conversion result is within 1 LSB of the input voltage; conversion protocol | Proven for all cycles |
+| [OpenTitan ADC controller](tests/opentitan_adc_ctrl/) (lowRISC) — state machine, filters, and interrupts of the controller, connected to the ADC above | A wake-up filter fires only if the voltages at the pins are in its window; the controller respects the ADC's power-up time; OpenTitan's own assertions | Proven for all cycles |
+| [SAR ADC](tests/sar_adc/) — 8 bits, with a capacitor DAC model | Output code is within 1 LSB of the sampled voltage | Holds for one full conversion (28 clock ticks) |
+
+Each design also has a check that must fail, such as a receiver with too much noise or a power-up time that is too short, so that a tool that accepts everything would be noticed. The proofs hold for the assumptions stated in the checkers.
+
+```bash
+formalrnm tests/opentitan_adc/verify.tcl
+```
+
 ## Building from Source
 
 ### Prerequisites
@@ -184,4 +201,4 @@ For contributor guidelines and advanced testing workflows, see [docs/DEVELOPMENT
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The designs in `tests/dragonphy/rtl`, `tests/opentitan_adc/rtl`, `tests/opentitan_adc_ctrl/rtl`, and `tests/sar_adc/rtl` belong to their authors and are under the Apache License 2.0, which is included in each folder.
