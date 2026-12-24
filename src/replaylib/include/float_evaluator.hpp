@@ -29,6 +29,7 @@ public:
     /// as long as no expression that reads it has been evaluated.
     explicit FloatEvaluator(const std::vector<Value>& signals) : signals_(signals) {}
 
+    /// The result stays valid as long as the evaluator and `signals`, even if `e` is a temporary.
     const Value& eval(const ir::ExprPtr& e);
 
 private:
@@ -37,7 +38,9 @@ private:
     Value concat(const ir::Expr& e);
 
     const std::vector<Value>& signals_;
-    std::unordered_map<const ir::Expr*, Value> memo_;
+    /// Owns its keys: a new expression could otherwise get the address of a freed one, and with it
+    /// the wrong result.
+    std::unordered_map<ir::ExprPtr, Value> memo_;
 };
 
 } // namespace formalrnm::replay

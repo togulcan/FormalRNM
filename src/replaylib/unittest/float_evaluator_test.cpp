@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 
 using namespace formalrnm;
@@ -103,16 +104,33 @@ TEST_CASE("FloatEvaluator computes bit-vectors exactly", "[replay]") {
 
 TEST_CASE("FloatEvaluator keeps an unknown value only where it matters", "[replay]") {
     const std::vector<Value> signals(1); // one unknown signal
-    replay::FloatEvaluator evaluator(signals);
+    // An evaluator of its own for every expression, so that no check depends on another.
+    auto eval = [&](const ExprPtr& e) { return truth(replay::FloatEvaluator(signals).eval(e)); };
     const auto x = mkVar(0, Sort::boolean());
     auto logic = [](Op op, const ExprPtr& l, const ExprPtr& r) {
         return mkExpr(op, Sort::boolean(), {l, r});
     };
-    CHECK(truth(evaluator.eval(logic(Op::LogAnd, x, mkFalse()))) == false);
-    CHECK(truth(evaluator.eval(logic(Op::LogAnd, mkTrue(), x))) == std::nullopt);
-    CHECK(truth(evaluator.eval(logic(Op::LogOr, x, mkTrue()))) == true);
-    CHECK(truth(evaluator.eval(logic(Op::LogOr, x, mkFalse()))) == std::nullopt);
-    CHECK(truth(evaluator.eval(mkExpr(Op::Ite, Sort::boolean(), {mkTrue(), mkTrue(), x}))) == true);
-    CHECK(truth(evaluator.eval(mkExpr(Op::Ite, Sort::boolean(), {x, mkTrue(), mkFalse()}))) ==
-          std::nullopt);
+    CHECK(eval(logic(Op::LogAnd, x, mkFalse())) == false);
+    CHECK(eval(logic(Op::LogAnd, mkTrue(), x)) == std::nullopt);
+    CHECK(eval(logic(Op::LogOr, x, mkTrue())) == true);
+    CHECK(eval(logic(Op::LogOr, x, mkFalse())) == std::nullopt);
+    CHECK(eval(mkExpr(Op::Ite, Sort::boolean(), {mkTrue(), mkTrue(), x})) == true);
+    CHECK(eval(mkExpr(Op::Ite, Sort::boolean(), {x, mkTrue(), mkFalse()})) == std::nullopt);
+}
+
+TEST_CASE("FloatEvaluator keeps the expressions that it remembers alive", "[replay]") {
+    const std::vector<Value> none;
+    replay::FloatEvaluator evaluator(none);
+    // Otherwise a later expression could get the address, and with it the result, of a freed one.
+    ExprPtr e = mkNot(mkFalse());
+    const std::weak_ptr<const Expr> remembered = e;
+    CHECK(truth(evaluator.eval(e)) == true);
+    e.reset();
+    CHECK_FALSE(remembered.expired());
+
+    // The same with temporaries, which all have the same size.
+    for (uint64_t i = 0; i < 100; ++i) {
+        const auto sum = std::get<std::vector<bool>>(evaluator.eval(bvOp(Op::Add, i, 1, 8, false)));
+        CHECK(bvToU64(sum) == i + 1);
+    }
 }

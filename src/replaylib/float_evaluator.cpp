@@ -193,10 +193,10 @@ const Value& FloatEvaluator::eval(const ir::ExprPtr& e) {
     if (e->op == Op::Var)
         return signals_[e->var()];
     // References into the map stay valid while the operands add entries of their own.
-    if (const auto it = memo_.find(e.get()); it != memo_.end())
+    if (const auto it = memo_.find(e); it != memo_.end())
         return it->second;
     Value v = compute(*e);
-    return memo_.emplace(e.get(), std::move(v)).first->second;
+    return memo_.emplace(e, std::move(v)).first->second;
 }
 
 Value FloatEvaluator::compute(const ir::Expr& e) {
