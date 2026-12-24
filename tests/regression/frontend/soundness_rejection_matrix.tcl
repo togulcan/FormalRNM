@@ -50,12 +50,12 @@ expect_convert_error "always_latch_child" {
     endmodule
 } "always_latch"
 
-# 3. Event-driven level-sensitive always @(vin)
+# 3. Level-sensitive block with an incomplete sensitivity list
 expect_convert_error "event_driven_rnm" {
-    module m (input real vin, output real vout);
-      always @(vin) vout = 2.0 * vin;
+    module m (input real vin, gain, output real vout);
+      always @(vin) vout = gain * vin;
     endmodule
-} "level-sensitive"
+} "sensitivity list"
 
 # 4. Procedural #delay (block-level `always #5` and inside `always @(posedge clk)`)
 expect_convert_error "block_delay" {

@@ -28,10 +28,10 @@ TEST_CASE("convert strictly rejects always_latch, event-driven always, delays, n
     )"),
                     ConvertError);
 
-    // 2. Event-driven / level-sensitive always @(vin) (§3.3)
+    // 2. Level-sensitive block that keeps an old value when an unlisted signal changes (§3.3)
     CHECK_THROWS_AS(convertInline(R"(
-        module ev_rnm (input real vin, output real vout);
-          always @(vin) vout = 2.0 * vin;
+        module ev_rnm (input real vin, gain, output real vout);
+          always @(vin) vout = gain * vin;
         endmodule
     )"),
                     ConvertError);
@@ -347,13 +347,13 @@ TEST_CASE("convert validates single global clock and rejects unsupported timing 
     )";
     CHECK_THROWS_AS(convertInline(derivedSeqClk), ConvertError);
 
-    // 6. Level-sensitive event control @(vin).
+    // 6. Level-sensitive event control @(vin) with an incomplete list.
     const std::string levelEvent = R"(
         module level_ev (
-            input  real vin,
+            input  real vin, offset,
             output real vout
         );
-          always @(vin) vout = vin + 1.0;
+          always @(vin) vout = vin + offset;
         endmodule
     )";
     CHECK_THROWS_AS(convertInline(levelEvent), ConvertError);

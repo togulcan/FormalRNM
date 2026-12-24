@@ -122,7 +122,7 @@ expect_rejected 0 {
     {assign q = $sqrt(x) > 0.5;}                                 "$sqrt"
     {assign q = (x ** 0.5) > 0.5;}                               "constant integer exponent"
     {assign q = (v ** v) > 1;}                                   "constant integer exponent"
-    {assign q = $random > 0;}                                    "$random"
+    {assign q = $time > 0;}                                      "$time"
     {assign q = v === 4'b1x0z;}                                  "x"
     {string s = "x"; assign q = s == "y";}                       "unknown symbol: s"
     {logic d [int]; always_comb q = d[0];}                       "unknown symbol: d"

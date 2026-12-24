@@ -4,6 +4,7 @@
 #include "convert.hpp"
 #include "expr_converter.hpp"
 #include "hierarchy_walk.hpp"
+#include "loop_counters.hpp"
 #include "type_converter.hpp"
 
 #include <slang/ast/expressions/AssignmentExpressions.h>
@@ -23,6 +24,7 @@ void SignalCollector::collect(const ast::InstanceSymbol& top) {
         if (const auto* p = port->as_if<ast::PortSymbol>(); p && p->internalSymbol)
             topPorts_.insert(p->internalSymbol);
     }
+    ctx_.setLoopCounters(findLoopCounters(top));
     collectScope(top.body, "");
 }
 
@@ -37,6 +39,8 @@ void SignalCollector::collectScope(const ast::Scope& scope, const std::string& p
 }
 
 void SignalCollector::collectVariable(const ast::ValueSymbol& var, const std::string& prefix) {
+    if (ctx_.isLoopCounter(var))
+        return;
     for (const auto& leaf : TypeConverter::flattenLeaves(var.getType())) {
         ctx_.symbols().add(EnvKey{&var, leaf.suffix},
                            {

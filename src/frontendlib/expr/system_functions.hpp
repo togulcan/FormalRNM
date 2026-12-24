@@ -35,6 +35,7 @@ private:
     ir::ExprPtr countOnes(const std::string& name, Args args, const Env& env);
     ir::ExprPtr intToReal(const std::string& name, Args args, const Env& env);
     ir::ExprPtr realToInt(const std::string& name, Args args, const Env& env);
+    ir::ExprPtr randomValue(const std::string& name, Args args, const Env& env);
     ir::ExprPtr arraySize(const std::string& name, Args args, const Env& env);
     ir::ExprPtr changeSign(const std::string& name, Args args, const Env& env);
     ir::ExprPtr past(const std::string& name, Args args, const Env& env);

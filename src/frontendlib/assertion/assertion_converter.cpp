@@ -56,7 +56,8 @@ void AssertionConverter::convertImmediate(const ast::ImmediateAssertionStatement
 }
 
 void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStatement& ca,
-                                           const ir::ExprPtr& pathCond, const std::string& label) {
+                                           const ir::ExprPtr& pathCond, const std::string& label,
+                                           bool isInClockedBlock) {
     // The property itself is evaluated in every cycle, not just when procedural code reaches it.
     const ConvertContext::PathScope pathScope(ctx_, ir::mkTrue());
     try {
@@ -68,7 +69,7 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
 
         const ClockTracker::RegionScope region(ctx_.clocks(), /*isProperty=*/true,
                                                s.prop.location);
-        const auto& spec = convertHeader(ca.propertySpec, s.disableCond);
+        const auto& spec = convertHeader(ca.propertySpec, isInClockedBlock, s.disableCond);
         s.notDisabled = ir::mkNot(s.disableCond);
         s.prop.name = ctx_.nextPropertyName(s.prop.kind, /*concurrent=*/true, label);
         convertSpec(spec, s);
@@ -78,6 +79,7 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
 }
 
 const ast::AssertionExpr& AssertionConverter::convertHeader(const ast::AssertionExpr& spec,
+                                                            bool hasClock,
                                                             ir::ExprPtr& disableCond) {
     const ast::AssertionExpr* cur = &spec;
     disableCond = ir::mkFalse();
@@ -85,6 +87,7 @@ const ast::AssertionExpr& AssertionConverter::convertHeader(const ast::Assertion
     while (true) {
         if (const auto* clocking = cur->as_if<ast::ClockingAssertionExpr>()) {
             ctx_.clocks().recordClockingEvent(clocking->clocking);
+            hasClock = true;
             cur = &clocking->expr;
         } else if (const auto* disable = cur->as_if<ast::DisableIffAssertionExpr>()) {
             disableCond = ir::mkOr(
@@ -99,6 +102,9 @@ const ast::AssertionExpr& AssertionConverter::convertHeader(const ast::Assertion
             break;
         }
     }
+    // The clock of the surrounding block goes before `default clocking` (IEEE 1800 §16.16).
+    if (const auto* clocking = hasClock ? nullptr : ctx_.defaultClocking())
+        ctx_.clocks().recordClockingEvent(*clocking);
     // `default disable iff` applies unless the property has its own (IEEE 1800 §16.15).
     if (const auto* def = hasDisable ? nullptr : ctx_.defaultDisable())
         disableCond = TypeConverter::toBool(expr_.convert(*def, {}));

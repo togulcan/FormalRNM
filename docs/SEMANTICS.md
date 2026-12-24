@@ -25,12 +25,13 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - Unsupported timing constructs are **rejected at conversion time** (`ConvertError`) rather than silently collapsed onto the global tick. The following are accepted only in multi-clock mode (below):
   - Multiple clock domains or mixed `posedge`/`negedge` edges.
   - Derived or internally driven clocks, including event-driven RNM style such as `@(posedge comp_out)` or divided clocks.
-  - Level-sensitive (`always @(vin)`) or dual-edge (`@(edge clk)`) event controls.
+  - Dual-edge (`@(edge clk)`) event controls, and level-sensitive blocks with an incomplete sensitivity list (see below).
+- A level-sensitive block (`always @(a or b)`) is combinational logic if its results depend on nothing but the listed signals. If a signal is read but not listed, a simulator keeps an old value when that signal changes, so the block is rejected with the name of the signal. Multi-clock mode accepts it and models exactly that.
 - Rejected in both modes:
   - `iff` event guards.
   - Delay-triggered `always` blocks (`always #1ns ...`), intra-procedural delays (`#5 x = 1;`), intra-assignment event controls, and `always_latch`.
   - `fork` blocks (`join`, `join_any`, `join_none`): parallel processes have no fixed order.
-- Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`.
+- Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`. Files with and without a `` `timescale `` can therefore be combined.
 
 - **Clock value:** Only the edge of the clock is modelled, not its level. If the design also reads the clock as data (`assign g = clk & en;`), the value read is arbitrary in every cycle, with a warning. This is sound for assertions, but failures and covers may be spurious. Multi-clock mode models the waveform.
 - **Traces:** Each row of a counterexample is one clock cycle and shows the values just before the clock edge that ends it. The table has no column for the clock, unless the design reads it as data. In the VCD file cycle *N* lasts from 10*N* to 10(*N*+1) ns, and the clock has its active edge at the end of each cycle.
@@ -71,6 +72,10 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
 - Functions and tasks are inlined at every call. They read module variables with their value at the time of the call. Immediate assertions and assumptions inside them apply only when the call is reached, including through `&&`, `||`, `->`, and `?:`.
 - Tasks and `void` functions called as statements may assign module variables. A function called *in an expression* may not; this is rejected.
 - A simulator does not re-evaluate a combinational block when a variable changes that is read only inside a task. FormalRNM always uses the current value and warns.
+- **Loop variables declared in the module** (`integer i;`, then `for (i = 0; ...)` in one or more blocks) are private to each loop and do not appear in traces, provided that they are used only inside loops that initialize them. Otherwise they are ordinary variables.
+- **Full `case`:** A `case` without `default` whose items cover all values of a selector of up to 10 bits assigns on all paths, so it infers no latch.
+- **`**`** needs a constant integer exponent of at most 64, for example the variable of an unrolled loop. A `real` result also allows negative exponents down to -64.
+- **Random functions** (`$random`, `$urandom`, `$dist_*`) return an arbitrary 32-bit value at each call, with a warning. The generator, its seed, and its distribution are not modelled: assertions are checked for every possible value, but a failure or cover may need one that the distribution never returns.
 - **Static local variables of clocked blocks** (`static int n = 0;`) keep their value between executions and appear in traces as `block.n`. Any other local variable of a 4-state type that is read before it is assigned has an arbitrary value, with a warning; automatic 2-state and `real` ones start at 0.
 
 ### Indices that are signals
@@ -96,7 +101,8 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
 - `p implies q` evaluates both operands from the same cycle, so it equals `p |-> q` only if `p` takes no time. A sequence as the left operand of `implies` is rejected.
 - **Property names** are hierarchical: `u_ch[1].u_lim.c_max`, `g[3].chk`. Properties with the same label in one scope get a suffix (`chk`, `chk#2`). Where a property is selected by name, a bare label such as `c_max` selects it in *all* instances.
 - **Sequences:** Fixed and bounded delays (`##N`, `##[m:n]`), consecutive repetition (`[*n]`, `[*m:n]` with `m >= 1`), `or`, nesting, and named sequences and properties with arguments. A consequent may have a ranged delay only before its last step. A repeated sequence is rejected as an operand of `and` or `not`, and of `or` in a consequent. Unbounded ranges, `[->n]`, `[=n]`, `throughout`, `within`, `intersect`, `first_match`, local variables, and liveness operators (`s_eventually`, `until`, ...) are rejected.
-- `default disable iff` applies to every property in its scope without its own `disable iff`.
+- `default clocking` gives the clock to every property in its scope that has none and is not inside a clocked block. `default disable iff` applies to every property in its scope without its own `disable iff`.
+- Checkers attached with `bind` are supported, also with parameters and to modules with several instances. Their properties are named after the instance (`u_adc.chk.a_range`).
 - A concurrent assertion inside procedural code (`if (en) assert property (...)`) starts an attempt only in cycles in which the statement is reached.
 - **`$past` history semantics:** `$past(x)`, `$past(x, N)`, gated `$past(x, N, gating)`, `$rose`, `$fell`, `$stable`, and `$changed` synthesize shift-register monitors and **disable checking of the enclosing assertion until enough clock cycles (or gated cycles) have elapsed since cycle 0** for valid history to exist.
 - `disable iff` clears in-flight sequence/window obligation monitors. It does **not** clear value history: sampling continues while the property is disabled (IEEE 1800 §16.9.3), so `$past`, `$rose`, etc. in the first cycle after reset compare with values from during the reset. For example, `disable iff (!rst_n) $rose(rst_n) |-> ...` is checked at reset release. Guard with `$past(rst_n)` if a property should ignore values from the reset phase.

@@ -31,6 +31,7 @@ add_library(
   hierarchy/continuous_assigner.cpp
   hierarchy/hierarchy_converter.cpp
   hierarchy/hierarchy_walk.cpp
+  hierarchy/loop_counters.cpp
   hierarchy/net_resolver.cpp
   hierarchy/process_converter.cpp
   hierarchy/reset_matcher.cpp

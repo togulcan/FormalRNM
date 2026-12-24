@@ -98,12 +98,20 @@ private:
         std::string widestBv;
     };
 
+    /// The text of an expression. It may contain names bound by `let`s up to `letLevel`, so its
+    /// own binder must be nested deeper, also when the text is used again.
+    struct Emitted {
+        std::string text;
+        uint32_t letLevel = 0;
+    };
+    using Memo = std::unordered_map<const ir::Expr*, Emitted>;
+
+    const std::string& reuse(const Emitted& emitted);
     bool isShared(const ir::ExprPtr& e) const;
     /// Emits a node with `emitRaw` and names the result if the node is shared.
     template <typename EmitRaw>
-    std::string emitShared(const ir::ExprPtr& e, const char* namePrefix, const std::string& sort,
+    Emitted emitShared(const ir::ExprPtr& e, const char* namePrefix, const std::string& sort,
                            EmitRaw&& emitRaw);
-    void noteLetRef(const std::string& symbol);
 
     std::string emitUncached(const ir::ExprPtr& e);
     std::string emitVar(const ir::ExprPtr& e);
@@ -132,11 +140,10 @@ private:
     std::string suffix_;
 
     std::unordered_map<const ir::Expr*, uint32_t> refCounts_;
-    std::unordered_map<const ir::Expr*, std::string> memo_;
-    std::unordered_map<const ir::Expr*, std::string> boolMemo_;
-    std::unordered_map<ir::SignalId, std::string> wireMemo_;
+    Memo memo_;
+    Memo boolMemo_;
+    std::unordered_map<ir::SignalId, Emitted> wireMemo_;
     std::unordered_map<BridgeKey, CachedBridge, BridgeKeyHash> bridgeMemo_;
-    std::unordered_map<std::string, uint32_t> letLevel_;
 
     std::vector<VarDecl> auxDecls_;
     std::vector<FunDef> defs_;

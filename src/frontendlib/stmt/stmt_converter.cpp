@@ -92,7 +92,7 @@ void StmtConverter::convertNode(const ast::Statement& stmt, const ExecState& sta
             return;
         case ast::StatementKind::ConcurrentAssertion:
             assertions_.convertConcurrent(stmt.as<ast::ConcurrentAssertionStatement>(),
-                                          state.pathCond, label);
+                                          state.pathCond, label, state.isSequential);
             return;
         case ast::StatementKind::Timed:
             throw ConvertError(
@@ -195,9 +195,9 @@ void StmtConverter::convertAssignment(const ast::AssignmentExpression& assign,
         if (timing->kind != ast::TimingControlKind::Delay &&
             timing->kind != ast::TimingControlKind::Delay3)
             throw ConvertError("intra-assignment event control is not supported");
-        ctx_.diag().warn("intra-assignment delay" +
-                         ctx_.diag().at(assign.sourceRange.start()) +
-                         " is ignored (zero-delay cycle model)");
+        ctx_.diag().warnOnce("intra-assignment delay" +
+                             ctx_.diag().at(assign.sourceRange.start()) +
+                             " is ignored (zero-delay cycle model)");
     }
     if (assign.isNonBlocking() && !state.isSequential) {
         throw ConvertError(
@@ -279,7 +279,44 @@ void StmtConverter::convertCase(const ast::CaseStatement& stmt, const ExecState&
             match = ir::mkOr(match, expr_.matchItem(value, *item, mode, state.blocking));
         branches.push_back({match, group.stmt});
     }
-    convertCaseBranches(branches, 0, stmt.defaultCase, state);
+    const ast::Statement* otherwise = stmt.defaultCase;
+    if (!otherwise && !branches.empty() && coversAllValues(stmt, value, mode, state.blocking)) {
+        otherwise = branches.back().stmt;
+        branches.pop_back();
+    }
+    convertCaseBranches(branches, 0, otherwise, state);
+}
+
+bool StmtConverter::coversAllValues(const ast::CaseStatement& stmt, const ir::ExprPtr& value,
+                                    WildcardMode mode, const Env& env) {
+    // The selector is extended to the width of the widest item; `case (sel) 0: ... 3: ...`
+    // compares 32 bits, of which only those of `sel` vary.
+    std::vector<ir::ExprPtr> extensions;
+    ir::ExprPtr selector = value;
+    while (selector->op == ir::Op::ZExt || selector->op == ir::Op::SExt) {
+        extensions.push_back(selector);
+        selector = selector->args[0];
+    }
+    if (!selector->sort.isBV() || selector->sort.width > kMaxFullCaseBits)
+        return false;
+    const auto matchesAnItem = [&](const ir::ExprPtr& candidate) {
+        for (const auto& group : stmt.items) {
+            for (const auto* item : group.expressions) {
+                const auto match = evalConstInt(expr_.matchItem(candidate, *item, mode, env));
+                if (match && *match != 0)
+                    return true;
+            }
+        }
+        return false;
+    };
+    for (uint64_t v = 0; v < uint64_t{1} << selector->sort.width; ++v) {
+        ir::ExprPtr candidate = ir::mkBV(v, selector->sort.width, selector->sort.isSigned);
+        for (size_t i = extensions.size(); i-- > 0;)
+            candidate = ir::mkExpr(extensions[i]->op, extensions[i]->sort, {candidate});
+        if (!matchesAnItem(candidate))
+            return false;
+    }
+    return true;
 }
 
 void StmtConverter::convertCaseBranches(const std::vector<CaseBranch>& branches, size_t idx,

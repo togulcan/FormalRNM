@@ -44,6 +44,15 @@ const std::unordered_map<std::string_view, SystemFunctions::Handler>& SystemFunc
         {"$size", &SystemFunctions::arraySize},
         {"$signed", &SystemFunctions::changeSign},
         {"$unsigned", &SystemFunctions::changeSign},
+        {"$random", &SystemFunctions::randomValue},
+        {"$urandom", &SystemFunctions::randomValue},
+        {"$dist_uniform", &SystemFunctions::randomValue},
+        {"$dist_normal", &SystemFunctions::randomValue},
+        {"$dist_exponential", &SystemFunctions::randomValue},
+        {"$dist_poisson", &SystemFunctions::randomValue},
+        {"$dist_chi_square", &SystemFunctions::randomValue},
+        {"$dist_t", &SystemFunctions::randomValue},
+        {"$dist_erlang", &SystemFunctions::randomValue},
         {"$past", &SystemFunctions::past},
         {"$rose", &SystemFunctions::valueChange},
         {"$fell", &SystemFunctions::valueChange},
@@ -120,6 +129,14 @@ ir::ExprPtr SystemFunctions::intToReal(const std::string& name, Args args, const
 ir::ExprPtr SystemFunctions::realToInt(const std::string& name, Args args, const Env& env) {
     const ir::ExprPtr a = TypeConverter::coerceSort(onlyArg(name, args, env), ir::Sort::real());
     return ir::mkExpr(ir::Op::RealToIntTrunc, ir::Sort::bv(32, true), {a});
+}
+
+/// The generator and its distribution are not modelled: any 32-bit value may come out.
+ir::ExprPtr SystemFunctions::randomValue(const std::string& name, Args, const Env&) {
+    return ctx_.prunableUnknown(name.substr(1), ir::Sort::bv(32, name != "$urandom"), {},
+                                name + " is modelled as an arbitrary 32-bit value (sound for "
+                                       "assertions; failures and covers may need a value that the "
+                                       "distribution never returns); its seed stays unchanged");
 }
 
 ir::ExprPtr SystemFunctions::arraySize(const std::string& name, Args args, const Env&) {

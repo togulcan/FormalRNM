@@ -44,7 +44,12 @@ private:
         bool isPosEdge = true;
     };
 
-    void convertCombinational(const slang::ast::Statement& body, const std::string& loc);
+    /// Returns the variables that the block drives.
+    std::vector<ir::SignalId> convertCombinational(const slang::ast::Statement& body,
+                                                   const std::string& loc);
+    /// `always @(a, b, c)`: combinational if the results depend on nothing but the listed signals.
+    void convertLevelSensitive(const slang::ast::Statement& body, const EventList& events,
+                               const std::string& loc);
     void convertInitial(const slang::ast::Statement& body, const std::string& loc);
     void convertSequential(const slang::ast::Statement& body, bool isAlwaysFF,
                            const std::string& loc);

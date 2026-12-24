@@ -6,6 +6,7 @@
 #include "ast_converter_base.hpp"
 #include "branch_merger.hpp"
 #include "exec_state.hpp"
+#include "item_matcher.hpp"
 #include "loop_unroller.hpp"
 #include "subroutine_converter.hpp"
 #include "target_writer.hpp"
@@ -53,6 +54,9 @@ public:
     bool wasHeld(ir::SignalId id) const { return process_.heldSignals.contains(id); }
 
 private:
+    /// A `case` with a selector of at most this many bits is checked for listing all values.
+    static constexpr uint32_t kMaxFullCaseBits = 10;
+
     struct CaseBranch {
         ir::ExprPtr cond;
         const slang::ast::Statement* stmt = nullptr;
@@ -66,6 +70,9 @@ private:
     void convertIncrement(const slang::ast::UnaryExpression& expr, const ExecState& state);
     void convertConditional(const slang::ast::ConditionalStatement& stmt, const ExecState& state);
     void convertCase(const slang::ast::CaseStatement& stmt, const ExecState& state);
+    /// True if the items match every value of `value`, so that the last one needs no condition.
+    bool coversAllValues(const slang::ast::CaseStatement& stmt, const ir::ExprPtr& value,
+                         WildcardMode mode, const Env& env);
     void convertCaseBranches(const std::vector<CaseBranch>& branches, size_t idx,
                              const slang::ast::Statement* defaultCase, const ExecState& state);
     void convertReturn(const slang::ast::ReturnStatement& stmt, const ExecState& state);

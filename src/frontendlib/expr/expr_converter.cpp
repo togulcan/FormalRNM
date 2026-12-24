@@ -203,17 +203,26 @@ ir::ExprPtr ExprConverter::convertPower(const ast::BinaryExpression& expr, const
             n = static_cast<int64_t>(d);
     } else if (e.isInteger()) {
         n = e.integer().as<int64_t>();
-    } else if (expr.right().type->isIntegral()) {
-        n = evalConstInt(expr.right(), env); // e.g. the variable of an unrolled loop
+    } else {
+        // For example the variable of an unrolled loop. A real base converts the exponent to real.
+        const ast::Expression* exponent = &expr.right();
+        while (!exponent->type->isIntegral() && exponent->kind == ast::ExpressionKind::Conversion)
+            exponent = &exponent->as<ast::ConversionExpression>().operand();
+        if (exponent->type->isIntegral())
+            n = evalConstInt(*exponent, env);
     }
-    if (!n || *n < 0 || *n > kMaxExponent)
-        throw ConvertError("'**' requires a constant integer exponent between 0 and " +
-                           std::to_string(kMaxExponent));
-    const ir::ExprPtr x = TypeConverter::coerceSort(base, resultSort);
-    ir::ExprPtr acc = resultSort.isReal()
-                          ? ir::mkReal("1.0")
-                          : ir::mkBV(1, resultSort.width, resultSort.isSigned);
-    for (int64_t i = 0; i < *n; ++i)
+    const int64_t minExponent = resultSort.isReal() ? -kMaxExponent : 0;
+    if (!n || *n < minExponent || *n > kMaxExponent)
+        throw ConvertError("'**' requires a constant integer exponent between " +
+                           std::to_string(minExponent) + " and " + std::to_string(kMaxExponent));
+    const ir::ExprPtr one = resultSort.isReal()
+                                ? ir::mkReal("1.0")
+                                : ir::mkBV(1, resultSort.width, resultSort.isSigned);
+    ir::ExprPtr x = TypeConverter::coerceSort(base, resultSort);
+    if (*n < 0)
+        x = buildBinaryOp(ts(), ast::BinaryOperator::Divide, one, x);
+    ir::ExprPtr acc = one;
+    for (int64_t i = 0; i < std::abs(*n); ++i)
         acc = i == 0 ? x : buildBinaryOp(ts(), ast::BinaryOperator::Multiply, acc, x);
     return acc;
 }

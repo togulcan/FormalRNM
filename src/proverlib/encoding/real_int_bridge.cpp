@@ -102,7 +102,9 @@ z3::expr RealIntBridge::lowBits(const z3::expr& k, uint32_t width) {
     const z3::expr q = ctx_.int_const(("__r2i_q_" + idx).c_str());
     const z3::expr modulus = pow2(ctx_, width);
     const z3::expr u = z3::bv2int(res, /*is_signed=*/false);
-    pending_.push_back(k == q * modulus + u);
+    // Within the range of the result, q is 0. Leaving it out there spares the solver a search over
+    // q, which it otherwise often does not finish on designs with a digitised feedback loop.
+    pending_.push_back(z3::ite(k >= 0 && k < modulus, k == u, k == q * modulus + u));
     return res;
 }
 

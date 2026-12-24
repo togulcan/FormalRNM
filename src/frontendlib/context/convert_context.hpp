@@ -20,11 +20,13 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace slang::ast {
 class Expression;
+class TimingControl;
 class InstanceSymbol;
 class RangeSelectExpression;
 class Scope;
@@ -86,6 +88,12 @@ public:
     NetDrivers& nets() { return nets_; }
     ClockTracker& clocks() { return clocks_; }
     LocalSignals& locals() { return locals_; }
+
+    /// Variables that only count loop iterations. They have no signal.
+    void setLoopCounters(std::unordered_set<const slang::ast::Symbol*> counters) {
+        loopCounters_ = std::move(counters);
+    }
+    bool isLoopCounter(const slang::ast::Symbol& sym) const { return loopCounters_.contains(&sym); }
 
     // Shorthands for what almost every converter needs.
     std::optional<ir::SignalId> findSignal(const EnvKey& key) const { return symbols_.find(key); }
@@ -157,6 +165,8 @@ public:
     const std::string& scopePrefix() const { return scopePrefix_; }
     /// The `default disable iff` condition that applies in the current scope, if any.
     const slang::ast::Expression* defaultDisable() const;
+    /// The event of the `default clocking` block that applies in the current scope, if any.
+    const slang::ast::TimingControl* defaultClocking() const;
     const ir::ExprPtr& pathCond() const { return pathCond_; }
     const ir::ExprPtr& activeLValue() const { return activeLValue_; }
     std::optional<uint32_t> findDynamicArraySize(const slang::ast::Symbol* sym) const;
@@ -235,6 +245,7 @@ private:
     NetDrivers nets_;
     ClockTracker clocks_;
     LocalSignals locals_;
+    std::unordered_set<const slang::ast::Symbol*> loopCounters_;
 
     std::vector<AsyncReset> asyncResets_; ///< Single-clock mode; otherwise part of the region.
     std::optional<ir::SignalId> resetSigId_;

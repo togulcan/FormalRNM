@@ -2,15 +2,20 @@
 #include "process_converter.hpp"
 
 #include "convert.hpp"
+#include "expr_visitor.hpp"
 #include "loop_check.hpp"
 #include "stmt_converter.hpp"
 #include "type_converter.hpp"
 
 #include <slang/ast/Statement.h>
 #include <slang/ast/TimingControl.h>
+#include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/statements/MiscStatements.h>
 #include <slang/ast/symbols/BlockSymbols.h>
 
+#include <algorithm>
+#include <optional>
+#include <unordered_set>
 #include <utility>
 
 namespace formalrnm::frontend {
@@ -42,7 +47,9 @@ void ProcessConverter::convert(const ast::ProceduralBlockSymbol& proc) {
     }
 }
 
-void ProcessConverter::convertCombinational(const ast::Statement& body, const std::string& loc) {
+std::vector<ir::SignalId> ProcessConverter::convertCombinational(const ast::Statement& body,
+                                                                 const std::string& loc) {
+    std::vector<ir::SignalId> driven;
     Env blocking;
     Env nba;
     stmt_.clearHeldSignals();
@@ -57,12 +64,50 @@ void ProcessConverter::convertCombinational(const ast::Statement& body, const st
         if (!id)
             continue;
         ctx_.drivers().bindWire(*id, val, loc);
+        driven.push_back(*id);
         if (stmt_.wasHeld(*id) && hasWireSelfLoop(ts(), *id)) {
             throw ConvertError("latch inferred for '" + ts().signals[*id].name + "'" +
                                atLocation(loc) +
                                ": not assigned on all paths of the combinational block (assign a "
                                "default value first, or add the missing else/default branch)");
         }
+    }
+    return driven;
+}
+
+void ProcessConverter::convertLevelSensitive(const ast::Statement& body, const EventList& events,
+                                             const std::string& loc) {
+    std::unordered_set<ir::SignalId> listed;
+    for (const auto* ev : events) {
+        const auto* name = ev->expr.as_if<ast::ValueExpressionBase>();
+        const auto id = name ? ctx_.findSignal(&name->symbol) : std::nullopt;
+        if (!id || ev->iffCondition) {
+            throw ConvertError("unsupported expression in a level-sensitive event list" +
+                               atLocation(loc) + " (use always_comb / always @*)");
+        }
+        listed.insert(*id);
+    }
+    const size_t numProperties = ts().properties.size();
+    const std::vector<ir::SignalId> driven = convertCombinational(body, loc);
+
+    ir::VisitedSet visited;
+    const auto requireListed = [&](const ir::ExprPtr& value) {
+        ir::forEachVar(value, visited, [&](ir::SignalId id) {
+            if (!listed.contains(id)) {
+                throw ConvertError(
+                    "'" + ts().signals[id].name +
+                    "' is read but missing in the sensitivity list of the block" +
+                    atLocation(loc) +
+                    ", which then keeps an old value (use always_comb / always @* for "
+                    "combinational logic, or --multiclock)");
+            }
+        });
+    };
+    for (const ir::SignalId id : driven)
+        requireListed(ts().signals[id].def);
+    for (size_t i = numProperties; i < ts().properties.size(); ++i) {
+        requireListed(ts().properties[i].enable);
+        requireListed(ts().properties[i].cond);
     }
 }
 
@@ -111,8 +156,12 @@ void ProcessConverter::convertSequential(const ast::Statement& body, bool isAlwa
         return;
     }
     const EventList events = signalEvents(timed->timing, loc);
+    const bool levelSensitive = std::ranges::all_of(
+        events, [](const auto* ev) { return ev->edge == ast::EdgeKind::None; });
     if (ctx_.clocks().multiClock()) {
         convertMultiClock(timed->stmt, events, loc);
+    } else if (levelSensitive && !isAlwaysFF) {
+        convertLevelSensitive(timed->stmt, events, loc);
     } else {
         convertClocked(timed->stmt, events, ctx_.locString(timed->timing.sourceRange.start()),
                        loc);

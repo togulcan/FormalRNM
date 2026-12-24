@@ -128,16 +128,14 @@ bool ExprEmitter::isShared(const ir::ExprPtr& e) const {
     return !isLeaf(e->op) && it != refCounts_.end() && it->second > 1;
 }
 
-void ExprEmitter::noteLetRef(const std::string& symbol) {
-    if (sharing_ != Sharing::Let)
-        return;
-    if (auto it = letLevel_.find(symbol); it != letLevel_.end())
-        curMaxLetLevel_ = std::max(curMaxLetLevel_, it->second);
+const std::string& ExprEmitter::reuse(const Emitted& emitted) {
+    curMaxLetLevel_ = std::max(curMaxLetLevel_, emitted.letLevel);
+    return emitted.text;
 }
 
 template <typename EmitRaw>
-std::string ExprEmitter::emitShared(const ir::ExprPtr& e, const char* namePrefix,
-                                    const std::string& sort, EmitRaw&& emitRaw) {
+ExprEmitter::Emitted ExprEmitter::emitShared(const ir::ExprPtr& e, const char* namePrefix,
+                                             const std::string& sort, EmitRaw&& emitRaw) {
     const uint32_t outerLevel = curMaxLetLevel_;
     curMaxLetLevel_ = 0;
     std::string result = emitRaw();
@@ -147,14 +145,14 @@ std::string ExprEmitter::emitShared(const ir::ExprPtr& e, const char* namePrefix
         if (sharing_ == Sharing::Let) {
             const uint32_t level = ++curMaxLetLevel_;
             lets_.push_back({alias, std::move(result), level});
-            letLevel_[alias] = level;
         } else {
             defs_.push_back({alias, sort, std::move(result)});
         }
         result = std::move(alias);
     }
-    curMaxLetLevel_ = std::max(outerLevel, curMaxLetLevel_);
-    return result;
+    const uint32_t level = curMaxLetLevel_;
+    curMaxLetLevel_ = std::max(outerLevel, level);
+    return {std::move(result), level};
 }
 
 std::string ExprEmitter::wrapWithLets(std::string body) const {
@@ -188,34 +186,25 @@ std::string ExprEmitter::wrapWithLets(std::string body) const {
 
 std::string ExprEmitter::emit(const ir::ExprPtr& e) {
     requireExpr(e);
-    if (auto it = memo_.find(e.get()); it != memo_.end()) {
-        noteLetRef(it->second);
-        return it->second;
-    }
-    std::string result =
-        emitShared(e, "_e", formatSort(e->sort), [&] { return emitUncached(e); });
-    memo_.emplace(e.get(), result);
-    return result;
+    if (auto it = memo_.find(e.get()); it != memo_.end())
+        return reuse(it->second);
+    Emitted result = emitShared(e, "_e", formatSort(e->sort), [&] { return emitUncached(e); });
+    return memo_.emplace(e.get(), std::move(result)).first->second.text;
 }
 
 std::string ExprEmitter::emitBool(const ir::ExprPtr& e) {
     requireExpr(e);
-    if (auto it = boolMemo_.find(e.get()); it != boolMemo_.end()) {
-        noteLetRef(it->second);
-        return it->second;
-    }
-    if (auto it = memo_.find(e.get()); it != memo_.end()) {
-        noteLetRef(it->second);
-        return valueToBool(it->second, e->sort);
-    }
+    if (auto it = boolMemo_.find(e.get()); it != boolMemo_.end())
+        return reuse(it->second);
+    if (auto it = memo_.find(e.get()); it != memo_.end())
+        return valueToBool(reuse(it->second), e->sort);
     if (auto b = e->constBool())
         return *b ? "true" : "false";
     if (!isNativeBoolOp(e->op))
         return valueToBool(emit(e), e->sort);
 
-    std::string result = emitShared(e, "_b", "Bool", [&] { return emitNativeBool(e); });
-    boolMemo_.emplace(e.get(), result);
-    return result;
+    Emitted result = emitShared(e, "_b", "Bool", [&] { return emitNativeBool(e); });
+    return boolMemo_.emplace(e.get(), std::move(result)).first->second.text;
 }
 
 std::string ExprEmitter::emitPropertyHolds(const ir::Property& prop) {
@@ -357,18 +346,15 @@ std::string ExprEmitter::emitVar(const ir::ExprPtr& e) {
 }
 
 std::string ExprEmitter::emitInlineWire(ir::SignalId id, const ir::ExprPtr& def) {
-    if (auto it = wireMemo_.find(id); it != wireMemo_.end()) {
-        noteLetRef(it->second);
-        return it->second;
-    }
+    if (auto it = wireMemo_.find(id); it != wireMemo_.end())
+        return reuse(it->second);
     const uint32_t outerLevel = curMaxLetLevel_;
     curMaxLetLevel_ = 0;
     std::string body = emit(def);
     const uint32_t level = curMaxLetLevel_ + 1;
     std::string alias = syms_.alloc("_w_" + ts_.signals[id].name + suffix_);
     lets_.push_back({alias, std::move(body), level});
-    letLevel_[alias] = level;
-    wireMemo_.emplace(id, alias);
+    wireMemo_.emplace(id, Emitted{alias, level});
     curMaxLetLevel_ = std::max(outerLevel, level);
     return alias;
 }
@@ -496,15 +482,19 @@ void ExprEmitter::constrainRealToInt(Op op, const std::string& r, const std::str
                               above + ")))");
 }
 
-/// The low `width` bits of an integer, stated linearly: `k = q * 2^width + bv`.
+/// The low `width` bits of an integer, stated linearly: `k = q * 2^width + bv`. The quotient is left
+/// out where it is 0, which makes the query much easier to solve.
 std::string ExprEmitter::intToBV(const std::string& intSymbol, uint32_t width) {
     const std::string suffix = nextAuxSuffix();
     const std::string res = syms_.alloc("__r2i_bv_" + suffix);
     const std::string q = syms_.alloc("__r2i_q_" + suffix);
     auxDecls_.push_back({res, formatSort(ir::Sort::bv(width, false))});
     auxDecls_.push_back({q, "Int"});
-    auxConstraints_.push_back("(= " + intSymbol + " (+ (* " + q + " " + pow2DecimalString(width) +
-                              ") (ubv_to_int " + res + ")))");
+    const std::string modulus = pow2DecimalString(width);
+    const std::string low = "(ubv_to_int " + res + ")";
+    auxConstraints_.push_back("(ite (and (<= 0 " + intSymbol + ") (< " + intSymbol + " " + modulus +
+                              ")) (= " + intSymbol + " " + low + ") (= " + intSymbol + " (+ (* " +
+                              q + " " + modulus + ") " + low + ")))");
     return res;
 }
 

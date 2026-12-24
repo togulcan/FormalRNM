@@ -105,6 +105,12 @@ void LoopUnroller::convertFor(const ast::ForLoopStatement& loop, const ExecState
         if (var)
             state.blocking.erase(EnvKey{var, {}});
     }
+    for (const auto* init : loop.initializers) {
+        const auto* target = init ? stepTarget(*init) : nullptr;
+        const auto* name = target ? target->as_if<ast::ValueExpressionBase>() : nullptr;
+        if (name && ctx_.isLoopCounter(name->symbol))
+            state.blocking.erase(EnvKey{&name->symbol, {}});
+    }
 }
 
 void LoopUnroller::convertForeach(const ast::ForeachLoopStatement& loop, const ExecState& state) {

@@ -53,7 +53,7 @@ private:
 
     /// A new integer symbol equal to `r` rounded as `op` says.
     z3::expr roundedInt(ir::Op op, const z3::expr& r);
-    /// Pure linear QF_LIRA conversion from the integer `k` to its low `width` bits.
+    /// The low `width` bits of the integer `k`, stated linearly.
     z3::expr lowBits(const z3::expr& k, uint32_t width);
 
     z3::context& ctx_;

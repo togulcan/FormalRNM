@@ -29,9 +29,10 @@ public:
                           const ir::ExprPtr& pathCond, const std::string& label);
 
     /// `pathCond` is the condition under which procedural code reaches the assertion; no attempt
-    /// starts in a cycle where it is false.
+    /// starts in a cycle where it is false. `isInClockedBlock` tells that this code has a clock.
     void convertConcurrent(const slang::ast::ConcurrentAssertionStatement& ca,
-                           const ir::ExprPtr& pathCond, const std::string& label);
+                           const ir::ExprPtr& pathCond, const std::string& label,
+                           bool isInClockedBlock);
 
 private:
     using PastReqs = ConvertContext::PastReqs;
@@ -45,9 +46,10 @@ private:
     };
 
     /// Removes the clocking event and `disable iff` from a property, also inside named ones, and
-    /// returns what remains. `disableCond` receives the condition.
+    /// returns what remains. `disableCond` receives the condition. Unless the property names a clock
+    /// or `hasClock` is set, `default clocking` applies.
     const slang::ast::AssertionExpr& convertHeader(const slang::ast::AssertionExpr& spec,
-                                                   ir::ExprPtr& disableCond);
+                                                   bool hasClock, ir::ExprPtr& disableCond);
     void convertSpec(const slang::ast::AssertionExpr& spec, Spec& s);
     void convertImplication(const slang::ast::BinaryAssertionExpr& bin, Spec& s);
     void convertConsequent(const std::vector<SequenceStep>& steps, const ir::ExprPtr& trigger,

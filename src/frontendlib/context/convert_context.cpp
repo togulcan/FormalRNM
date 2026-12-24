@@ -13,6 +13,7 @@
 #include <slang/ast/expressions/SelectExpressions.h>
 #include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
+#include <slang/ast/symbols/MemberSymbols.h>
 #include <slang/ast/types/Type.h>
 #include <slang/driver/Driver.h>
 #include <slang/numeric/ConstantValue.h>
@@ -59,6 +60,11 @@ const ast::InstanceSymbol& ConvertContext::topInstance() const {
 
 const ast::Expression* ConvertContext::defaultDisable() const {
     return scope_ ? design_.compilation().getDefaultDisable(*scope_) : nullptr;
+}
+
+const ast::TimingControl* ConvertContext::defaultClocking() const {
+    const auto* symbol = scope_ ? design_.compilation().getDefaultClocking(*scope_) : nullptr;
+    return symbol ? &symbol->as<ast::ClockingBlockSymbol>().getEvent() : nullptr;
 }
 
 ir::SignalId ConvertContext::resolveWireAlias(ir::SignalId id) const {
