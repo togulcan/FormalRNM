@@ -13,6 +13,16 @@ ExprPtr mkExpr(Op op, Sort sort, std::vector<ExprPtr> args) {
     return e;
 }
 
+ExprPtr mkWithArgs(const Expr& e, std::vector<ExprPtr> args) {
+    // Copying `e` as a whole makes GCC 15 warn about the payload (-Wmaybe-uninitialized).
+    auto copy = std::make_shared<Expr>();
+    copy->op = e.op;
+    copy->sort = e.sort;
+    copy->args = std::move(args);
+    copy->payload = e.payload;
+    return copy;
+}
+
 ExprPtr mkBV(std::vector<bool> bitsLsbFirst, bool isSigned) {
     auto e = std::make_shared<Expr>();
     e->op = Op::ConstBV;

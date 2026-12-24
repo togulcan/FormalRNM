@@ -114,6 +114,8 @@ struct Expr {
 // compose expressions freely. Thorough simplification is the job of `transformlib`.
 
 ExprPtr mkExpr(Op op, Sort sort, std::vector<ExprPtr> args = {});
+/// A copy of `e` with other operands.
+ExprPtr mkWithArgs(const Expr& e, std::vector<ExprPtr> args);
 
 ExprPtr mkBV(std::vector<bool> bitsLsbFirst, bool isSigned = false);
 ExprPtr mkBV(uint64_t value, uint32_t width, bool isSigned = false);

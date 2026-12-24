@@ -31,11 +31,8 @@ ExprPtr SignalRemapper::remapNode(const ExprPtr& e) {
             args.push_back(remapNode(a));
             changed = changed || args.back() != a;
         }
-        if (changed) {
-            auto node = std::make_shared<Expr>(*e);
-            node->args = std::move(args);
-            res = std::move(node);
-        }
+        if (changed)
+            res = mkWithArgs(*e, std::move(args));
     }
     memo_.emplace(e.get(), res);
     return res;

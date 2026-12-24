@@ -131,9 +131,7 @@ ir::ExprPtr CondSpecializer::rebuild(const ir::Expr& e, std::vector<ir::ExprPtr>
     if (args.size() == 2 && args[0]->sort.isReal() && args[1]->sort.isReal() &&
         RealArithmetic::supports(e.op))
         return RealArithmetic(ts_).build(e.op, args[0], args[1]);
-    auto node = std::make_shared<ir::Expr>(e);
-    node->args = std::move(args);
-    return node;
+    return ir::mkWithArgs(e, std::move(args));
 }
 
 } // namespace

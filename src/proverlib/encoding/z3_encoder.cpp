@@ -150,13 +150,13 @@ z3::expr Z3TsEncoder::encodeExprUncached(uint32_t t, const ir::Expr& e) {
         }
 
         case Op::LogAnd: {
-            const z3::expr b = toBool(arg(1));
-            return bv1FromBool(toBool(arg(0)) && b);
+            const z3::expr a = toBool(arg(0));
+            return bv1FromBool(a && toBool(arg(1)));
         }
 
         case Op::LogOr: {
-            const z3::expr b = toBool(arg(1));
-            return bv1FromBool(toBool(arg(0)) || b);
+            const z3::expr a = toBool(arg(0));
+            return bv1FromBool(a || toBool(arg(1)));
         }
 
         case Op::Ite: {

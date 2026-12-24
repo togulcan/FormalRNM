@@ -285,11 +285,8 @@ private:
                 args.push_back(evaluate(a, view));
                 changed = changed || args.back() != a;
             }
-            if (changed) {
-                auto node = std::make_shared<ir::Expr>(*e);
-                node->args = std::move(args);
-                out = std::move(node);
-            }
+            if (changed)
+                out = ir::mkWithArgs(*e, std::move(args));
         }
         exprs_.emplace(key, out);
         keepAlive_.push_back(e);
