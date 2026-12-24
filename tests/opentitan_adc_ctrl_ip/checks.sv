@@ -172,6 +172,15 @@ module adc_ctrl_checks
   // The check for corrupted write enables never reports an error by itself.
   a_no_we_error: assert property (!dut.u_reg.reg_we_err);
 
+  // The block that answers the bus sees its signals unchanged, except for the check bits that the
+  // register block adds to the responses. verify.tcl checks the bus protocol on this block.
+  tlul_pkg::tl_d2h_t response;
+  always_comb begin
+    response = dut.u_reg.u_reg_if.tl_o;
+    response.d_user = tl_o.d_user;
+  end
+  a_bus: assert property (dut.u_reg.u_reg_if.tl_i == tl_i && response == tl_o);
+
   // Must fail: a value needs a few cycles to cross to the clock of the controller.
   a_immediate: assert property (succeeded[0] |=> dut.u_reg.aon_adc_chn0_filter_ctl_0_qs == cfg0[0]);
   c_arrived:   cover property (dut.u_reg.aon_adc_chn0_filter_ctl_0_qs == 32'h87a00640 && !busy0[0]);

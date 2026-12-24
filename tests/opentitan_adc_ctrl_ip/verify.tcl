@@ -12,6 +12,21 @@ foreach f [lsort [glob $core/rtl/*.sv $dir/rtl/*.sv]] {
     if {[string match *_pkg.sv $f]} { lappend packages $f } else { lappend modules $f }
 }
 
+# Returns a temporary copy of a file in sva/ with changes, given as pairs of a regular expression
+# and its replacement. Each expression must match.
+proc adapted {name args} {
+    set in [open $::dir/sva/$name]
+    set text [read $in]
+    close $in
+    foreach {from to} $args {
+        if {![regsub -all $from $text $to text]} { error "$name: '$from' not found" }
+    }
+    set out [file tempfile path $name]
+    puts $out $text
+    close $out
+    return $path
+}
+
 # Loads the RTL and our `files`. `assumed` is the sum of the lemma groups to assume (lemma.svh).
 proc load {top assumed files args} {
     global dir adc packages modules
@@ -31,7 +46,7 @@ proc load {top assumed files args} {
     }
     foreach f $modules { read_sv $f }
     read_sv $adc/rtl/adc.sv $adc/rtl/adc_ana.sv
-    foreach f $files { read_sv $dir/$f }
+    foreach f $files { read_sv [file join $dir $f] }
     expect_elab_ok $top -top $top {*}$args
 }
 
@@ -75,17 +90,53 @@ if {[set res [prove -engine kinduction -depth 8]] ne "PROVEN"} {
 }
 puts "  OK (PROVEN unbounded): alert sender"
 
+# --- Bus protocol, for all inputs that the protocol allows ----------------------------------------
+# OpenTitan's checker on the block that answers the bus; a_bus shows that this block is connected
+# directly to the bus of the controller. Changes to the checker:
+# - An error response must come in the next cycle instead of at some time, which is stronger.
+# - No cover properties, and no check at the end of a simulation.
+proc load_bus {assumed} {
+    set protocol [adapted tlul_assert.sv \
+        {s_eventually \(} {(} {(`define TLUL_COVER\(SEQ\))[^\n]*} {\1} {`ASSERT_FINAL\([^\n]*} {}]
+    load tlul_adapter_reg $assumed [list $protocol bus_checks.sv] -param RegAw=7 -param RegDw=32
+    file delete $protocol
+}
+load_bus 0
+proven 2 l_pending
+load_bus 1
+clear_property
+set_vacuity 1
+if {[set res [prove -engine kinduction -depth 3]] ne "PROVEN"} {
+    error "bus protocol: expected all assertions to be PROVEN, got $res"
+}
+puts "  OK (PROVEN unbounded): bus protocol"
+
 # --- Complete controller --------------------------------------------------------------------------
 set files {adc_ctrl_system.sv cdc_checks.sv checks.sv}
 load adc_ctrl_system 0 $files
 proven 4 {l_token l_powerup_time l_powerup_count l_sample_count l_value0 l_value1 l_interrupt
-          l_accepted a_no_we_error}
+          l_accepted a_no_we_error a_bus}
 expect_fail a_immediate 5
 expect_covered c_arrived 8
 load adc_ctrl_system 2 $files
 proven 3 l_oneshot
 load adc_ctrl_system 65 $files
 proven 3 l_config
+
+# OpenTitan's assertions about resets, from a separate file. There, a flag marks the first clock
+# edge of a reset; here, it is set during the whole reset, which is stronger. No lemma is assumed,
+# because l_sample_count would hide a counter that is not reset.
+set resets [adapted adc_ctrl_fsm_sva_if.sv \
+    {^} "`include \"prim_assert.sv\"\n" \
+    {bit start_of_reset;.*start_of_reset <= 0;\s*end} {wire start_of_reset = !rst_aon_ni;}]
+load adc_ctrl_system 0 [concat $files $resets fsm_checks.sv]
+file delete $resets
+proven 3 {
+    FsmStateSwReset_A PwrupTimerCntSwReset_A WakeupTimerCntSwReset_A NpSampleCntSwReset_A
+    LpSampleCntSwReset_A FsmDebugOut_A
+    FsmStateHwReset_A PwrupTimerCntHwReset_A WakeupTimerCntHwReset_A NpSampleCntHwReset_A
+    LpSampleCntHwReset_A
+}
 
 # From the bus and the pins to the wake-up.
 load adc_ctrl_system 201 $files
