@@ -41,4 +41,11 @@ set_multiclock 1
 elaborate
 expect_spacer p_div_toggles PROVEN
 
+# Z3 before 5.0.0 crashed on this proof (Z3 PR #10123).
+reset
+frnm::read [file join $::designs_dir multiclock pulse_parity.sv]
+set_multiclock 1
+elaborate
+expect_spacer a_one_in_flight PROVEN
+
 regression_done

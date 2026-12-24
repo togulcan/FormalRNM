@@ -102,7 +102,15 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Dependency: Z3 (SMT backend, C++ API)
+#
+# Whether and how fast Z3 finds a proof differs between versions, so an installed Z3 is used only on
+# request (Z3_ROOT).
 # ---------------------------------------------------------------------------
+if(Z3_ROOT OR DEFINED ENV{Z3_ROOT})
+  unset(Z3_DIR CACHE) # may point to the Z3 of an earlier configuration
+else()
+  include(BuildZ3)
+endif()
 find_package(Z3Lib REQUIRED) # cmake/FindZ3Lib.cmake -> target formalrnm::z3
 
 # ---------------------------------------------------------------------------

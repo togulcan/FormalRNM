@@ -33,6 +33,12 @@ jobs:
           restore-keys: |
             conan-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Cache Z3 (built from source by cmake/BuildZ3.cmake)
+        uses: actions/cache@v4
+        with:
+          path: build/RelWithDebInfo/_deps/z3
+          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/BuildZ3.cmake') }}
+
       - name: Detect Conan profile
         run: conan profile detect --force
 
@@ -77,6 +83,12 @@ jobs:
           key: conan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('conanfile.py', 'conan/profiles/**') }}
           restore-keys: |
             conan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache Z3 (built from source by cmake/BuildZ3.cmake)
+        uses: actions/cache@v4
+        with:
+          path: build/RelWithDebInfo/_deps/z3
+          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/BuildZ3.cmake') }}
 
       - name: Detect Conan profile
         run: conan profile detect --force

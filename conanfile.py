@@ -43,7 +43,6 @@ class FormalRnmConan(ConanFile):
         cmake_layout(self)
 
     def requirements(self):
-        self.requires("z3/4.16.0")
         self.requires("tomlplusplus/3.4.0")
         if self.options.with_tcl:
             self.requires("tcl/8.6.13")

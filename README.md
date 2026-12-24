@@ -112,7 +112,7 @@ cmake --preset conan-release
 cmake --build --preset conan-release --parallel
 ```
 
-This builds `formalrnm` at `build/Release/src/formalrnm` and the Python package under `build/Release/python`.
+This builds `formalrnm` at `build/Release/src/formalrnm` and the Python package under `build/Release/python`. The first `cmake --preset` also downloads and builds Z3, which takes several minutes.
 
 Optional flags for `conan install`:
 
