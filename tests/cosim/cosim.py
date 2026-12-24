@@ -244,7 +244,7 @@ def check(formalrnm, path, depth, multiclock, generated=False):
     # Generated designs may be arbitrarily hard, so give up on them early.
     call_ms, total_s = (5000, 30) if generated else (20000, 120)
     cmd = [formalrnm, "check", str(path), "--top", "cosim_wrap", "--depth", str(depth),
-           "--no-vacuity", "--timeout", str(call_ms)] + (["--multiclock"] if multiclock else [])
+           "--no-vacuity", "--show-trace", "--timeout", str(call_ms)] + (["--multiclock"] if multiclock else [])
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=total_s,
                              stdin=subprocess.DEVNULL)

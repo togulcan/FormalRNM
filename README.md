@@ -11,7 +11,7 @@ Under the hood, FormalRNM uses **[slang](https://github.com/MikePopoloski/slang)
 - **Verify mixed-signal properties:** Write standard SystemVerilog `assert property`, `cover property`, and physical `assume` constraints over both `real` and `logic` signals.
 - **Run bounded or unbounded proofs:** Check properties up to a cycle bound (BMC) or prove them for all cycles with k-induction (`--kinduction`) or Spacer/IC3 (`--engine spacer`).
 - **Handle more than one clock:** Verify clock-domain crossings, divided clocks, and event-driven models such as `always @(posedge comp_out)` with `--multiclock`.
-- **Debug with waveforms:** View counterexample traces in the terminal or save them as `.vcd` files for GTKWave or Surfer.
+- **Debug with waveforms:** Save counterexample traces as `.vcd` files for GTKWave or Surfer, or print them in the terminal with `--show-trace`.
 - **Automate your flow:** Run one-shot CLI checks, TOML job configs, Tcl scripts (or an interactive shell), or Python scripts.
 
 ## Quick Example
@@ -56,7 +56,7 @@ endmodule
 Run FormalRNM on it (FormalRNM automatically defines `FORMAL`):
 
 ```bash
-formalrnm check voltage_monitor.sv --depth 5 --vcd cex.vcd
+formalrnm check voltage_monitor.sv --depth 5 --show-trace --vcd cex.vcd
 ```
 
 Output:

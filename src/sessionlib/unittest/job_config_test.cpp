@@ -69,6 +69,7 @@ TEST_CASE("Job file keys reach the options they name", "[session][toml]") {
     CHECK_FALSE(parseWith("check", "vacuity = false").check.checkVacuity);
     CHECK(parseWith("check", "strict_vacuity = true").check.strictVacuity);
     CHECK(parseWith("check", "show_monitors = true").check.showMonitors);
+    CHECK(parseWith("check", "show_trace = true").check.showTrace);
     CHECK(parseWith("check", "timeout_ms = 7").check.timeoutMs == 7);
     CHECK(parseWith("check", "rlimit = 7").check.rlimit == 7);
     CHECK(parseWith("check", "jobs = 7").check.jobs == 7);

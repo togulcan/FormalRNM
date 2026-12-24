@@ -47,7 +47,7 @@ void printTclHelp(std::ostream& out) {
         << "      Check assumption consistency and assertion trigger reachability\n"
         << "  prove [-depth N] [-property P] [-engine E] [-no_coi] [-no_vacuity]\n"
         << "        [-strict_vacuity] [-no_simple_path] [-timeout MS] [-rlimit N]\n"
-        << "        [-jobs N] [-vcd FILE] [-show_monitors]\n"
+        << "        [-jobs N] [-vcd FILE] [-show_trace] [-show_monitors]\n"
         << "      Run verification (returns PROVEN, PASS, FAIL, COVERED, UNREACHABLE, or UNKNOWN)\n"
         << "  write_vcd <path> [-property P]\n"
         << "      Write counterexample trace to VCD (returns 1 if written, 0 otherwise)\n"

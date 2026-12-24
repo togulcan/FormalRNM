@@ -228,6 +228,11 @@ Session& Session::clearPropertySelection() {
     return *this;
 }
 
+Session& Session::setShowTrace(bool show) {
+    config_.check.showTrace = show; // presentation only: results stay valid
+    return *this;
+}
+
 Session& Session::setShowMonitors(bool show) {
     config_.check.showMonitors = show; // presentation only: results stay valid
     return *this;
@@ -238,7 +243,7 @@ Session& Session::setOption(std::string_view name, std::string_view value) {
     spec.set(config_, value);
     if (spec.affectsConversion())
         invalidateConversion();
-    else if (spec.name != "show_monitors") // see setShowMonitors
+    else if (spec.name != "show_trace" && spec.name != "show_monitors") // presentation only
         invalidateProof();
     return *this;
 }

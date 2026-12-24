@@ -106,7 +106,8 @@ TEST_CASE("Options of prove act like the set commands", "[tcl][e2e]") {
              {"-timeout 60000", "set_timeout 60000"},
              {"-rlimit 1", "set_rlimit 1"},
              {"-jobs 2", "set_jobs 2"},
-             {"-show_monitors", "set_show_monitors 1"},
+             {"-show_trace", "set_show_trace 1"},
+             {"-show_trace -show_monitors", "set_show_trace 1; set_show_monitors 1"},
          }) {
         INFO(option);
         Shell viaOption, viaSetter;

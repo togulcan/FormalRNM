@@ -73,7 +73,7 @@ std::string ReportFormatter::formatTrace(const Counterexample& cex) const {
     return out.str();
 }
 
-std::string ReportFormatter::formatReport(const CheckReport& report) const {
+std::string ReportFormatter::formatReport(const CheckReport& report, bool showTrace) const {
     std::ostringstream out;
     for (const auto& w : report.warnings)
         out << "[WARN] " << w << '\n';
@@ -84,7 +84,9 @@ std::string ReportFormatter::formatReport(const CheckReport& report) const {
             out << " (" << res.location << ')';
         if (res.status == CheckStatus::Proven && res.inductionK)
             out << " (k=" << *res.inductionK << ')';
-        if ((res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex)
+        const bool hasTrace =
+            (res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex;
+        if (hasTrace)
             out << " at " << ts_.stepName() << ' ' << res.cex->failCycle;
         if (res.vacuous)
             out << " [VACUOUS]";
@@ -92,7 +94,7 @@ std::string ReportFormatter::formatReport(const CheckReport& report) const {
             out << " — " << res.detail;
         out << '\n';
 
-        if ((res.status == CheckStatus::Fail || res.status == CheckStatus::Covered) && res.cex)
+        if (hasTrace && showTrace)
             out << formatTrace(*res.cex) << '\n';
     }
     return out.str();
@@ -141,8 +143,8 @@ std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& ce
 }
 
 std::string formatReport(const ir::TransitionSystem& ts, const CheckReport& report,
-                         bool includeMonitors) {
-    return ReportFormatter(ts, includeMonitors).formatReport(report);
+                         const ReportOptions& options) {
+    return ReportFormatter(ts, options.includeMonitors).formatReport(report, options.showTrace);
 }
 
 std::string formatVacuityReport(const ir::TransitionSystem& ts, const VacuityReport& report,

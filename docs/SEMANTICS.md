@@ -35,7 +35,7 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`. Files with and without a `` `timescale `` can therefore be combined.
 
 - **Clock value:** Only the edge of the clock is modelled, not its level. If the design also reads the clock as data (`assign g = clk & en;`), the value read is arbitrary in every cycle, with a warning. This is sound for assertions, but failures and covers may be spurious. Multi-clock mode models the waveform.
-- **Traces:** Each row of a counterexample is one clock cycle and shows the values just before the clock edge that ends it. The table has no column for the clock, unless the design reads it as data. In the VCD file cycle *N* lasts from 10*N* to 10(*N*+1) ns, and the clock has its active edge at the end of each cycle.
+- **Traces:** Tables of counterexamples and cover traces are printed only with `--show-trace` / `set_show_trace 1` / `show_trace = true` under `[check]`. Each row of a counterexample is one clock cycle and shows the values just before the clock edge that ends it. The table has no column for the clock, unless the design reads it as data. In the VCD file cycle *N* lasts from 10*N* to 10(*N*+1) ns, and the clock has its active edge at the end of each cycle.
 
 ### Multi-clock mode (`--multiclock`, `set_multiclock 1`, `multiclock = true` under `[design]`)
 

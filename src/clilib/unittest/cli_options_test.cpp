@@ -106,6 +106,7 @@ const std::vector<Option> kOptions = {
     {"--property", "p", "cer"},
     {"--vcd", "x.vcd", "cr"},
     {"--dump-ir", "", "cr"},
+    {"--show-trace", "", "cr"},
     {"--show-monitors", "", "cr"},
     {"--format", "vmt", "e", "btor"},
     {"--output", "x", "e"},
@@ -201,9 +202,11 @@ endmodule
 )");
     // The job file says the opposite wherever possible.
     const std::string base = tmp.write("base.toml", "[design]\nfiles = [\"m.sv\"]\n\n"
-                                                    "[check]\ndepth = 5\n");
-    const auto plain = invoke({"check", sv, "--depth", "5"});
+                                                    "[check]\ndepth = 5\nshow_trace = true\n");
+    const auto plain = invoke({"check", sv, "--depth", "5", "--show-trace"});
     INFO(plain.out << plain.err);
+    CHECK(contains(plain.out, "\ncycle | "));
+    CHECK_FALSE(contains(invoke({"check", sv, "--depth", "5"}).out, " | "));
     REQUIRE(contains(plain.out, "[FAIL] p_n "));
     CHECK(invoke({"run", base}).out == plain.out);
 
@@ -239,7 +242,7 @@ endmodule
              {{"--max-inline-depth", "2"}, false},
          }) {
         INFO(str(c.options));
-        const auto direct = invoke(Args{"check", sv, "--depth", "5"} + c.options);
+        const auto direct = invoke(Args{"check", sv, "--depth", "5", "--show-trace"} + c.options);
         const auto viaJob = invoke(Args{"run", base} + c.options);
         CHECK(viaJob.code == direct.code);
         CHECK(viaJob.out == direct.out);
@@ -346,7 +349,7 @@ endmodule
         const Args mode = multiClock ? Args{"--multiclock"} : Args{};
         for (const Args& engine : {Args{}, Args{"--no-coi"}, Args{"--kinduction"},
                                    Args{"--engine", "spacer"}}) {
-            const Args options = Args{"--depth", "6"} + engine + mode;
+            const Args options = Args{"--depth", "6", "--show-trace"} + engine + mode;
             INFO(str(options));
             const auto res = invoke(Args{"check", traces} + options);
             check(res, multiClock, "[FAIL] p_fail (traces.sv:7) at ");

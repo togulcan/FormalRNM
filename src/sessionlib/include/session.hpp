@@ -80,6 +80,7 @@ public:
     Session& setJobs(uint32_t jobs);
     Session& selectProperty(std::string propertyName);
     Session& clearPropertySelection();
+    Session& setShowTrace(bool show);
     Session& setShowMonitors(bool show);
 
     /// Unified string-keyed option access backed by `optionSpecs()`.

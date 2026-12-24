@@ -147,6 +147,14 @@ const std::vector<OptionSpec>& optionSpecs() {
             .field = &CheckOptions::strictVacuity,
         },
         {
+            .name = "show_trace",
+            .tclCommand = "set_show_trace",
+            .tclAlias = "",
+            .valueSyntax = "<bool>",
+            .description = "Print counterexamples and cover traces as tables",
+            .field = &CheckOptions::showTrace,
+        },
+        {
             .name = "show_monitors",
             .tclCommand = "set_show_monitors",
             .tclAlias = "",

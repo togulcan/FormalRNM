@@ -92,6 +92,19 @@ TEST_CASE("formatTrace renders cycle table and filters monitor signals", "[repor
     ReportFormatter fmt(ts, /*includeMonitors=*/false);
     CHECK(fmt.formatTrace(cex) == hidden);
     CHECK(ReportFormatter(ts, /*includeMonitors=*/true).formatTrace(cex) == shown);
+
+    // Reports contain the table only on request.
+    CheckReport rep;
+    rep.results = {{.name = "p", .location = "a.sv:1", .status = CheckStatus::Fail, .cex = cex},
+                   {.name = "c", .location = "a.sv:2", .status = CheckStatus::Covered, .cex = cex}};
+    const std::string fail = "[FAIL] p (a.sv:1) at cycle 1\n";
+    const std::string covered = "[COVERED] c (a.sv:2) at cycle 1\n";
+    CHECK(formatReport(ts, rep) == fail + covered);
+    CHECK(formatReport(ts, rep, {.includeMonitors = true}) == fail + covered);
+    CHECK(formatReport(ts, rep, {.showTrace = true}) ==
+          fail + hidden + '\n' + covered + hidden + '\n');
+    CHECK(formatReport(ts, rep, {.showTrace = true, .includeMonitors = true}) ==
+          fail + shown + '\n' + covered + shown + '\n');
 }
 
 TEST_CASE("formatTrace omits the global clock and counts ticks in multi-clock mode", "[report]") {

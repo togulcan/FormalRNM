@@ -98,7 +98,7 @@ std::string prove(TclCommandContext& ctx, const TclArgs& args) {
     std::optional<std::string> vcdPath;
     TclOptionParser("unknown option '{}' for prove (expected -depth, -property, -engine, -no_coi, "
                     "-no_vacuity, -strict_vacuity, -no_simple_path, -timeout, -rlimit, -jobs, "
-                    "-vcd, -show_monitors)")
+                    "-vcd, -show_trace, -show_monitors)")
         .value("-depth", setsOption(session, "depth"))
         .value("-property", selectsProperty(session))
         .value("-engine", setsOption(session, "engine"))
@@ -111,12 +111,14 @@ std::string prove(TclCommandContext& ctx, const TclArgs& args) {
         .value("-rlimit", setsOption(session, "rlimit"))
         .value("-jobs", setsOption(session, "jobs"))
         .value("-vcd", [&](std::string_view path) { vcdPath = path; })
+        .flag("-show_trace", fixesOption(session, "show_trace", "1"))
         .flag("-show_monitors", fixesOption(session, "show_monitors", "1"))
         .parse(args);
 
     const auto& report = session.prove();
     ctx.out << formatReport(*session.transitionSystem(), report,
-                            session.checkOptions().showMonitors);
+                            {.showTrace = session.checkOptions().showTrace,
+                             .includeMonitors = session.checkOptions().showMonitors});
     if (vcdPath && session.writeVcd(*vcdPath))
         ctx.out << "Wrote trace VCD to " << *vcdPath << '\n';
     return verdict(report);

@@ -19,12 +19,13 @@
 //   set_strict_vacuity <bool>
 //   select_property <name>
 //   clear_property
+//   set_show_trace <bool>
 //   set_show_monitors <bool>
 //   convert
 //   dump_ir
 //   check_assumes [-depth N]
 //   check_vacuity [-depth N] [-property P]
-//   prove [-depth N] [-property P] [-engine E] [-no_coi] [-no_vacuity] [-strict_vacuity] [-vcd FILE] [-show_monitors]
+//   prove [-depth N] [-property P] [-engine E] [-no_coi] [-no_vacuity] [-strict_vacuity] [-vcd FILE] [-show_trace] [-show_monitors]
 //   write_vcd <path> [-property P]
 //   get_state
 //   get_top

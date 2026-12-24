@@ -10,12 +10,18 @@
 
 namespace formalrnm {
 
+/// What `formatReport` prints besides the status lines.
+struct ReportOptions {
+    bool showTrace = false;       ///< Print the trace of each failure and covered cover as a table.
+    bool includeMonitors = false; ///< Include internal monitor signals in these tables.
+};
+
 class ReportFormatter {
 public:
     explicit ReportFormatter(const ir::TransitionSystem& ts, bool includeMonitors = false);
 
     std::string formatTrace(const Counterexample& cex) const;
-    std::string formatReport(const CheckReport& report) const;
+    std::string formatReport(const CheckReport& report, bool showTrace = false) const;
     std::string formatVacuityReport(const VacuityReport& report) const;
 
 private:
@@ -27,10 +33,10 @@ private:
 std::string formatTrace(const ir::TransitionSystem& ts, const Counterexample& cex,
                         bool includeMonitors = false);
 
-/// Formats a complete verification report (warnings + status lines + traces)
-/// consistently across CLI, Tcl, and Python interfaces.
+/// Formats a verification report (warnings, status lines, and on request traces) consistently
+/// across the CLI and Tcl interfaces.
 std::string formatReport(const ir::TransitionSystem& ts, const CheckReport& report,
-                         bool includeMonitors = false);
+                         const ReportOptions& options = {});
 
 /// Formats a vacuity and assumption sanity report.
 std::string formatVacuityReport(const ir::TransitionSystem& ts, const VacuityReport& report,

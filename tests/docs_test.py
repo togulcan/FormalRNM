@@ -39,8 +39,8 @@ class Documentation(unittest.TestCase):
         (documented,) = [b for b in code_blocks("text") if "[FAIL]" in b]
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / "voltage_monitor.sv").write_text(design)
-            res = run([FORMALRNM, "check", "voltage_monitor.sv", "--depth", "5", "--vcd", "cex.vcd"],
-                      cwd=tmp)
+            res = run([FORMALRNM, "check", "voltage_monitor.sv", "--depth", "5", "--show-trace",
+                       "--vcd", "cex.vcd"], cwd=tmp)
             self.assertEqual(res.returncode, 1, res.stderr)
             vcd = (pathlib.Path(tmp) / "cex.vcd").read_text()
         # The clock toggles, with one rising edge for each of the two cycles.

@@ -14,6 +14,7 @@ namespace formalrnm {
 struct CheckOptions {
     uint32_t depth = 10;                 ///< Maximum unrolling depth (BMC) or max k (k-Induction).
     std::optional<std::string> property; ///< If set, check only the named assert/cover property.
+    bool showTrace = false;              ///< Print traces as tables in the report.
     bool showMonitors = false;           ///< Include internal monitor signals in traces.
     Engine engine = Engine::Bmc;         ///< Verification engine to run.
     bool enableCoi = true;               ///< Prune signals outside Cone of Influence before solving.

@@ -38,7 +38,9 @@ int CliRunner::runCheck(const JobConfig& job) {
         out_ << ir::dump(ts) << '\n';
 
     const auto& report = session.prove();
-    out_ << formatReport(ts, report, job.check.showMonitors);
+    out_ << formatReport(ts, report,
+                         {.showTrace = job.check.showTrace,
+                          .includeMonitors = job.check.showMonitors});
     if (job.vcdPath && session.writeVcd(*job.vcdPath))
         out_ << "Wrote counterexample VCD to " << *job.vcdPath << '\n';
 
