@@ -95,4 +95,8 @@ private:
 /// Simplifies and hash-conses all expressions in `ts` in place.
 void simplify(TransitionSystem& ts);
 
+/// Removes every signal with `keep[id] == false` and renumbers the others in order. Nothing that
+/// is kept may refer to a removed signal.
+void keepSignals(TransitionSystem& ts, const std::vector<bool>& keep);
+
 } // namespace formalrnm::ir

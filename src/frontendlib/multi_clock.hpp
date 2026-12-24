@@ -38,6 +38,9 @@ struct ClockEvent {
 
     ir::SignalId sigId = 0;
     Edge edge = Edge::Pos;
+    /// Level events (`@(x)`) also fire at tick 0, where simulation assigns the first value.
+    /// `@(edge x)` means `posedge x or negedge x`, which see no edge there.
+    bool atStart = false;
 
     bool operator==(const ClockEvent&) const = default;
 };

@@ -146,15 +146,9 @@ CheckReport KInductionEngine::check(const ir::TransitionSystem& ts,
     report.strictVacuity = options.strictVacuity;
     report.warnings = ts.warnings;
 
-    std::vector<const ir::Property*> targets;
-    for (const auto* prop : ts.checkables()) {
-        if (options.property && prop->name != *options.property)
-            continue;
-        targets.push_back(prop);
-    }
-
-    if (options.property && targets.empty())
-        throw std::runtime_error("property not found: '" + *options.property + "'");
+    const std::vector<const ir::Property*> targets = ts.selectCheckables(options.property);
+    if (targets.empty())
+        report.warnings.push_back("the design has no assert or cover properties; nothing was checked");
 
     if (options.depth > 0) {
         std::string trInconclusive;

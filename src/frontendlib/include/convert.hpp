@@ -6,15 +6,20 @@
 //   * Single global clock (posedge or negedge), or any clocks and events with
 //     `ConvertOptions::multiClock`; 2-state bit-vectors (X/Z literals become arbitrary values)
 //     and exact rational `real`
-//   * Module hierarchy (flattened), ports, generate-if/for blocks, user-defined nettypes
+//   * Module hierarchy (flattened), arrays of instances, ports, interfaces with modports,
+//     generate-if/for blocks, gate primitives (and/or/xor/buf/not...), user-defined nettypes
 //   * `assign`, `always_comb`, `always @*`, single-global-clock `always_ff` / `always @(edge clk)`
 //     (structural async-reset auto-inference or explicit `ConvertOptions::reset`; blocking +
 //     nonblocking updates supported), `initial` and module-level variable initializers
-//   * if/else, case/casez/casex/case inside, static loops (configurable cap), user functions (configurable depth),
-//     bit/part selects, packed/unpacked structs & arrays
-//   * $itor, $rtoi, $signed, $unsigned, $past (including gating), $rose/$fell/$stable/$changed
+//   * if/else, case/casez/casex/case inside, static loops (configurable cap), user functions and tasks (configurable
+//     depth), packed/unpacked structs & arrays, bit/part/element selects with constant or
+//     signal-valued indices (memories)
+//   * $itor, $rtoi, $signed, $unsigned, $past (including gating), $rose/$fell/$stable/$changed,
+//     $countones/$onehot/$onehot0, integer powers of reals
 //   * Immediate & concurrent `assert`/`assume`/`restrict`/`cover` properties with clocking,
-//     `disable iff`, `|->`, `|=>`, `##N`, `##[m:n]`
+//     `disable iff` (also `default`), `|->`, `|=>`, `##N`, `##[m:n]`, `[*m:n]`, and named
+//     properties and sequences
+//   Anything else raises `ConvertError` with its source location; nothing is skipped silently.
 //
 // See docs/SEMANTICS.md for exact semantic choices and rejected constructs.
 #pragma once

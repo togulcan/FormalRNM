@@ -334,10 +334,10 @@ private:
                     any = ir::mkOr(any, ir::mkAnd(before, ir::mkNot(after)));
                     break;
                 case ClockEvent::Edge::Change:
-                    // Simulation start assigns the first values, which is itself a change.
-                    any = ir::mkOr(any, ir::mkOr(firstTick(), ir::mkExpr(ir::Op::Ne,
-                                                                         ir::Sort::boolean(),
-                                                                         {before, after})));
+                    any = ir::mkOr(
+                        any, ir::mkExpr(ir::Op::Ne, ir::Sort::boolean(), {before, after}));
+                    if (ev.atStart)
+                        any = ir::mkOr(any, firstTick());
                     break;
             }
         }

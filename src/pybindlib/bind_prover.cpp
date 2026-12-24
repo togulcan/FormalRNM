@@ -9,10 +9,23 @@
 #include <nanobind/stl/vector.h>
 
 #include <string>
+#include <vector>
 
 namespace nb = nanobind;
 
 namespace formalrnm::pybind {
+
+namespace {
+
+/// Results whose property `name` refers to: a full name, or a label below some instance.
+std::vector<const PropertyResult*> findResults(const CheckReport& report, const std::string& name) {
+    std::vector<const PropertyResult*> all;
+    for (const auto& res : report.results)
+        all.push_back(&res);
+    return ir::selectByPropertyName(all, name, [](const PropertyResult* r) { return r->name; });
+}
+
+} // namespace
 
 void bindProverTypes(nb::module_& m) {
     nb::enum_<Engine>(m, "Engine")
@@ -131,20 +144,21 @@ void bindProverTypes(nb::module_& m) {
         .def("__len__", [](const CheckReport& r) { return r.results.size(); })
         .def("__getitem__",
              [](const CheckReport& r, const std::string& name) -> const PropertyResult& {
-                 for (const auto& res : r.results) {
-                     if (res.name == name)
-                         return res;
+                 const auto found = findResults(r, name);
+                 if (found.empty())
+                     throw nb::key_error(("property not found: " + name).c_str());
+                 if (found.size() > 1) {
+                     std::string msg = "property name '" + name + "' is ambiguous:";
+                     for (const auto* res : found)
+                         msg += " " + res->name;
+                     throw nb::key_error(msg.c_str());
                  }
-                 throw nb::key_error(("property not found: " + name).c_str());
+                 return *found.front();
              },
              nb::rv_policy::reference_internal)
         .def("__contains__",
              [](const CheckReport& r, const std::string& name) {
-                 for (const auto& res : r.results) {
-                     if (res.name == name)
-                         return true;
-                 }
-                 return false;
+                 return !findResults(r, name).empty();
              })
         .def("__repr__", [](const CheckReport& r) {
             return "CheckReport(depth=" + std::to_string(r.depth) + ", properties=" +

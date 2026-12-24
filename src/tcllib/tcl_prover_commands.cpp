@@ -281,7 +281,9 @@ public:
                 ctx.out << "Wrote trace VCD to " << *vcdPath << '\n';
         }
 
-        bool onlyCovers = !report.results.empty();
+        if (report.results.empty())
+            return setStringResult(ip, "UNKNOWN");
+        bool onlyCovers = true;
         bool anyFail = false;
         for (const auto& r : report.results) {
             if (!r.isCover())

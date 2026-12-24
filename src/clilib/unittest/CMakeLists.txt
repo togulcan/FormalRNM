@@ -1,4 +1,4 @@
-add_executable(clilib_tests cli_test.cpp)
+add_executable(clilib_tests cli_test.cpp cli_options_test.cpp)
 target_link_libraries(clilib_tests PRIVATE formalrnm::clilib
                                            Catch2::Catch2WithMain)
 target_compile_definitions(

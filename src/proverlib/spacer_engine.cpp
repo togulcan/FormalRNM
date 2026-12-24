@@ -9,6 +9,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -116,7 +117,7 @@ SpacerResult runSpacer(const ir::TransitionSystem& ts, const ir::Property& prop,
         }
         horn.set(p);
         const std::string chc = exportSmt(ts, {.format = SmtFormat::Chc,
-                                               .property = prop.name,
+                                               .target = &prop,
                                                .enableCoi = false,
                                                .includeCheckSat = false});
         horn.from_string(chc.c_str());
@@ -224,15 +225,12 @@ CheckReport SpacerEngine::check(const ir::TransitionSystem& ts, const CheckOptio
             std::erase(report.warnings, w);
     }
 
-    const auto props = ts.checkables();
-    UnrollingSession::runParallel(report.results.size(), options.jobs, [&](size_t i) {
-        PropertyResult& res = report.results[i];
-        auto it = std::find_if(props.begin(), props.end(), [&](const ir::Property* p) {
-            return p->name == res.name && p->kind == res.kind;
-        });
-        if (it != props.end())
-            decide(ts, **it, options, res);
-    });
+    // BMC reports one result per selected property, in the same order.
+    const auto props = ts.selectCheckables(options.property);
+    if (props.size() != report.results.size())
+        throw std::logic_error("BMC results do not match the selected properties");
+    UnrollingSession::runParallel(props.size(), options.jobs,
+                                  [&](size_t i) { decide(ts, *props[i], options, report.results[i]); });
 
     for (const auto& res : report.results)
         prover::appendResultWarnings(res, report.warnings);

@@ -1,4 +1,4 @@
-add_executable(sessionlib_tests session_test.cpp)
+add_executable(sessionlib_tests session_test.cpp job_config_test.cpp)
 target_link_libraries(sessionlib_tests PRIVATE formalrnm::sessionlib
                                                Catch2::Catch2WithMain)
 target_compile_definitions(

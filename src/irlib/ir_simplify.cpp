@@ -1401,4 +1401,65 @@ void simplify(TransitionSystem& ts) {
     simplifier.simplify(ts);
 }
 
+void keepSignals(TransitionSystem& ts, const std::vector<bool>& keep) {
+    if (std::find(keep.begin(), keep.end(), false) == keep.end())
+        return;
+    std::vector<std::optional<SignalId>> newId(ts.signals.size());
+    TransitionSystem out;
+    out.top = std::move(ts.top);
+    out.warnings = std::move(ts.warnings);
+    out.eventDriven = ts.eventDriven;
+    out.properties = std::move(ts.properties);
+    for (SignalId id = 0; id < ts.signals.size(); ++id) {
+        if (keep.at(id))
+            newId[id] = out.addSignal(std::move(ts.signals[id]));
+    }
+
+    std::unordered_map<const Expr*, ExprPtr> memo;
+    auto remap = [&](auto& self, const ExprPtr& e) -> ExprPtr {
+        if (!e || e->isConst())
+            return e;
+        if (auto it = memo.find(e.get()); it != memo.end())
+            return it->second;
+        ExprPtr res = e;
+        if (e->op == Op::Var) {
+            const auto& id = newId.at(e->var());
+            if (!id)
+                throw std::logic_error("reference to a removed signal");
+            res = mkVar(*id, e->sort);
+        } else {
+            std::vector<ExprPtr> args;
+            args.reserve(e->args.size());
+            bool changed = false;
+            for (const auto& a : e->args) {
+                args.push_back(self(self, a));
+                changed = changed || args.back() != a;
+            }
+            if (changed) {
+                auto node = std::make_shared<Expr>(*e);
+                node->args = std::move(args);
+                res = std::move(node);
+            }
+        }
+        memo.emplace(e.get(), res);
+        return res;
+    };
+    std::vector<ExprPtr> originals; // `memo` is keyed by address: keep the old nodes alive
+    auto update = [&](ExprPtr& e) {
+        originals.push_back(e);
+        e = remap(remap, e);
+    };
+    for (auto& sig : out.signals) {
+        update(sig.def);
+        update(sig.next);
+        update(sig.init);
+    }
+    for (auto& prop : out.properties) {
+        update(prop.cond);
+        update(prop.enable);
+        update(prop.antecedent);
+    }
+    ts = std::move(out);
+}
+
 } // namespace formalrnm::ir

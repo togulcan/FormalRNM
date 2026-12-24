@@ -12,6 +12,9 @@ Multi-clock mode:   one tick is one input change; outputs are compared after it 
                     Only one input changes per tick, since simultaneous changes are a race.
 
 Assertions and assumptions inside the designs are disabled; only the RTL/RNM code is compared.
+
+With --random N, the designs are generated (random_design.py). Reproduce one failure with
+--random 1 --first-random SEED --keep DIR.
 """
 
 import argparse
@@ -28,6 +31,7 @@ import tempfile
 from decimal import Decimal
 
 import formalrnm as fr
+import random_design
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -50,6 +54,10 @@ class Port:
 
 class Mismatch(Exception):
     pass
+
+
+class Undecided(Exception):
+    """The solver hit its time limit, which says nothing about agreement."""
 
 
 def load(path, multiclock):
@@ -228,10 +236,20 @@ def write_wrapper(path, source, top, ins, outs, rows, expected, multiclock, only
     return compared
 
 
-def check(formalrnm, path, depth, multiclock):
+def is_generated(name):
+    return name.startswith("rnd_")
+
+
+def check(formalrnm, path, depth, multiclock, generated=False):
+    # Generated designs may be arbitrarily hard, so give up on them early.
+    call_ms, total_s = (5000, 30) if generated else (20000, 120)
     cmd = [formalrnm, "check", str(path), "--top", "cosim_wrap", "--depth", str(depth),
-           "--no-vacuity", "--timeout", "20000"] + (["--multiclock"] if multiclock else [])
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+           "--no-vacuity", "--timeout", str(call_ms)] + (["--multiclock"] if multiclock else [])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=total_s,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as ex:
+        raise Undecided(f"no result after {total_s} s") from ex
     status = {n: s for s, n in re.findall(r"^\[(\w+)\] (cosim_\w+) \(", res.stdout, re.M)}
     if res.returncode == 2 or not status:
         raise RuntimeError(res.stderr[-800:] or res.stdout[-800:])
@@ -241,18 +259,23 @@ def check(formalrnm, path, depth, multiclock):
 def prove(work, source, top, ins, outs, rows, expected, multiclock, formalrnm):
     path = work / "wrap.sv"
     compared = write_wrapper(path, source, top, ins, outs, rows, expected, multiclock)
-    status, text = check(formalrnm, path, len(rows), multiclock)
+    status, text = check(formalrnm, path, len(rows), multiclock, is_generated(top))
     if status.get("cosim_match") == "FAIL":
         t = int(re.search(r"cosim_match \(.*?cycle (\d+)", text).group(1))
         detail = work / "wrap_detail.sv"
         write_wrapper(detail, source, top, ins, outs, rows, expected, multiclock, only_tick=t)
-        parts, _ = check(formalrnm, detail, t + 1, multiclock)
+        try:
+            parts, _ = check(formalrnm, detail, t + 1, multiclock)
+        except Undecided:
+            parts = {}  # the mismatch stands, only its details are missing
         bad = [n.removeprefix("cosim_") for n, s in parts.items() if s != "PASS"]
         trace = text[text.index("[FAIL] cosim_match"):].split("\n\n")[0]
         raise Mismatch(f"tick {t}: Icarus has " + ", ".join(f"{n}={expected[t][n]}" for n in bad)
                        + "\n" + trace)
+    if "UNKNOWN" in status.values():
+        raise Undecided(f"solver limit reached: {status}")
     if status.get("cosim_match") != "PASS":
-        raise Mismatch(f"comparison undecided: {status}")
+        raise Mismatch(f"no verdict: {status}")
     if status.get("cosim_end") != "COVERED":
         raise Mismatch("stimulus is not reachable in FormalRNM (last tick not covered)")
     return compared
@@ -278,6 +301,9 @@ def run_one(job):
         return (label, "ok", n) if n else (label, "skip", "all outputs X in simulation")
     except Mismatch as ex:
         return label, "MISMATCH", str(ex)
+    except Undecided as ex:
+        # A generated design may be too hard. Those in the repository are chosen not to be.
+        return label, "undecided" if is_generated(path.stem) else "ERROR", str(ex)
     except subprocess.CalledProcessError as ex:
         return label, "ERROR", (ex.stderr or "")[-800:]
     except Exception as ex:  # noqa: BLE001 - reported and counted as a failure
@@ -296,12 +322,26 @@ def main():
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--ticks", type=int, default=10)
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    ap.add_argument("--random", type=int, default=0, metavar="N",
+                    help="run N random designs per clock mode instead of files")
+    ap.add_argument("--first-random", type=int, default=1, metavar="SEED",
+                    help="seed of the first random design")
     ap.add_argument("--min-compared", type=int, default=0,
                     help="fail if fewer output values were compared in total")
     ap.add_argument("--keep", help="keep generated files in this directory")
     args = ap.parse_args()
 
-    if args.designs:
+    generated = tempfile.TemporaryDirectory(prefix="formalrnm_cosim_random_")
+    if args.random:
+        args.seeds = 1  # the design itself is random
+        plan = []
+        for mc in (False, True):
+            for seed in range(args.first_random, args.first_random + args.random):
+                gen = random_design.Generator(seed, mc)
+                path = pathlib.Path(generated.name) / f"{gen.name}.sv"
+                path.write_text(gen.generate())
+                plan.append((path, mc))
+    elif args.designs:
         plan = [(p, args.multiclock) for p in args.designs]
     else:
         skip = {line.split("#")[0].strip() for line in (HERE / "skip.txt").read_text().splitlines()}
@@ -313,7 +353,7 @@ def main():
     jobs = [(p.resolve(), seed, args.ticks * (3 if mc else 1), mc, (args.iverilog, args.vvp),
              args.formalrnm, args.keep) for p, mc in plan for seed in range(1, args.seeds + 1)]
 
-    counts = {"ok": 0, "skip": 0, "MISMATCH": 0, "ERROR": 0}
+    counts = {"ok": 0, "skip": 0, "undecided": 0, "MISMATCH": 0, "ERROR": 0}
     compared = 0
     # Forked workers reuse the already loaded bindings (and any sanitizer runtime).
     fork = multiprocessing.get_context("fork")
@@ -324,6 +364,7 @@ def main():
                 compared += info
                 info = f"{info} values"
             print(f"{status:9} {label}: {info}", flush=True)
+    generated.cleanup()
     print(f"\n{counts} compared={compared}")
     if counts["MISMATCH"] or counts["ERROR"] or compared < args.min_compared:
         return 1

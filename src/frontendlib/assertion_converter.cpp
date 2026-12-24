@@ -6,9 +6,10 @@
 #include "type_converter.hpp"
 
 #include <slang/ast/expressions/AssertionExpr.h>
+#include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/statements/MiscStatements.h>
 
-#include <algorithm>
+#include <utility>
 
 namespace formalrnm::frontend {
 
@@ -32,6 +33,58 @@ ir::Property::Kind mapAssertionKind(ast::AssertionKind kind) {
     throw ConvertError("unsupported assertion kind");
 }
 
+/// The body of a named sequence or property, if `ae` is nothing but an instance of one. slang has
+/// already substituted the arguments.
+const ast::AssertionExpr* instanceBody(const ast::AssertionExpr& ae) {
+    const auto* simple = ae.as_if<ast::SimpleAssertionExpr>();
+    if (!simple || simple->repetition ||
+        simple->expr.kind != ast::ExpressionKind::AssertionInstance)
+        return nullptr;
+    const auto& inst = simple->expr.as<ast::AssertionInstanceExpression>();
+    if (inst.isRecursiveProperty)
+        throw ConvertError("recursive property '" + std::string(inst.symbol.name) +
+                           "' is not supported");
+    if (!inst.localVars.empty())
+        throw ConvertError("local variables in '" + std::string(inst.symbol.name) +
+                           "' are not supported");
+    return &inst.body;
+}
+
+/// The repetition applied to `ae`, if any, and the sequence it repeats (null if `ae` itself is a
+/// boolean expression).
+std::pair<const ast::SequenceRepetition*, const ast::AssertionExpr*> repetitionOf(
+    const ast::AssertionExpr& ae) {
+    if (const auto* swm = ae.as_if<ast::SequenceWithMatchExpr>())
+        return {swm->repetition ? &*swm->repetition : nullptr, &swm->expr};
+    const auto* simple = ae.as_if<ast::SimpleAssertionExpr>();
+    if (!simple || !simple->repetition)
+        return {nullptr, nullptr};
+    const ast::AssertionExpr* body = nullptr;
+    if (simple->expr.kind == ast::ExpressionKind::AssertionInstance)
+        body = &simple->expr.as<ast::AssertionInstanceExpression>().body;
+    return {&*simple->repetition, body};
+}
+
+std::pair<uint32_t, uint32_t> boundedDelay(const ast::SequenceRange& range) {
+    if (!range.max.has_value())
+        throw ConvertError("unbounded SVA sequence delay ($) is not supported");
+    if (*range.max > kMaxSequenceDelay)
+        throw ConvertError("SVA sequence delay exceeds maximum supported bound (64)");
+    return {range.min, *range.max};
+}
+
+std::pair<uint32_t, uint32_t> boundedRepetition(const ast::SequenceRepetition& rep) {
+    if (rep.kind != ast::SequenceRepetition::Consecutive)
+        throw ConvertError("non-consecutive SVA repetitions ([->n], [=n]) are not supported");
+    if (!rep.range.max.has_value())
+        throw ConvertError("unbounded SVA repetitions ([*], [+], [*n:$]) are not supported");
+    if (rep.range.min == 0)
+        throw ConvertError("SVA repetitions that may be empty ([*0]) are not supported");
+    if (*rep.range.max > kMaxSequenceDelay)
+        throw ConvertError("SVA repetition exceeds maximum supported bound (64)");
+    return {rep.range.min, *rep.range.max};
+}
+
 } // namespace
 
 AssertionConverter::AssertionConverter(ConvertContext& ctx, ExprConverter& exprConverter) :
@@ -48,14 +101,109 @@ const ast::AssertionExpr& AssertionConverter::unwrapSequenceParens(const ast::As
             cur = &cur->as<ast::StrongWeakAssertionExpr>().expr;
         } else if (cur->kind == ast::AssertionExprKind::SequenceWithMatch) {
             const auto& swm = cur->as<ast::SequenceWithMatchExpr>();
-            if (swm.repetition.has_value() || !swm.matchItems.empty())
-                throw ConvertError("SVA sequence repetitions and match items are not supported");
+            if (!swm.matchItems.empty())
+                throw ConvertError("SVA sequence match items are not supported");
+            if (swm.repetition)
+                break;
             cur = &swm.expr;
+        } else if (const auto* body = instanceBody(*cur)) {
+            cur = body;
         } else {
             break;
         }
     }
     return *cur;
+}
+
+bool AssertionConverter::isSequence(const ast::AssertionExpr& ae) {
+    const auto& inner = unwrapSequenceParens(ae);
+    switch (inner.kind) {
+        case ast::AssertionExprKind::SequenceConcat: return true;
+        case ast::AssertionExprKind::SequenceWithMatch: return true; // repeated
+        case ast::AssertionExprKind::Simple:
+            return inner.as<ast::SimpleAssertionExpr>().repetition.has_value();
+        case ast::AssertionExprKind::Binary: {
+            const auto& bin = inner.as<ast::BinaryAssertionExpr>();
+            return bin.op == ast::BinaryAssertionOperator::Or &&
+                   (isSequence(bin.left) || isSequence(bin.right));
+        }
+        default: return false;
+    }
+}
+
+void AssertionConverter::flattenSequence(const ast::AssertionExpr& ae, uint32_t dMin,
+                                         uint32_t dMax, std::vector<SequenceStep>& out) {
+    const auto& inner = unwrapSequenceParens(ae);
+    if (inner.kind == ast::AssertionExprKind::SequenceConcat) {
+        bool first = true;
+        for (const auto& elem : inner.as<ast::SequenceConcatExpr>().elements) {
+            const auto [lo, hi] = boundedDelay(elem.delay);
+            // The delay before the whole sequence adds to the one before its first element.
+            flattenSequence(*elem.sequence, lo + (first ? dMin : 0), hi + (first ? dMax : 0), out);
+            first = false;
+        }
+        return;
+    }
+    const auto [rep, body] = repetitionOf(inner);
+    if (rep) {
+        // A consequent holds as soon as one match exists, so if a ranged repetition is the last
+        // step, its shortest form decides. `convertSequenceConsequent` checks "last".
+        const auto [lo, hi] = boundedRepetition(*rep);
+        if (lo != hi)
+            throw ConvertError("ranged repetition in a consequent is not supported (a final "
+                               "'[*m:n]' is equivalent to '[*m]')");
+        for (uint32_t i = 0; i < lo; ++i) {
+            const uint32_t d0 = i == 0 ? dMin : 1;
+            const uint32_t d1 = i == 0 ? dMax : 1;
+            if (body)
+                flattenSequence(*body, d0, d1, out);
+            else
+                out.push_back({d0, d1, &inner});
+        }
+        return;
+    }
+    out.push_back({dMin, dMax, &inner});
+}
+
+ir::ExprPtr AssertionConverter::matchEnd(const ast::AssertionExpr& ae, const ir::ExprPtr& start,
+                                         const ir::ExprPtr& disableCond) {
+    const auto& inner = unwrapSequenceParens(ae);
+    if (inner.kind == ast::AssertionExprKind::SequenceConcat) {
+        ir::ExprPtr cur = start;
+        for (const auto& elem : inner.as<ast::SequenceConcatExpr>().elements) {
+            const auto [lo, hi] = boundedDelay(elem.delay);
+            cur = matchEnd(*elem.sequence, delaySignal(cur, lo, hi, disableCond), disableCond);
+        }
+        return cur;
+    }
+    if (inner.kind == ast::AssertionExprKind::Binary && isSequence(inner)) {
+        const auto& bin = inner.as<ast::BinaryAssertionExpr>(); // `or`
+        return ir::mkOr(matchEnd(bin.left, start, disableCond),
+                        matchEnd(bin.right, start, disableCond));
+    }
+
+    // Booleans that use $past etc. match only once enough history exists.
+    auto convertBool = [&]() {
+        ConvertContext::PastReqs past;
+        ir::ExprPtr b = convertAssertionBool(inner, past);
+        return past.empty() ? b : ir::mkAnd(getOrCreateHasPast(past), b);
+    };
+    const auto [rep, body] = repetitionOf(inner);
+    if (!rep)
+        return ir::mkAnd(start, convertBool());
+
+    const auto [lo, hi] = boundedRepetition(*rep);
+    const ir::ExprPtr once = body ? nullptr : convertBool();
+    ir::ExprPtr cur = start;
+    ir::ExprPtr any = ir::mkFalse();
+    for (uint32_t i = 1; i <= hi; ++i) {
+        if (i > 1)
+            cur = delaySignal(cur, 1, 1, disableCond);
+        cur = body ? matchEnd(*body, cur, disableCond) : ir::mkAnd(cur, once);
+        if (i >= lo)
+            any = ir::mkOr(any, cur);
+    }
+    return any;
 }
 
 ir::ExprPtr AssertionConverter::getOrCreateHasPast(const ConvertContext::PastReqs& reqs) {
@@ -121,34 +269,8 @@ ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& a
                                                      ConvertContext::PastReqs& pastReqs,
                                                      const ir::ExprPtr& initialSeed) {
     const ast::AssertionExpr& inner = unwrapSequenceParens(ae);
-    if (inner.kind == ast::AssertionExprKind::SequenceConcat) {
-        const auto& concat = inner.as<ast::SequenceConcatExpr>();
-        ir::ExprPtr cur = initialSeed;
-        for (size_t i = 0; i < concat.elements.size(); ++i) {
-            const auto& elem = concat.elements[i];
-            if (!elem.delay.max.has_value())
-                throw ConvertError("unbounded SVA sequence delay ($) is not supported");
-            uint32_t dMin = elem.delay.min;
-            uint32_t dMax = *elem.delay.max;
-
-            // Each element that uses $past/$rose/$fell/$stable/$changed is self-guarded for its
-            // exact history depth here so callers do not synthesize redundant outer monitors.
-            ConvertContext::PastReqs elemPast;
-            ir::ExprPtr elemExpr = convertSequenceMatch(*elem.sequence, disableCond, elemPast);
-            if (!elemPast.empty())
-                elemExpr = ir::mkAnd(getOrCreateHasPast(elemPast), elemExpr);
-
-            if (i == 0 && !cur) {
-                if (dMax == 0)
-                    cur = elemExpr;
-                else
-                    cur = ir::mkAnd(delaySignal(ir::mkTrue(), dMin, dMax, disableCond), elemExpr);
-            } else {
-                cur = ir::mkAnd(delaySignal(cur, dMin, dMax, disableCond), elemExpr);
-            }
-        }
-        return cur ? cur : ir::mkTrue();
-    }
+    if (isSequence(inner))
+        return matchEnd(inner, initialSeed ? initialSeed : ir::mkTrue(), disableCond);
 
     ir::ExprPtr res = convertAssertionBool(inner, pastReqs);
     if (initialSeed)
@@ -156,91 +278,79 @@ ir::ExprPtr AssertionConverter::convertSequenceMatch(const ast::AssertionExpr& a
     return res;
 }
 
-void AssertionConverter::convertSequenceConsequent(const ast::SequenceConcatExpr& concat,
+void AssertionConverter::convertSequenceConsequent(const std::vector<SequenceStep>& steps,
                                                    const ir::ExprPtr& baseTrig,
                                                    const ir::ExprPtr& disableCond,
                                                    ir::Property& prop, bool recordAntecedent) {
-    ir::ExprPtr notDisabled = ir::mkNot(disableCond);
-
-    bool allFixed = true;
-    for (const auto& elem : concat.elements) {
-        if (!elem.delay.max.has_value())
-            throw ConvertError("unbounded SVA sequence delay ($) is not supported");
-        if (*elem.delay.max > kMaxSequenceDelay)
-            throw ConvertError("SVA sequence delay exceeds maximum supported bound (64)");
-        if (elem.delay.min != *elem.delay.max)
-            allFixed = false;
+    const ir::ExprPtr notDisabled = ir::mkNot(disableCond);
+    for (size_t i = 0; i + 1 < steps.size(); ++i) {
+        if (steps[i].dMin != steps[i].dMax) {
+            throw ConvertError("a ranged delay in a consequent is supported only before the last "
+                               "step of the sequence");
+        }
     }
 
-    if (allFixed) {
-        ir::ExprPtr trig = baseTrig;
-        if (concat.elements.size() == 1) {
-            const auto& elem = concat.elements[0];
-            trig = delaySignal(trig, elem.delay.min, elem.delay.min, disableCond);
-            ConvertContext::PastReqs consPast;
-            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPast);
-            prop.enable = ir::mkAnd(notDisabled, trig);
-            if (!consPast.empty())
-                prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(consPast));
-            prop.cond = elemExpr;
-            ctx_.addProperty(std::move(prop));
-            return;
-        }
-
-        ir::ExprPtr allOk = ir::mkTrue();
-        for (const auto& elem : concat.elements) {
-            trig = delaySignal(trig, elem.delay.min, elem.delay.min, disableCond);
-            ConvertContext::PastReqs consPast;
-            ir::ExprPtr elemExpr = convertAssertionBool(*elem.sequence, consPast);
-            ir::ExprPtr stepTrig = !consPast.empty()
-                                       ? ir::mkAnd(trig, getOrCreateHasPast(consPast))
-                                       : trig;
-            allOk = ir::mkAnd(allOk, ir::mkImplies(stepTrig, elemExpr));
-        }
-        prop.enable = notDisabled;
-        if (recordAntecedent)
-            prop.antecedent = baseTrig;
-        prop.cond = allOk;
+    // A single step with a fixed delay is a plain implication.
+    if (steps.size() == 1 && steps[0].dMin == steps[0].dMax) {
+        ir::ExprPtr trig = delaySignal(baseTrig, steps[0].dMin, steps[0].dMax, disableCond);
+        ConvertContext::PastReqs past;
+        ir::ExprPtr cond = convertAssertionBool(*steps[0].expr, past);
+        prop.enable = ir::mkAnd(notDisabled, trig);
+        if (!past.empty())
+            prop.enable = ir::mkAnd(prop.enable, getOrCreateHasPast(past));
+        prop.cond = cond;
         ctx_.addProperty(std::move(prop));
         return;
     }
 
-    if (concat.elements.size() == 1) {
-        const auto& elem = concat.elements[0];
-        uint32_t dMin = elem.delay.min;
-        uint32_t dMax = *elem.delay.max;
-        ConvertContext::PastReqs consPast;
-        ir::ExprPtr b = convertAssertionBool(*elem.sequence, consPast);
-        if (!consPast.empty())
-            b = ir::mkAnd(getOrCreateHasPast(consPast), b);
-
-        // Overlapping-safe pending-obligation shift register for `##[dMin:dMax] b`.
-        ir::ExprPtr cur = (dMin == 0) ? ir::mkAnd(baseTrig, ir::mkNot(b)) : baseTrig;
-        for (uint32_t k = 1; k <= dMax; ++k) {
+    // Every step with a fixed delay must hold when its turn comes.
+    ir::ExprPtr trig = baseTrig;
+    ir::ExprPtr allOk = ir::mkTrue();
+    for (const auto& step : steps) {
+        ConvertContext::PastReqs past;
+        ir::ExprPtr b = convertAssertionBool(*step.expr, past);
+        if (step.dMin == step.dMax) {
+            trig = delaySignal(trig, step.dMin, step.dMax, disableCond);
+            ir::ExprPtr active =
+                past.empty() ? trig : ir::mkAnd(trig, getOrCreateHasPast(past));
+            allOk = ir::mkAnd(allOk, ir::mkImplies(active, b));
+            continue;
+        }
+        // The last step may wait: an overlapping-safe shift register of pending obligations for
+        // `##[dMin:dMax] b`, which fails when one is still unmet after dMax cycles.
+        if (!past.empty())
+            b = ir::mkAnd(getOrCreateHasPast(past), b);
+        ir::ExprPtr cur = step.dMin == 0 ? ir::mkAnd(trig, ir::mkNot(b)) : trig;
+        for (uint32_t k = 1; k <= step.dMax; ++k) {
             auto monId = ctx_.synthesizeMonitor("win", ir::Sort::boolean(), ir::mkFalse(),
                                                 ir::mkAnd(notDisabled, cur));
-            cur = (k >= dMin) ? ir::mkAnd(ts().ref(monId), ir::mkNot(b)) : ts().ref(monId);
+            cur = (k >= step.dMin) ? ir::mkAnd(ts().ref(monId), ir::mkNot(b)) : ts().ref(monId);
         }
-        prop.enable = notDisabled;
-        if (recordAntecedent)
-            prop.antecedent = baseTrig;
-        prop.cond = ir::mkNot(cur);
-        ctx_.addProperty(std::move(prop));
-        return;
+        allOk = ir::mkAnd(allOk, ir::mkNot(cur));
     }
-
-    throw ConvertError(
-        "multi-step ranged sequence delays in assertion/assumption consequent are not supported "
-        "yet");
+    prop.enable = notDisabled;
+    if (recordAntecedent)
+        prop.antecedent = baseTrig;
+    prop.cond = allOk;
+    ctx_.addProperty(std::move(prop));
 }
 
 void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
+                                            const ir::ExprPtr& pathCond,
                                             const ir::ExprPtr& disableCond, ir::Property& prop) {
     ir::ExprPtr notDisabled = ir::mkNot(disableCond);
     const bool isNonOverlapped = bin.op == ast::BinaryAssertionOperator::NonOverlappedImplication;
 
+    // Both operands of `implies` start in the same cycle, while the consequent of `|->` starts
+    // where the antecedent ends. The two agree only if the antecedent takes no time.
+    if (bin.op == ast::BinaryAssertionOperator::Implies && isSequence(bin.left)) {
+        throw ConvertError("'implies' with a sequence as its left operand is not supported (use "
+                           "'|->' to check the right operand where the sequence ends)");
+    }
+
     ConvertContext::PastReqs antPast;
-    ir::ExprPtr ant = convertSequenceMatch(bin.left, disableCond, antPast);
+    ir::ExprPtr ant = convertSequenceMatch(bin.left, disableCond, antPast,
+                                           pathCond->constBool() == true ? nullptr : pathCond);
     ir::ExprPtr antGuard = !antPast.empty()
                                ? ir::mkAnd(notDisabled, getOrCreateHasPast(antPast))
                                : notDisabled;
@@ -248,7 +358,7 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
     ir::ExprPtr baseTrig = isNonOverlapped ? delaySignal(rawTrig, 1, 1, disableCond) : rawTrig;
 
     const ast::AssertionExpr& rhs = unwrapSequenceParens(bin.right);
-    if (rhs.kind == ast::AssertionExprKind::SequenceConcat) {
+    if (isSequence(rhs)) {
         if (prop.kind == ir::Property::Kind::Cover) {
             ConvertContext::PastReqs consPast;
             ir::ExprPtr matchExpr = convertSequenceMatch(rhs, disableCond, consPast, baseTrig);
@@ -257,8 +367,9 @@ void AssertionConverter::convertImplication(const ast::BinaryAssertionExpr& bin,
             ctx_.addProperty(std::move(prop));
             return;
         }
-        convertSequenceConsequent(rhs.as<ast::SequenceConcatExpr>(), baseTrig, disableCond, prop,
-                                  /*recordAntecedent=*/true);
+        std::vector<SequenceStep> steps;
+        flattenSequence(rhs, 0, 0, steps);
+        convertSequenceConsequent(steps, baseTrig, disableCond, prop, /*recordAntecedent=*/true);
         return;
     }
 
@@ -295,7 +406,18 @@ void AssertionConverter::convertImmediate(const ast::ImmediateAssertionStatement
 }
 
 void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStatement& ca,
-                                           const std::string& label) {
+                                           const ir::ExprPtr& pathCond, const std::string& label) {
+    // The property itself is evaluated in every cycle, not just when procedural code reaches it.
+    ConvertContext::PathScope pathScope(ctx_, ir::mkTrue());
+    try {
+        convertSpec(ca, pathCond, label);
+    } catch (const ConvertError& err) {
+        ctx_.rethrowWithLocation(err, ca.sourceRange.start());
+    }
+}
+
+void AssertionConverter::convertSpec(const ast::ConcurrentAssertionStatement& ca,
+                                     const ir::ExprPtr& pathCond, const std::string& label) {
     ir::Property::Kind propKind = mapAssertionKind(ca.assertionKind);
 
     ConvertContext::RegionScope region(ctx_, /*isProperty=*/true,
@@ -304,7 +426,9 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
     ir::ExprPtr disableCond = ir::mkFalse();
     ConvertContext::Env emptyEnv;
 
-    // Unwrap Clocking / DisableIff / StrongWeak wrappers (validating clocking events).
+    // Unwrap Clocking / DisableIff / StrongWeak wrappers (validating clocking events), also those
+    // inside named properties.
+    bool hasDisable = false;
     while (spec) {
         if (spec->kind == ast::AssertionExprKind::Clocking) {
             const auto& clkExpr = spec->as<ast::ClockingAssertionExpr>();
@@ -314,13 +438,19 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
             const auto& dis = spec->as<ast::DisableIffAssertionExpr>();
             disableCond = ir::mkOr(
                 disableCond, TypeConverter::toBool(exprConverter_.convert(dis.condition, emptyEnv)));
+            hasDisable = true;
             spec = &dis.expr;
         } else if (spec->kind == ast::AssertionExprKind::StrongWeak) {
             spec = &spec->as<ast::StrongWeakAssertionExpr>().expr;
+        } else if (const auto* body = instanceBody(*spec)) {
+            spec = body;
         } else {
             break;
         }
     }
+    // `default disable iff` applies unless the property has its own (IEEE 1800 §16.15).
+    if (const auto* def = hasDisable ? nullptr : ctx_.defaultDisable())
+        disableCond = TypeConverter::toBool(exprConverter_.convert(*def, emptyEnv));
 
     ctx_.inheritRegionEvents();
     if (disableCond->constBool() != false)
@@ -340,38 +470,44 @@ void AssertionConverter::convertConcurrent(const ast::ConcurrentAssertionStateme
         if (bin.op == ast::BinaryAssertionOperator::NonOverlappedImplication ||
             bin.op == ast::BinaryAssertionOperator::OverlappedImplication ||
             bin.op == ast::BinaryAssertionOperator::Implies) {
-            convertImplication(bin, disableCond, prop);
+            convertImplication(bin, pathCond, disableCond, prop);
             return;
         }
     }
 
     // Standalone sequence property: for Assert/Assume, treat `seq` as `1'b1 |-> seq`;
     // for Cover, match any cycle where `seq` finishes matching.
-    const ast::AssertionExpr& unwrapped = unwrapSequenceParens(*spec);
-    if (unwrapped.kind == ast::AssertionExprKind::SequenceConcat &&
-        prop.kind != ir::Property::Kind::Cover) {
-        convertSequenceConsequent(unwrapped.as<ast::SequenceConcatExpr>(), notDisabled, disableCond,
-                                  prop, /*recordAntecedent=*/false);
+    const bool always = pathCond->constBool() == true;
+    if (prop.kind != ir::Property::Kind::Cover && isSequence(*spec)) {
+        std::vector<SequenceStep> steps;
+        flattenSequence(*spec, 0, 0, steps);
+        convertSequenceConsequent(steps, ir::mkAnd(notDisabled, pathCond), disableCond, prop,
+                                  /*recordAntecedent=*/!always);
         return;
     }
 
     ConvertContext::PastReqs pastReqs;
-    ir::ExprPtr cond = convertSequenceMatch(*spec, disableCond, pastReqs);
+    if (prop.kind == ir::Property::Kind::Cover) {
+        prop.cond = convertSequenceMatch(*spec, disableCond, pastReqs, always ? nullptr : pathCond);
+    } else {
+        prop.cond = ir::mkImplies(pathCond, convertSequenceMatch(*spec, disableCond, pastReqs));
+        if (!always)
+            prop.antecedent = pathCond;
+    }
     prop.enable = !pastReqs.empty()
                       ? ir::mkAnd(notDisabled, getOrCreateHasPast(pastReqs))
                       : notDisabled;
-    prop.cond = cond;
     ctx_.addProperty(std::move(prop));
 }
 
 ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& ae,
                                                      ConvertContext::PastReqs& pastReqs) {
     ConvertContext::Env emptyEnv;
+    if (const auto* body = instanceBody(ae))
+        return convertAssertionBool(*body, pastReqs);
     switch (ae.kind) {
         case ast::AssertionExprKind::Simple: {
             const auto& simp = ae.as<ast::SimpleAssertionExpr>();
-            if (simp.repetition)
-                throw ConvertError("SVA sequence repetitions are not supported in Phase 1");
             ConvertContext::PastScope scope(ctx_);
             ir::ExprPtr res = TypeConverter::toBool(exprConverter_.convert(simp.expr, emptyEnv));
             pastReqs.merge(scope.pastReqs());
@@ -386,8 +522,8 @@ ir::ExprPtr AssertionConverter::convertAssertionBool(const ast::AssertionExpr& a
             return convertAssertionBool(ae.as<ast::StrongWeakAssertionExpr>().expr, pastReqs);
         case ast::AssertionExprKind::SequenceWithMatch: {
             const auto& swm = ae.as<ast::SequenceWithMatchExpr>();
-            if (swm.repetition.has_value() || !swm.matchItems.empty())
-                throw ConvertError("SVA sequence repetitions and match items are not supported");
+            if (swm.repetition || !swm.matchItems.empty())
+                throw ConvertError("a repeated sequence is not supported in this position");
             return convertAssertionBool(swm.expr, pastReqs);
         }
         case ast::AssertionExprKind::Unary: {

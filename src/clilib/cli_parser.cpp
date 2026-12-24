@@ -345,6 +345,9 @@ bool CliParser::parseOption(int argc, const char* const* argv, int& i, CliComman
             sig.erase(sig.begin());
             if (sig.empty())
                 throw std::runtime_error("'--reset' requires a signal name after '!'");
+            // `!name` states the polarity, so it must not be taken from the job file.
+            if (cmd.kind == CliCommand::Kind::RunJob)
+                cmd.overrideResetActiveLow = true;
         }
         if (cmd.kind == CliCommand::Kind::RunJob)
             cmd.overrideReset = std::move(sig);
@@ -400,7 +403,7 @@ void CliParser::validateCommand(CliCommand& cmd) {
                 cmd.overrideMaxLoopIterations || cmd.overrideMaxInlineDepth ||
                 cmd.overrideProperty || cmd.overrideVcd || cmd.overrideDumpIr ||
                 cmd.overrideShowMonitors || cmd.overrideReset || cmd.overrideResetActiveLow ||
-                cmd.overrideNoReset) {
+                cmd.overrideNoReset || cmd.overrideMultiClock) {
                 throw std::runtime_error(
                     "TOML override flags cannot be combined with a .tcl script");
             }

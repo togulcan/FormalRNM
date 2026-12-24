@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "coi.hpp"
 
+#include <stdexcept>
+
 namespace formalrnm {
 
 CoiPruner::CoiPruner(const ir::TransitionSystem& ts) : ts_(ts) {}
@@ -132,6 +134,21 @@ CoiResult CoiPruner::prune(const std::vector<std::string>& targetProperties) con
         if (keep)
             keptProps.push_back(&prop);
     }
+    return buildResult(keptProps);
+}
+
+CoiResult CoiPruner::pruneTo(const std::vector<const ir::Property*>& targets) const {
+    const std::unordered_set<const ir::Property*> wanted(targets.begin(), targets.end());
+    std::vector<const ir::Property*> keptProps;
+    size_t found = 0;
+    for (const auto& prop : ts_.properties) {
+        const bool isTarget = wanted.contains(&prop);
+        found += isTarget ? 1 : 0;
+        if (isTarget || prop.kind == ir::Property::Kind::Assume)
+            keptProps.push_back(&prop);
+    }
+    if (found != wanted.size())
+        throw std::logic_error("COI target is not a property of this transition system");
     return buildResult(keptProps);
 }
 

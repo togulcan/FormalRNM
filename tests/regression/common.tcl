@@ -60,6 +60,57 @@ proc expect_elab_error {args} {
     }
 }
 
+# Reads, elaborates and converts a design given as text.
+proc load_inline {tag sv_code args} {
+    set dir [expr {[info exists ::env(TMPDIR)] ? $::env(TMPDIR) : "/tmp"}]
+    set path [file join $dir "formalrnm_[pid]_${tag}.sv"]
+    set fh [open $path w]
+    puts $fh $sv_code
+    close $fh
+    set failed [catch {
+        reset
+        read_sv $path
+        elaborate {*}$args
+        convert
+    } err opts]
+    file delete -- $path
+    if {$failed} {
+        return -options $opts "\[$tag\]: $err"
+    }
+}
+
+# Checks properties of an inline design against their known verdicts: HOLD, FAIL, COVERED or
+# UNREACHABLE. Each is checked by BMC with and without cone-of-influence reduction, by
+# k-induction, and together with all other properties, since each way selects properties itself.
+proc expect_verdicts {tag sv_code verdicts {depth 6}} {
+    load_inline $tag $sv_code
+    foreach {prop expected} $verdicts {
+        foreach how {{-engine bmc} {-engine bmc -no_coi} {-engine kinduction}} {
+            set res [prove {*}$how -depth $depth -property $prop]
+            set ok [expr {$expected eq "HOLD" ? $res in {PASS PROVEN} : $res eq $expected}]
+            if {!$ok} {
+                error "REGRESSION FAILED \[$tag\]: expected $prop to be $expected with '$how', got '$res'"
+            }
+        }
+        puts "  OK ($expected) \[$tag\]: $prop"
+    }
+}
+
+# Checks that an inline design is rejected with a message containing `expected`, and that the
+# message names the source line.
+proc expect_rejected {tag sv_code expected} {
+    if {![catch {load_inline $tag $sv_code} err]} {
+        error "REGRESSION FAILED \[$tag\]: expected an error, but the design was accepted"
+    }
+    if {[string first $expected $err] < 0} {
+        error "\[$tag\]: expected an error containing '$expected', got: $err"
+    }
+    if {![regexp {_[^ ]*\.sv:[0-9]+} $err]} {
+        error "\[$tag\]: the error does not name a source line: $err"
+    }
+    puts "  OK (rejected \[$tag\])"
+}
+
 # Call at the end of a regression script after all expectations pass so the
 # final CLI exit code is 0 even when the last check was expect_fail.
 proc regression_done {} {

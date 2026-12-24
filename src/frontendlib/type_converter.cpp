@@ -24,6 +24,17 @@ std::string TypeConverter::doubleToExactRealText(double v) {
         return "0.0";
 
     char buf[64];
+    // slang only provides the double nearest to a literal. A multiple of 2^-20 was almost certainly
+    // written exactly, so keep all of its digits; anything else (such as 0.1) stands for the
+    // shortest decimal that rounds to this double.
+    if (std::abs(v) < 0x1p32 && std::trunc(v * 0x1p20) == v * 0x1p20) {
+        auto [end, err] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, 20);
+        if (err != std::errc{})
+            throw ConvertError("failed to format floating-point constant");
+        std::string exact(buf, end);
+        exact.erase(exact.find_last_not_of('0') + 1);
+        return exact.back() == '.' ? exact + "0" : exact;
+    }
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
     if (ec != std::errc{})
         throw ConvertError("failed to format floating-point constant");
@@ -111,7 +122,7 @@ void flattenLeavesImpl(const slang::ast::Type& ty, const AggregatePath& prefix,
                        std::vector<TypeConverter::LeafSpec>& out) {
     const auto& canon = ty.getCanonicalType();
     if (auto sort = TypeConverter::typeToSort(canon)) {
-        out.push_back({prefix, *sort});
+        out.push_back({prefix, *sort, canon.isFourState()});
         return;
     }
 

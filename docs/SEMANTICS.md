@@ -7,6 +7,7 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - `real` signals and constants are encoded as **exact mathematical rationals** in Z3 (`Real` sort), not IEEE-754 binary64 floating-point numbers.
 - Exact decimal identities such as `0.1 + 0.2 == 0.3` and `(1.0 / 3.0) * 3.0 == 1.0` hold in FormalRNM, whereas binary floating-point simulators incur rounding error.
 - **Implication for simulation correlation:** Near exact comparator thresholds, FormalRNM can disagree with a double-precision simulator, and a counterexample witness containing exact rational values (e.g., `121/50` or a point infinitesimally close to a boundary) may not reproduce identically in IEEE-754 simulation.
+- A real literal stands for the decimal number as written (`0.1` is exactly 1/10). slang provides only the nearest double, so literals with more than 17 significant digits are exact only if they are multiples of 2⁻²⁰.
 - Implicit `real -> int` conversion rounds half away from zero, and `$rtoi` truncates toward zero (matching IEEE 1800), encoded with linear integer constraints.
 
 ## 2. Decidability: Linear vs. Nonlinear Real Arithmetic
@@ -28,6 +29,7 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - Rejected in both modes:
   - `iff` event guards.
   - Delay-triggered `always` blocks (`always #1ns ...`), intra-procedural delays (`#5 x = 1;`), intra-assignment event controls, and `always_latch`.
+  - `fork` blocks (`join`, `join_any`, `join_none`): parallel processes have no fixed order.
 - Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`.
 
 ### Multi-clock mode (`--multiclock`, `set_multiclock 1`, `multiclock = true` under `[design]`)
@@ -37,7 +39,7 @@ Clocks become ordinary signals whose edges the solver chooses, so clocks may hav
 - **One tick is one simulation time slot** in which at least one input changes. Any number of inputs may change in the same tick. A clock period therefore takes at least two ticks: use a larger `--depth` than in the default mode.
 - **Delta cycles:** Within a tick, events are resolved in stages, as in an event-driven simulator. Stage 0 holds the edges caused directly by inputs. Registers triggered in stage *k* update together (non-blocking semantics), and edges on signals that depend on them trigger further blocks in stage *k+1*. Hence a block clocked by a divided clock reads registers that the source clock has just updated.
 - **Data sampling:** A block that triggers in stage 0 reads every input that does not feed its own event control with the value from *before* the tick. An input that changes together with a clock edge is therefore sampled with its old value, like a flop with a hold requirement; in simulation this case is a race. Inputs in the event control itself (`@(posedge comp)` with `comp = vin > vth`) are read with their new value.
-- **Level-sensitive events** (`always @(vin)`) fire on every change of value, and once at tick 0.
+- **Level-sensitive events** (`always @(vin)`) fire on every change of value, and once at tick 0. Edge events (`posedge`, `negedge`, and `edge`, which means either of them) need a preceding value and never fire at tick 0.
 - **Asynchronous resets** are ordinary events; in addition, a register holds its reset value for as long as the reset is active.
 - **Assertions:** A concurrent assertion is evaluated at the edges of its own clock on values from before the tick (preponed sampling), and `$past` counts edges of that clock. `disable iff` uses current values and cancels pending obligations at any tick, not only at clock edges. Immediate assertions in combinational code are checked on the settled values of every tick.
 - **Rejected:** Clocks that depend without delay on a register they trigger themselves (such as a self-timed ring), because the number of delta stages has no bound.
@@ -53,8 +55,24 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
   - Pass `--no-reset` / `set_reset -none` (`autoAsyncReset = false`) to disable automatic async-reset extraction and leave all registers without `initial` blocks unconstrained at cycle 0.
 - **Synchronous resets and unreset registers:** FormalRNM does **not** guess synchronous resets from signal names. Registers in single-edge blocks (`always_ff @(posedge clk)`) start **unconstrained** at cycle 0 unless initialized via an explicit reset override (`--reset <sig>` / `set_reset <sig> [-active_low|-active_high]`), an `initial` block, or a module-level variable initializer (`real v = 0.0;`, `logic [3:0] cnt = 4'd0;`).
 - **Blocking assignments in clocked blocks:** Blocking assignments (`=`) to module-level variables inside clocked blocks update `blockingEnv` immediately for subsequent statements in the same block and also become next-state register updates (overridden by any non-blocking assignment `<=` to the same signal, matching IEEE 1800 active-before-NBA semantics). Block-local variables remain purely local.
+- **Concatenation targets:** `{carry, sum} = a + b` works in continuous, blocking, and non-blocking assignments and for output port connections. All selects in the target are resolved before any part is written. A target that assigns the same bit twice (`{a, a} = x`) is rejected, because the result would depend on evaluation order. Streaming targets (`{<<{a}} = x`) are not supported.
 - **Initializers vs. combinational drivers:** Regardless of source order, an `initial` block or variable declaration initializer targeting a signal driven combinationally (`always_comb`, `always @*`, or `assign`) is superseded by its combinational driver and emits a warning.
 - **Multiple drivers:** Multiple procedural or continuous drivers (or overlapping bit-slice continuous drivers) targeting the same variable are rejected with `ConvertError` rather than letting the last driver silently win. Multi-driver nets require either a user-defined `nettype` resolution function or built-in `wand`/`wor`.
+
+- **Undriven bits:** A signal without any driver is a free input. If only some bits of a vector or packed struct are driven, the others are arbitrary values in every cycle, with a warning; they are not 0.
+- **`=` after `<=`:** A blocking assignment to a variable that already has a pending non-blocking assignment in the same block is rejected.
+
+### Functions, tasks, and local variables
+
+- Functions and tasks are inlined at every call. They read module variables with their value at the time of the call. Immediate assertions and assumptions inside them apply only when the call is reached, including through `&&`, `||`, `->`, and `?:`.
+- Tasks and `void` functions called as statements may assign module variables. A function called *in an expression* may not; this is rejected.
+- A simulator does not re-evaluate a combinational block when a variable changes that is read only inside a task. FormalRNM always uses the current value and warns.
+- **Static local variables of clocked blocks** (`static int n = 0;`) keep their value between executions and appear in traces as `block.n`. Any other local variable of a 4-state type that is read before it is assigned has an arbitrary value, with a warning; automatic 2-state and `real` ones start at 0.
+
+### Indices that are signals
+
+- Reads and writes such as `mem[addr]`, `v[i]`, and `v[i+:4]` become a choice between all elements (at most 1024). Large memories are therefore expensive.
+- A write outside the range has no effect. A read outside the range gives an arbitrary value, with a warning if that can happen. (Simulators return `x`, or 0 for 2-state and `real` types.)
 
 ## 5. 2-State Bit-Vectors, Shifts, and Division by Zero
 
@@ -71,6 +89,11 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
 ## 6. SVA Properties and `$past` History Guarding
 
 - `assert property`, `assume property`, `restrict property` (lowered as formal `Assume`), and `cover property` / `cover sequence` are supported. Simulation-only `expect` statements are rejected.
+- `p implies q` evaluates both operands from the same cycle, so it equals `p |-> q` only if `p` takes no time. A sequence as the left operand of `implies` is rejected.
+- **Property names** are hierarchical: `u_ch[1].u_lim.c_max`, `g[3].chk`. Properties with the same label in one scope get a suffix (`chk`, `chk#2`). Where a property is selected by name, a bare label such as `c_max` selects it in *all* instances.
+- **Sequences:** Fixed and bounded delays (`##N`, `##[m:n]`), consecutive repetition (`[*n]`, `[*m:n]` with `m >= 1`), `or`, nesting, and named sequences and properties with arguments. A consequent may have a ranged delay only before its last step. Unbounded ranges, `[->n]`, `[=n]`, `throughout`, `within`, `intersect`, `first_match`, local variables, and liveness operators (`s_eventually`, `until`, ...) are rejected.
+- `default disable iff` applies to every property in its scope without its own `disable iff`.
+- A concurrent assertion inside procedural code (`if (en) assert property (...)`) starts an attempt only in cycles in which the statement is reached.
 - **`$past` history semantics:** `$past(x)`, `$past(x, N)`, gated `$past(x, N, gating)`, `$rose`, `$fell`, `$stable`, and `$changed` synthesize shift-register monitors and **disable checking of the enclosing assertion until enough clock cycles (or gated cycles) have elapsed since cycle 0** for valid history to exist.
 - `disable iff` clears in-flight sequence/window obligation monitors. It does **not** clear value history: sampling continues while the property is disabled (IEEE 1800 §16.9.3), so `$past`, `$rose`, etc. in the first cycle after reset compare with values from during the reset. For example, `disable iff (!rst_n) $rose(rst_n) |-> ...` is checked at reset release. Guard with `$past(rst_n)` if a property should ignore values from the reset phase.
 
@@ -84,5 +107,6 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
   - Spacer may run forever, so it is limited to 10 s per property unless `--timeout` is given. An inconclusive run leaves the bounded result in place.
   - Neither engine subsumes the other; if one is inconclusive, try both.
 - **Idle ticks:** In multi-clock mode the engines skip ticks in which no input in the property's cone of influence changes. Such ticks cannot change any state, so no violation or cover is lost.
+- **Exit code:** `check` and `run` exit with 0 only if something was established. A design without properties, or with assumptions that contradict each other within the depth, gives 1, even without `--strict-vacuity`.
 - **Resource limits & parallelism:** Per-query Z3 `timeout` (`--timeout <ms>`) and `rlimit` (`--rlimit <N>`) bounds cleanly return `[UNKNOWN]`. Completing a counterexample with the signals outside the cone of influence is limited to 10 s by default; if it does not finish, those signals are shown as unknown. Also, independent properties check in parallel (`--jobs <N>` / `set_jobs <N>`) with deterministic output ordering.
 - **Vacuity and COI lifting:** Assumption inconsistency and untriggered assertions produce warnings (or failures under `--strict-vacuity`). If Z3 returns `unknown` during a vacuity trigger check, the property is reported as inconclusive rather than falsely flagged vacuous. If COI counterexample lifting fails, pruned signals are marked explicitly unknown (`?` in tables, `'x'` in VCD) with a diagnostic warning—never silently fabricated as zeros.

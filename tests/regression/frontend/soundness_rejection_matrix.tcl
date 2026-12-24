@@ -251,6 +251,28 @@ expect_convert_error "conflicting_clk_edges" {
     endmodule
 } "conflicting edges"
 
+# Concatenation targets whose result would depend on evaluation order, and streaming targets.
+expect_convert_error "concat_target_overlap" {
+    module m (input logic [7:0] x, output logic [3:0] a);
+      always_comb {a, a} = x;
+    endmodule
+} "more than once"
+expect_convert_error "concat_target_slice_overlap" {
+    module m (input logic [4:0] x, output logic [3:0] a);
+      assign {a[3:1], a[1:0]} = x;
+    endmodule
+} "more than once"
+expect_convert_error "concat_target_latch" {
+    module m (input logic en, input logic [1:0] x, output logic a, b);
+      always_comb if (en) {a, b} = x;
+    endmodule
+} "latch inferred"
+expect_convert_error "streaming_target" {
+    module m (input logic [7:0] x, output logic [7:0] a);
+      assign {<<{a}} = x;
+    endmodule
+} "unsupported assignment target"
+
 # 16. Configurable loop unroll cap: fails at cap=4, then succeeds once raised to cap=12!
 set loop_path [file join $tmp_dir "case_loop_cap.sv"]
 set fh [open $loop_path w]

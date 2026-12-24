@@ -1,4 +1,4 @@
-add_executable(tcllib_tests tcl_test.cpp)
+add_executable(tcllib_tests tcl_test.cpp tcl_commands_test.cpp)
 target_link_libraries(tcllib_tests PRIVATE formalrnm::tcllib
                                            Catch2::Catch2WithMain)
 target_compile_definitions(

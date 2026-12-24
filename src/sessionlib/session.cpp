@@ -283,11 +283,16 @@ bool Session::writeVcd(const std::string& path,
         throw std::logic_error("cannot write VCD before prove() has run");
 
     VcdWriter writer(*ts_, check_.showMonitors);
-    for (const auto& res : report_->results) {
-        if (propertyName && res.name != *propertyName)
-            continue;
-        if (res.cex.has_value()) {
-            writer.writeFile(path, *res.cex);
+    std::vector<const PropertyResult*> candidates;
+    for (const auto& res : report_->results)
+        candidates.push_back(&res);
+    if (propertyName) {
+        candidates = ir::selectByPropertyName(candidates, *propertyName,
+                                              [](const PropertyResult* r) { return r->name; });
+    }
+    for (const auto* res : candidates) {
+        if (res->cex.has_value()) {
+            writer.writeFile(path, *res->cex);
             return true;
         }
     }

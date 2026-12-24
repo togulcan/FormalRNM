@@ -35,6 +35,92 @@ namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
 
+namespace {
+
+/// Calls `fn(child, childPrefix)` for every scope directly below `member` in the hierarchy: the
+/// instantiated blocks of a generate construct, or the instances of an (array of) instances.
+template<typename Fn>
+void forEachChildScope(const ast::Symbol& member, const std::string& prefix, const Fn& fn) {
+    switch (member.kind) {
+        case ast::SymbolKind::GenerateBlock: {
+            const auto& gen = member.as<ast::GenerateBlockSymbol>();
+            if (!gen.isUninstantiated)
+                fn(static_cast<const ast::Scope&>(gen), prefix + gen.getExternalName() + ".");
+            return;
+        }
+        case ast::SymbolKind::GenerateBlockArray: {
+            const auto& arr = member.as<ast::GenerateBlockArraySymbol>();
+            for (size_t i = 0; i < arr.entries.size(); ++i) {
+                const auto* entry = arr.entries[i];
+                if (!entry || entry->isUninstantiated)
+                    continue;
+                const auto* index = entry->getArrayIndex();
+                const std::string idx =
+                    index ? index->toString(slang::LiteralBase::Decimal, /*includeBase=*/false)
+                          : std::to_string(i);
+                fn(static_cast<const ast::Scope&>(*entry),
+                   prefix + arr.getExternalName() + "[" + idx + "].");
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+/// Calls `fn(element, name)` for `member` itself, or for every element if it is an array of
+/// instances (`filter bank[3:0](...)`, also with several dimensions).
+template<typename Fn>
+void forEachInstance(const ast::Symbol& member, const std::string& name, const Fn& fn) {
+    if (const auto* arr = member.as_if<ast::InstanceArraySymbol>()) {
+        for (size_t i = 0; i < arr->elements.size(); ++i) {
+            const int64_t idx = int64_t{arr->range.lower()} + static_cast<int64_t>(i);
+            forEachInstance(*arr->elements[i], name + "[" + std::to_string(idx) + "]", fn);
+        }
+        return;
+    }
+    fn(member, name);
+}
+
+/// Declarations without behaviour of their own. Everything that uses them refers to them.
+bool isInertMember(ast::SymbolKind kind) {
+    switch (kind) {
+        case ast::SymbolKind::TransparentMember:
+        case ast::SymbolKind::EmptyMember:
+        case ast::SymbolKind::ForwardingTypedef:
+        case ast::SymbolKind::TypeAlias:
+        case ast::SymbolKind::NetType:
+        case ast::SymbolKind::Parameter:
+        case ast::SymbolKind::TypeParameter:
+        case ast::SymbolKind::DefParam:
+        case ast::SymbolKind::Specparam:
+        case ast::SymbolKind::Port:
+        case ast::SymbolKind::MultiPort:
+        case ast::SymbolKind::InterfacePort:
+        case ast::SymbolKind::Modport:
+        case ast::SymbolKind::ExplicitImport:
+        case ast::SymbolKind::WildcardImport:
+        case ast::SymbolKind::Attribute:
+        case ast::SymbolKind::Genvar:
+        case ast::SymbolKind::StatementBlock: // reached through its procedural block
+        case ast::SymbolKind::Subroutine:
+        case ast::SymbolKind::MethodPrototype:
+        case ast::SymbolKind::LetDecl:
+        case ast::SymbolKind::Sequence:
+        case ast::SymbolKind::Property:
+        case ast::SymbolKind::Checker:
+        case ast::SymbolKind::Primitive:
+        case ast::SymbolKind::ClockingBlock:
+        case ast::SymbolKind::ClassType:
+        case ast::SymbolKind::GenericClassDef:
+        case ast::SymbolKind::ElabSystemTask: // evaluated by slang
+            return true;
+        default: return false;
+    }
+}
+
+} // namespace
+
 SymbolConverter::SymbolConverter(ConvertContext& ctx, ExprConverter& exprConverter,
                                  StmtConverter& stmtConverter) :
     AstConverterBase(ctx), exprConverter_(exprConverter), stmtConverter_(stmtConverter) {}
@@ -44,7 +130,7 @@ void SymbolConverter::collectHierarchy(const ast::InstanceSymbol& top) {
 }
 
 void SymbolConverter::convertHierarchy(const ast::InstanceSymbol& top) {
-    convertInstance(top);
+    convertScope(top.body, "");
 }
 
 void SymbolConverter::collectInstance(const ast::InstanceSymbol& inst, const std::string& prefix,
@@ -65,65 +151,75 @@ void SymbolConverter::collectInstance(const ast::InstanceSymbol& inst, const std
 void SymbolConverter::collectScope(const ast::Scope& scope, const std::string& prefix,
                                    const std::unordered_map<const ast::Symbol*, bool>& topPorts) {
     for (const auto& member : scope.members()) {
-        switch (member.kind) {
-            case ast::SymbolKind::Variable:
-            case ast::SymbolKind::Net: {
-                const auto& valSym = member.as<ast::ValueSymbol>();
-                auto leaves = TypeConverter::flattenLeaves(valSym.getType());
-                if (leaves.empty())
-                    continue;
-
-                bool isTopPort = topPorts.contains(&member);
-                std::string loc = ctx_.locString(member.location);
-                for (const auto& leaf : leaves) {
-                    std::string fullName = prefix + std::string(valSym.name) + leaf.suffix.str();
-                    ctx_.registerSignal(ConvertContext::EnvKey{&member, leaf.suffix},
-                                        {
-                                            .name = std::move(fullName),
-                                            .sort = leaf.sort,
-                                            .kind = ir::SignalKind::Input,
-                                            .location = loc,
-                                            .isTopPort = isTopPort,
-                                        });
-                }
-                break;
-            }
-
-            case ast::SymbolKind::Instance: {
-                const auto& child = member.as<ast::InstanceSymbol>();
-                collectChildInOutAliases(child);
-                std::string childPrefix = prefix + std::string(child.name) + ".";
-                collectInstance(child, childPrefix, /*isTop=*/false);
-                break;
-            }
-
-            case ast::SymbolKind::GenerateBlock: {
-                const auto& gen = member.as<ast::GenerateBlockSymbol>();
-                if (gen.isUninstantiated)
-                    break;
-                std::string genPrefix = prefix;
-                if (!gen.isUnnamed && !gen.name.empty())
-                    genPrefix += std::string(gen.name) + ".";
-                collectScope(gen, genPrefix, {});
-                break;
-            }
-
-            case ast::SymbolKind::GenerateBlockArray: {
-                const auto& arr = member.as<ast::GenerateBlockArraySymbol>();
-                for (size_t idx = 0; idx < arr.entries.size(); ++idx) {
-                    const auto* entry = arr.entries[idx];
-                    if (!entry || entry->isUninstantiated)
-                        continue;
-                    std::string elemPrefix =
-                        prefix + std::string(arr.name) + "[" + std::to_string(idx) + "].";
-                    collectScope(*entry, elemPrefix, {});
-                }
-                break;
-            }
-
-            default:
-                break;
+        try {
+            collectMember(member, prefix, topPorts.contains(&member));
+        } catch (const ConvertError& err) {
+            ctx_.rethrowWithLocation(err, member.location);
         }
+    }
+}
+
+void SymbolConverter::collectMember(const ast::Symbol& member, const std::string& prefix,
+                                    bool isTopPort) {
+    switch (member.kind) {
+        case ast::SymbolKind::Variable:
+        case ast::SymbolKind::Net: {
+            const auto& valSym = member.as<ast::ValueSymbol>();
+            const std::string loc = ctx_.locString(member.location);
+            for (const auto& leaf : TypeConverter::flattenLeaves(valSym.getType())) {
+                std::string fullName = prefix + std::string(valSym.name) + leaf.suffix.str();
+                ctx_.registerSignal(ConvertContext::EnvKey{&member, leaf.suffix},
+                                    {
+                                        .name = std::move(fullName),
+                                        .sort = leaf.sort,
+                                        .kind = ir::SignalKind::Input,
+                                        .location = loc,
+                                        .isTopPort = isTopPort,
+                                    });
+            }
+            return;
+        }
+
+        case ast::SymbolKind::Instance:
+        case ast::SymbolKind::InstanceArray:
+            forEachInstance(member, prefix + std::string(member.name),
+                            [&](const ast::Symbol& elem, const std::string& name) {
+                                if (const auto* child = elem.as_if<ast::InstanceSymbol>()) {
+                                    collectChildInOutAliases(*child);
+                                    collectInstance(*child, name + ".", /*isTop=*/false);
+                                } else if (elem.kind != ast::SymbolKind::PrimitiveInstance) {
+                                    throw ConvertError("unsupported kind of instance array");
+                                }
+                            });
+            return;
+
+        case ast::SymbolKind::GenerateBlock:
+        case ast::SymbolKind::GenerateBlockArray:
+            forEachChildScope(member, prefix,
+                              [&](const ast::Scope& scope, const std::string& childPrefix) {
+                                  collectScope(scope, childPrefix, {});
+                              });
+            return;
+
+        case ast::SymbolKind::ProceduralBlock:
+        case ast::SymbolKind::ContinuousAssign:
+        case ast::SymbolKind::PrimitiveInstance:
+            return; // converted once all signals are known
+
+        case ast::SymbolKind::SpecifyBlock:
+            ctx_.addWarning("specify block at " + ctx_.locString(member.location) +
+                            " is ignored (zero-delay cycle model)");
+            return;
+
+        default:
+            // Dropping an item that does something would silently change the design.
+            if (!isInertMember(member.kind)) {
+                throw ConvertError("unsupported module item (" +
+                                   std::string(slang::ast::toString(member.kind)) + ")" +
+                                   (member.name.empty() ? std::string{}
+                                                        : " '" + std::string(member.name) + "'"));
+            }
+            return;
     }
 }
 
@@ -154,118 +250,183 @@ void SymbolConverter::collectChildInOutAliases(const ast::InstanceSymbol& child)
     }
 }
 
-void SymbolConverter::convertInstance(const ast::InstanceSymbol& inst) {
-    convertScope(inst.body);
-}
-
-void SymbolConverter::convertScope(const ast::Scope& scope) {
+void SymbolConverter::convertScope(const ast::Scope& scope, const std::string& prefix) {
+    const ConvertContext::ScopeGuard guard(ctx_, scope, prefix);
+    auto forEachMember = [&](auto&& fn) {
+        for (const auto& member : scope.members()) {
+            try {
+                fn(member);
+            } catch (const ConvertError& err) {
+                ctx_.rethrowWithLocation(err, member.location);
+            }
+        }
+    };
     // Phase A: Continuous assigns and net initializers first so wire aliases (including
     // clock/reset pass-through buffers) are bound before procedural blocks and child instances.
-    for (const auto& member : scope.members()) {
-        switch (member.kind) {
-            case ast::SymbolKind::Variable: {
-                const auto& varSym = member.as<ast::VariableSymbol>();
-                if (varSym.flags.has(ast::VariableFlags::CompilerGenerated))
-                    break;
-                if (const auto* init = varSym.getInitializer()) {
-                    auto leaves = TypeConverter::flattenLeaves(varSym.getType());
-                    if (leaves.empty())
-                        break;
-                    ConvertContext::Env emptyEnv;
-                    auto vals = exprConverter_.convertAggregate(*init, emptyEnv);
-                    if (vals.size() != leaves.size()) {
-                        throw ConvertError("variable initializer shape mismatch: " +
-                                           std::string(varSym.name));
-                    }
-                    std::string loc = ctx_.locString(member.location);
-                    for (size_t i = 0; i < leaves.size(); ++i) {
-                        if (auto id = ctx_.findSignal(
-                                ConvertContext::EnvKey{&varSym, leaves[i].suffix})) {
-                            ctx_.bindExplicitInit(*id, vals[i].second, /*fromVarDecl=*/true, loc);
-                        }
-                    }
-                }
-                break;
-            }
-
-            case ast::SymbolKind::Net: {
-                const auto& netSym = member.as<ast::NetSymbol>();
-                std::string loc = ctx_.locString(member.location);
-                if (netSym.getDelay() != nullptr) {
-                    ctx_.addWarning("net declaration delay on '" + std::string(netSym.name) + "'" +
-                                    (loc.empty() ? std::string{} : (" at " + loc)) +
-                                    " is ignored (zero-delay cycle model)");
-                }
-                if (const auto* init = netSym.getInitializer()) {
-                    ConvertContext::Env emptyEnv;
-                    auto vals = exprConverter_.convertAggregate(*init, emptyEnv);
-                    recordContinuousDriver(&netSym, {}, netSym.getType(), vals, loc);
-                }
-                break;
-            }
-
-            case ast::SymbolKind::ContinuousAssign: {
-                const auto& ca = member.as<ast::ContinuousAssignSymbol>();
-                std::string loc = ctx_.locString(member.location);
-                if (ca.getDelay() != nullptr) {
-                    ctx_.addWarning("continuous assignment delay" +
-                                    (loc.empty() ? std::string{} : (" at " + loc)) +
-                                    " is ignored (zero-delay cycle model)");
-                }
-                convertContinuousAssign(ca.getAssignment(), loc);
-                break;
-            }
-
-            default:
-                break;
-        }
-    }
-
+    forEachMember([&](const ast::Symbol& member) { convertDeclaration(member); });
     // Phase B: Child instances, procedural blocks, and generate scopes.
-    for (const auto& member : scope.members()) {
-        switch (member.kind) {
-            case ast::SymbolKind::ProceduralBlock:
-                convertProceduralBlock(member.as<ast::ProceduralBlockSymbol>());
-                break;
+    forEachMember([&](const ast::Symbol& member) { convertBehavior(member, prefix); });
+}
 
-            case ast::SymbolKind::Instance: {
-                const auto& child = member.as<ast::InstanceSymbol>();
-                convertChildPortConnections(child);
-                convertInstance(child);
+void SymbolConverter::convertDeclaration(const ast::Symbol& member) {
+    switch (member.kind) {
+        case ast::SymbolKind::Variable: {
+            const auto& varSym = member.as<ast::VariableSymbol>();
+            if (varSym.flags.has(ast::VariableFlags::CompilerGenerated))
                 break;
-            }
-
-            case ast::SymbolKind::GenerateBlock: {
-                const auto& gen = member.as<ast::GenerateBlockSymbol>();
-                if (!gen.isUninstantiated)
-                    convertScope(gen);
-                break;
-            }
-
-            case ast::SymbolKind::GenerateBlockArray: {
-                const auto& arr = member.as<ast::GenerateBlockArraySymbol>();
-                for (const auto* entry : arr.entries) {
-                    if (entry && !entry->isUninstantiated)
-                        convertScope(*entry);
+            if (const auto* init = varSym.getInitializer()) {
+                auto leaves = TypeConverter::flattenLeaves(varSym.getType());
+                if (leaves.empty())
+                    break;
+                ConvertContext::Env emptyEnv;
+                auto vals = exprConverter_.convertAggregate(*init, emptyEnv);
+                if (vals.size() != leaves.size()) {
+                    throw ConvertError("variable initializer shape mismatch: " +
+                                       std::string(varSym.name));
                 }
-                break;
+                std::string loc = ctx_.locString(member.location);
+                for (size_t i = 0; i < leaves.size(); ++i) {
+                    if (auto id = ctx_.findSignal(
+                            ConvertContext::EnvKey{&varSym, leaves[i].suffix})) {
+                        ctx_.bindExplicitInit(*id, vals[i].second, /*fromVarDecl=*/true, loc);
+                    }
+                }
             }
-
-            default:
-                break;
+            break;
         }
+
+        case ast::SymbolKind::Net: {
+            const auto& netSym = member.as<ast::NetSymbol>();
+            std::string loc = ctx_.locString(member.location);
+            if (netSym.getDelay() != nullptr) {
+                ctx_.addWarning("net declaration delay on '" + std::string(netSym.name) + "'" +
+                                (loc.empty() ? std::string{} : (" at " + loc)) +
+                                " is ignored (zero-delay cycle model)");
+            }
+            if (const auto* init = netSym.getInitializer()) {
+                ConvertContext::Env emptyEnv;
+                auto vals = exprConverter_.convertAggregate(*init, emptyEnv);
+                recordContinuousDriver(&netSym, {}, netSym.getType(), vals, loc);
+            }
+            break;
+        }
+
+        case ast::SymbolKind::ContinuousAssign: {
+            const auto& ca = member.as<ast::ContinuousAssignSymbol>();
+            std::string loc = ctx_.locString(member.location);
+            if (ca.getDelay() != nullptr) {
+                ctx_.addWarning("continuous assignment delay" +
+                                (loc.empty() ? std::string{} : (" at " + loc)) +
+                                " is ignored (zero-delay cycle model)");
+            }
+            convertContinuousAssign(ca.getAssignment(), loc);
+            break;
+        }
+
+        default:
+            break;
     }
+}
+
+void SymbolConverter::convertBehavior(const ast::Symbol& member, const std::string& prefix) {
+    switch (member.kind) {
+        case ast::SymbolKind::ProceduralBlock:
+            convertProceduralBlock(member.as<ast::ProceduralBlockSymbol>());
+            break;
+
+        case ast::SymbolKind::PrimitiveInstance:
+        case ast::SymbolKind::Instance:
+        case ast::SymbolKind::InstanceArray:
+            forEachInstance(member, prefix + std::string(member.name),
+                            [&](const ast::Symbol& elem, const std::string& name) {
+                                if (const auto* gate = elem.as_if<ast::PrimitiveInstanceSymbol>()) {
+                                    convertGate(*gate);
+                                    return;
+                                }
+                                const auto& child = elem.as<ast::InstanceSymbol>();
+                                convertChildPortConnections(child);
+                                convertScope(child.body, name + ".");
+                            });
+            break;
+
+        case ast::SymbolKind::GenerateBlock:
+        case ast::SymbolKind::GenerateBlockArray:
+            forEachChildScope(member, prefix,
+                              [&](const ast::Scope& scope, const std::string& childPrefix) {
+                                  convertScope(scope, childPrefix);
+                              });
+            break;
+
+        default:
+            break;
+    }
+}
+
+void SymbolConverter::convertGate(const ast::PrimitiveInstanceSymbol& gate) {
+    const std::string kind(gate.primitiveType.name);
+    const std::string loc = ctx_.locString(gate.location);
+    const bool isAnd = kind == "and" || kind == "nand";
+    const bool isOr = kind == "or" || kind == "nor";
+    const bool isXor = kind == "xor" || kind == "xnor";
+    const bool isBuffer = kind == "buf" || kind == "not";
+    if (gate.primitiveType.primitiveKind == ast::PrimitiveSymbol::UserDefined ||
+        !(isAnd || isOr || isXor || isBuffer))
+        throw ConvertError("unsupported primitive '" + kind + "'");
+    if (gate.getDelay())
+        ctx_.addWarning("gate delay at " + loc + " is ignored (zero-delay cycle model)");
+
+    const auto ports = gate.getPortConnections();
+    if (ports.size() < 2)
+        throw ConvertError("primitive '" + kind + "' needs an output and an input");
+    ConvertContext::Env emptyEnv;
+    auto input = [&](size_t i) { return TypeConverter::toBool(exprConverter_.convert(*ports[i], emptyEnv)); };
+    auto drive = [&](size_t i, const ir::ExprPtr& val) {
+        const ast::Expression* target = ports[i];
+        if (const auto* assign = target->as_if<ast::AssignmentExpression>())
+            target = &assign->left();
+        const auto sort = TypeConverter::typeToSort(*target->type);
+        if (!sort)
+            throw ConvertError("unsupported output of primitive '" + kind + "'");
+        assignContinuousLhs(*target, TypeConverter::coerceSort(val, *sort), loc);
+    };
+
+    if (isBuffer) { // any number of outputs, then one input
+        const ir::ExprPtr in = input(ports.size() - 1);
+        for (size_t i = 0; i + 1 < ports.size(); ++i)
+            drive(i, kind == "not" ? ir::mkNot(in) : in);
+        return;
+    }
+    ir::ExprPtr acc = input(1);
+    for (size_t i = 2; i < ports.size(); ++i) {
+        const ir::ExprPtr in = input(i);
+        acc = isAnd  ? ir::mkAnd(acc, in)
+              : isOr ? ir::mkOr(acc, in)
+                     : ir::mkIte(acc, ir::mkNot(in), in);
+    }
+    const bool inverted = kind == "nand" || kind == "nor" || kind == "xnor";
+    drive(0, inverted ? ir::mkNot(acc) : acc);
 }
 
 void SymbolConverter::convertChildPortConnections(const ast::InstanceSymbol& child) {
     ConvertContext::Env emptyEnv;
     std::string instLoc = ctx_.locString(child.location);
     for (const auto* conn : child.getPortConnections()) {
-        if (!conn || conn->port.kind != ast::SymbolKind::Port)
+        // The members of an interface are signals of the interface instance itself.
+        if (!conn || conn->port.kind == ast::SymbolKind::InterfacePort)
             continue;
+        const std::string portName(conn->port.name);
+        if (conn->port.kind != ast::SymbolKind::Port)
+            throw ConvertError("port '" + portName + "' of '" + std::string(child.name) +
+                               "' joins several signals, which is not supported");
         const auto& port = conn->port.as<ast::PortSymbol>();
-        if (!port.internalSymbol || !ast::ValueSymbol::isKind(port.internalSymbol->kind))
+        if (port.isNullPort)
             continue;
+        if (!port.internalSymbol || !ast::ValueSymbol::isKind(port.internalSymbol->kind))
+            throw ConvertError("port '" + portName + "' of '" + std::string(child.name) +
+                               "' is connected to an expression inside the module, which is not "
+                               "supported");
+        if (port.direction == ast::ArgumentDirection::Ref)
+            throw ConvertError("ref port '" + portName + "' is not supported");
         auto leaves =
             TypeConverter::flattenLeaves(port.internalSymbol->as<ast::ValueSymbol>().getType());
         if (leaves.empty())
@@ -288,18 +449,13 @@ void SymbolConverter::convertChildPortConnections(const ast::InstanceSymbol& chi
         } else if (port.direction == ast::ArgumentDirection::Out) {
             ExprConverter::LeafValueList childVals;
             childVals.reserve(leaves.size());
-            bool allFound = true;
             for (const auto& leaf : leaves) {
                 auto childSigId =
                     ctx_.findSignal(ConvertContext::EnvKey{port.internalSymbol, leaf.suffix});
-                if (!childSigId) {
-                    allFound = false;
-                    break;
-                }
+                if (!childSigId)
+                    throw ConvertError("unknown signal of output port '" + portName + "'");
                 childVals.emplace_back(leaf.suffix, ts().ref(*childSigId));
             }
-            if (!allFound)
-                continue;
             // slang encodes output port bindings as AssignmentExpression(lhs = EmptyArg).
             if (const auto* assign = connExpr->as_if<ast::AssignmentExpression>()) {
                 assignContinuousAggregateLhs(assign->left(), childVals, instLoc);
@@ -364,17 +520,19 @@ void SymbolConverter::recordContinuousDriver(const ast::Symbol* rootSym,
 void SymbolConverter::assignContinuousLhs(const ast::Expression& lhs, const ir::ExprPtr& rhs,
                                           const std::string& loc) {
     ConvertContext::Env emptyEnv;
-    auto rp = exprConverter_.resolvePath(lhs, emptyEnv);
-    if (!rp.hasSlice) {
-        recordContinuousDriver(rp.root, rp.unpackedPath, *lhs.type, {{AggregatePath{}, rhs}}, loc);
-        return;
+    for (const auto& [expr, rp, value] : exprConverter_.splitTarget(lhs, rhs, emptyEnv)) {
+        if (!rp.hasSlice) {
+            recordContinuousDriver(rp.root, rp.unpackedPath, *expr->type,
+                                   {{AggregatePath{}, value}}, loc);
+            continue;
+        }
+        auto canon = ctx_.resolveInOutAlias(rp.root, rp.unpackedPath);
+        auto id = ctx_.findSignal(canon);
+        if (!id)
+            throw ConvertError("unknown LHS signal: " + std::string(canon.root->name) +
+                               canon.path.str());
+        ctx_.bindWireSliceDriver(*id, rp.hi, rp.lo, value, loc);
     }
-    auto canon = ctx_.resolveInOutAlias(rp.root, rp.unpackedPath);
-    auto id = ctx_.findSignal(canon);
-    if (!id)
-        throw ConvertError("unknown LHS signal: " + std::string(canon.root->name) +
-                           canon.path.str());
-    ctx_.bindWireSliceDriver(*id, rp.hi, rp.lo, rhs, loc);
 }
 
 void SymbolConverter::assignContinuousAggregateLhs(const ast::Expression& lhs,
@@ -616,6 +774,7 @@ void SymbolConverter::convertCombinationalBlock(const ast::Statement& body,
     ConvertContext::Env blockingEnv;
     ConvertContext::Env dummyNba;
     stmtConverter_.clearHeldSignals();
+    const StmtConverter::RegionGuard region(stmtConverter_, StmtConverter::Region::Combinational);
     stmtConverter_.convert(body, blockingEnv, dummyNba, ir::mkTrue(), /*isSequential=*/false);
     if (!dummyNba.empty()) {
         throw ConvertError(
@@ -786,6 +945,7 @@ void SymbolConverter::convertBranchUpdates(const ast::Statement& branch, const U
     const size_t numProps = ts().properties.size();
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
+    const StmtConverter::RegionGuard region(stmtConverter_, StmtConverter::Region::Clocked);
     stmtConverter_.convert(branch, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
     ctx_.truncateProperties(numProps);
     forEachModuleUpdate(blockingEnv, nbaEnv, bindFn);
@@ -794,6 +954,7 @@ void SymbolConverter::convertBranchUpdates(const ast::Statement& branch, const U
 void SymbolConverter::convertClockedBody(const ast::Statement& body, const std::string& loc) {
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
+    const StmtConverter::RegionGuard region(stmtConverter_, StmtConverter::Region::Clocked);
     stmtConverter_.convert(body, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/true);
     forEachModuleUpdate(blockingEnv, nbaEnv, [&](ir::SignalId id, const ir::ExprPtr& val) {
         ctx_.bindStateNext(id, val, loc);
@@ -850,6 +1011,7 @@ void SymbolConverter::convertEventBlock(const ast::Statement& body,
 void SymbolConverter::convertInitialBlock(const ast::Statement& body, const std::string& loc) {
     ConvertContext::Env blockingEnv;
     ConvertContext::Env nbaEnv;
+    const StmtConverter::RegionGuard region(stmtConverter_, StmtConverter::Region::Initial);
     stmtConverter_.convert(body, blockingEnv, nbaEnv, ir::mkTrue(), /*isSequential=*/false);
     if (!nbaEnv.empty())
         throw ConvertError("non-blocking assignment (<=) is not supported in initial blocks");

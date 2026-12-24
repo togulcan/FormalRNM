@@ -25,6 +25,7 @@ public:
     struct LeafSpec {
         AggregatePath suffix; ///< Empty for scalars; structured field/index steps for aggregates.
         ir::Sort sort;
+        bool fourState = false; ///< Holds X (rather than 0) until it is first assigned.
     };
 
     /// Converts a double into an exact, Z3-parseable decimal string (no scientific notation).

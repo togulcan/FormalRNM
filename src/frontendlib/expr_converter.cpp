@@ -24,7 +24,10 @@
 #include <slang/numeric/ConstantValue.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -38,6 +41,8 @@ namespace {
 constexpr size_t kMaxConstIteDistributeNodes = 128;
 constexpr size_t kMaxSymIteDistributeNodes = 16;
 constexpr size_t kMaxSpecializeBudget = 2048;
+/// Most elements that an index computed at run time may choose between.
+constexpr int64_t kMaxDynamicChoices = 1024;
 
 bool isPureConstReal(const ir::ExprPtr& e) {
     if (!e || !e->sort.isReal())
@@ -669,6 +674,15 @@ ir::ExprPtr ExprConverter::convertBinaryOp(ast::BinaryOperator op, const ir::Exp
 }
 
 ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertContext::Env& env) {
+    try {
+        return convertNode(expr, env);
+    } catch (const ConvertError& err) {
+        ctx_.rethrowWithLocation(err, expr.sourceRange.start());
+    }
+}
+
+ir::ExprPtr ExprConverter::convertNode(const ast::Expression& expr,
+                                       const ConvertContext::Env& env) {
     switch (expr.kind) {
         case ast::ExpressionKind::IntegerLiteral:
             return convertInteger(expr.as<ast::IntegerLiteral>().getValue(), expr);
@@ -729,6 +743,16 @@ ir::ExprPtr ExprConverter::convert(const ast::Expression& expr, const ConvertCon
                     lv && *lv == 0)
                     return ir::mkTrue();
             }
+            // The right operand of a short-circuit operator is evaluated only if it matters.
+            ir::ExprPtr path = ctx_.pathCond();
+            if (b.op == ast::BinaryOperator::LogicalAnd ||
+                b.op == ast::BinaryOperator::LogicalImplication)
+                path = ir::mkAnd(path, TypeConverter::toBool(l));
+            else if (b.op == ast::BinaryOperator::LogicalOr)
+                path = ir::mkAnd(path, ir::mkNot(TypeConverter::toBool(l)));
+            ConvertContext::PathScope pathScope(ctx_, std::move(path));
+            if (b.op == ast::BinaryOperator::Power)
+                return convertPower(b, l, *resSort, env);
             ir::ExprPtr r = convert(b.right(), env);
             return convertBinaryOp(b.op, l, r, *resSort);
         }
@@ -931,7 +955,7 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
                 return std::nullopt;
             auto idx = evalConstInt(sel.selector(), env);
             if (!idx)
-                throw ConvertError("non-constant element-select index is not supported");
+                return std::nullopt;
             const auto& baseCanon = sel.value().type->getCanonicalType();
             if (baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
                 const auto& arrTy = baseCanon.as<ast::FixedSizeUnpackedArrayType>();
@@ -966,12 +990,10 @@ std::optional<ExprConverter::ResolvedPath> ExprConverter::tryResolvePath(
             auto base = tryResolvePath(sel.value(), env);
             if (!base)
                 return std::nullopt;
+            if (!evalConstInt(sel.left(), env))
+                return std::nullopt;
             auto [hiIdx, loIdx] = evalRangeBounds(sel, env);
-            uint32_t elemW = 1;
-            const auto& baseCanon = sel.value().type->getCanonicalType();
-            if (baseCanon.kind == ast::SymbolKind::PackedArrayType)
-                elemW = static_cast<uint32_t>(
-                    baseCanon.as<ast::PackedArrayType>().elementType.getBitWidth());
+            uint32_t elemW = packedElementWidth(*sel.value().type);
             uint32_t baseLo = base->hasSlice ? base->lo : 0;
             base->hasSlice = true;
             base->lo = baseLo + loIdx * elemW;
@@ -987,7 +1009,51 @@ ExprConverter::ResolvedPath ExprConverter::resolvePath(const ast::Expression& ex
                                                        const ConvertContext::Env& env) {
     if (auto rp = tryResolvePath(expr, env))
         return *rp;
-    throw ConvertError("unsupported target path expression");
+    const std::string loc = ctx_.locString(expr.sourceRange.start());
+    throw ConvertError("unsupported assignment target" + (loc.empty() ? "" : " at " + loc) +
+                       ": expected a variable, member, constant select, or concatenation of these");
+}
+
+std::vector<ExprConverter::TargetPart> ExprConverter::splitTarget(const ast::Expression& lhs,
+                                                                  const ir::ExprPtr& rhs,
+                                                                  const ConvertContext::Env& env) {
+    if (lhs.kind != ast::ExpressionKind::Concatenation)
+        return {{&lhs, resolvePath(lhs, env), rhs}};
+
+    std::vector<const ast::Expression*> flat; // most significant first
+    auto flatten = [&](auto& self, const ast::Expression& e) -> void {
+        if (e.kind == ast::ExpressionKind::Concatenation) {
+            for (const auto* op : e.as<ast::ConcatenationExpression>().operands())
+                self(self, *op);
+        } else {
+            flat.push_back(&e);
+        }
+    };
+    flatten(flatten, lhs);
+
+    uint32_t lo = static_cast<uint32_t>(lhs.type->getBitWidth());
+    const ir::ExprPtr value = TypeConverter::coerceSort(rhs, ir::Sort::bv(lo));
+    std::vector<TargetPart> parts;
+    parts.reserve(flat.size());
+    for (const auto* e : flat) {
+        const uint32_t width = static_cast<uint32_t>(e->type->getBitWidth());
+        lo -= width;
+        TargetPart part{e, resolvePath(*e, env), ir::mkExtract(value, lo + width - 1, lo)};
+        for (const auto& other : parts) {
+            const auto& p = part.path;
+            const auto& q = other.path;
+            if (p.root == q.root && p.unpackedPath == q.unpackedPath &&
+                (!p.hasSlice || !q.hasSlice || (p.lo <= q.hi && q.lo <= p.hi))) {
+                const std::string loc = ctx_.locString(lhs.sourceRange.start());
+                throw ConvertError("concatenation target" + (loc.empty() ? "" : " at " + loc) +
+                                   " assigns '" + std::string(p.root->name) +
+                                   p.unpackedPath.str() +
+                                   "' more than once; the result depends on evaluation order");
+            }
+        }
+        parts.push_back(std::move(part));
+    }
+    return parts;
 }
 
 ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expression& expr,
@@ -1013,8 +1079,12 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                 cond = ir::mkAnd(cond, TypeConverter::toBool(convert(*item.expr, env)));
             if (auto cv = TypeConverter::tryEvalConstInt(cond))
                 return convertAggregate(*cv != 0 ? c.left() : c.right(), env);
-            auto tVals = convertAggregate(c.left(), env);
-            auto fVals = convertAggregate(c.right(), env);
+            auto branch = [&](const ast::Expression& e, const ir::ExprPtr& taken) {
+                ConvertContext::PathScope pathScope(ctx_, ir::mkAnd(ctx_.pathCond(), taken));
+                return convertAggregate(e, env);
+            };
+            auto tVals = branch(c.left(), cond);
+            auto fVals = branch(c.right(), ir::mkNot(cond));
             if (tVals.size() != fVals.size() || tVals.size() != leaves.size())
                 throw ConvertError("mismatched aggregate branch shapes in conditional expression");
             LeafValueList out;
@@ -1113,7 +1183,7 @@ ExprConverter::LeafValueList ExprConverter::convertAggregate(const ast::Expressi
                 const auto& sel = expr.as<ast::ElementSelectExpression>();
                 auto idx = evalConstInt(sel.selector(), env);
                 if (!idx)
-                    throw ConvertError("non-constant unpacked array index");
+                    return convertDynamicElement(sel, env);
                 const auto& selBaseCanon = sel.value().type->getCanonicalType();
                 if (selBaseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
                     const auto& arrTy = selBaseCanon.as<ast::FixedSizeUnpackedArrayType>();
@@ -1191,8 +1261,12 @@ ir::ExprPtr ExprConverter::convertConditionalOp(const ast::ConditionalExpression
         cond = ir::mkAnd(cond, TypeConverter::toBool(convert(*item.expr, env)));
     if (auto cv = TypeConverter::tryEvalConstInt(cond))
         return TypeConverter::coerceSort(convert(*cv != 0 ? c.left() : c.right(), env), *resSort);
-    ir::ExprPtr tVal = TypeConverter::coerceSort(convert(c.left(), env), *resSort);
-    ir::ExprPtr fVal = TypeConverter::coerceSort(convert(c.right(), env), *resSort);
+    auto branch = [&](const ast::Expression& e, const ir::ExprPtr& taken) {
+        ConvertContext::PathScope pathScope(ctx_, ir::mkAnd(ctx_.pathCond(), taken));
+        return TypeConverter::coerceSort(convert(e, env), *resSort);
+    };
+    ir::ExprPtr tVal = branch(c.left(), cond);
+    ir::ExprPtr fVal = branch(c.right(), ir::mkNot(cond));
     return ir::mkIte(cond, tVal, fVal);
 }
 
@@ -1226,8 +1300,12 @@ ir::ExprPtr ExprConverter::convertReplication(const ast::ReplicationExpression& 
 ir::ExprPtr ExprConverter::convertElementSelect(const ast::ElementSelectExpression& sel,
                                                 const ConvertContext::Env& env) {
     auto idx = evalConstInt(sel.selector(), env);
-    if (!idx)
-        throw ConvertError("dynamic bit-select index is not supported yet");
+    if (!idx) {
+        auto vals = convertDynamicElement(sel, env);
+        if (vals.size() != 1 || !vals[0].first.empty())
+            throw ConvertError("array element used as a scalar is an aggregate");
+        return vals[0].second;
+    }
 
     const auto& baseCanon = sel.value().type->getCanonicalType();
     if (baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType) {
@@ -1265,15 +1343,274 @@ ir::ExprPtr ExprConverter::convertElementSelect(const ast::ElementSelectExpressi
     return extracted;
 }
 
+uint32_t ExprConverter::packedElementWidth(const ast::Type& type) {
+    const auto& canon = type.getCanonicalType();
+    if (canon.kind == ast::SymbolKind::PackedArrayType)
+        return static_cast<uint32_t>(canon.as<ast::PackedArrayType>().elementType.getBitWidth());
+    return 1;
+}
+
+ExprConverter::IndexChoices ExprConverter::indexChoices(const ir::ExprPtr& index, int64_t first,
+                                                        int64_t last) const {
+    if (!index->sort.isBV())
+        throw ConvertError("array index must be integral");
+    const uint32_t w = index->sort.width;
+    const bool isSigned = index->sort.isSigned;
+    const int64_t kMax = std::numeric_limits<int64_t>::max();
+    const int64_t maxVal = w >= 63 ? kMax : (int64_t{1} << (isSigned ? w - 1 : w)) - 1;
+    const int64_t minVal = !isSigned ? 0 : w > 63 ? -kMax : -(int64_t{1} << (w - 1));
+
+    IndexChoices out;
+    out.exhaustive = first <= minVal && maxVal <= last;
+    const int64_t lo = std::max(first, minVal);
+    const int64_t hi = std::min(last, maxVal);
+    if (hi >= lo && hi - lo >= kMaxDynamicChoices) {
+        throw ConvertError("an index that is not constant may select at most " +
+                           std::to_string(kMaxDynamicChoices) + " elements");
+    }
+    for (int64_t v = lo; v <= hi; ++v) {
+        ir::ExprPtr c;
+        if (w > 64) {
+            // `mkBV` takes 64 bits: spell out the sign extension of a negative index.
+            std::vector<bool> bits(w, v < 0);
+            for (uint32_t b = 0; b < 64; ++b)
+                bits[b] = ((static_cast<uint64_t>(v) >> b) & 1) != 0;
+            c = ir::mkBV(std::move(bits), isSigned);
+        } else {
+            c = ir::mkBV(static_cast<uint64_t>(v), w, isSigned);
+        }
+        out.values.emplace_back(ir::mkExpr(ir::Op::Eq, ir::Sort::boolean(), {index, c}),
+                                static_cast<int32_t>(v));
+    }
+    return out;
+}
+
+ir::ExprPtr ExprConverter::outOfRangeRead(const ir::Sort& sort, const ast::Expression& expr) {
+    const std::string loc = ctx_.locString(expr.sourceRange.start());
+    return ctx_.prunableUnknown("out_of_range", sort, loc,
+                                "index" + (loc.empty() ? "" : " at " + loc) +
+                                    " can be out of range; the value read is then arbitrary");
+}
+
+ExprConverter::LeafValueList ExprConverter::convertDynamicElement(
+    const ast::ElementSelectExpression& sel, const ConvertContext::Env& env) {
+    const auto& baseTy = *sel.value().type;
+    const auto& baseCanon = baseTy.getCanonicalType();
+    const bool unpacked = baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType;
+    if (!unpacked && !baseCanon.isIntegral())
+        throw ConvertError("an index that is not constant is supported only for packed and "
+                           "fixed-size unpacked arrays");
+
+    const ir::ExprPtr index = convert(sel.selector(), env);
+    const auto range = unpacked ? baseCanon.as<ast::FixedSizeUnpackedArrayType>().range
+                                : baseTy.getFixedRange();
+    const auto choices = indexChoices(index, range.lower(), range.upper());
+
+    const auto leaves = TypeConverter::flattenLeaves(*sel.type);
+    // Leaf values of each element, in the order of `choices.values`.
+    std::vector<std::vector<ir::ExprPtr>> elems;
+    elems.reserve(choices.values.size());
+    if (unpacked) {
+        std::unordered_map<int32_t, std::vector<ir::ExprPtr>> byIndex;
+        for (auto& [suffix, val] : convertAggregate(sel.value(), env))
+            byIndex[suffix.steps.front().index].push_back(std::move(val));
+        for (const auto& [_, i] : choices.values)
+            elems.push_back(byIndex.at(i));
+    } else {
+        const ir::ExprPtr base = convert(sel.value(), env);
+        const uint32_t w = static_cast<uint32_t>(sel.type->getBitWidth());
+        for (const auto& [_, i] : choices.values) {
+            const uint32_t lo = static_cast<uint32_t>(range.translateIndex(i)) * w;
+            elems.push_back({ir::mkExtract(base, lo + w - 1, lo)});
+        }
+    }
+
+    LeafValueList out;
+    out.reserve(leaves.size());
+    for (size_t k = 0; k < leaves.size(); ++k) {
+        ir::ExprPtr acc = choices.exhaustive ? nullptr : outOfRangeRead(leaves[k].sort, sel);
+        for (size_t i = choices.values.size(); i-- > 0;) {
+            ir::ExprPtr v = TypeConverter::coerceSort(elems[i].at(k), leaves[k].sort);
+            acc = acc ? ir::mkIte(choices.values[i].first, v, acc) : v;
+        }
+        out.emplace_back(leaves[k].suffix, std::move(acc));
+    }
+    return out;
+}
+
+ExprConverter::SliceChoices ExprConverter::sliceChoices(const ast::RangeSelectExpression& sel,
+                                                        const ConvertContext::Env& env) {
+    const auto count = evalConstInt(sel.right(), env);
+    if (sel.getSelectionKind() == ast::RangeSelectionKind::Simple || !count || *count <= 0 ||
+        !sel.value().type->isIntegral())
+        throw ConvertError("non-constant range-select bounds are not supported");
+
+    const auto range = sel.value().type->getFixedRange();
+    const int64_t size = range.width();
+    const int64_t elemW = packedElementWidth(*sel.value().type);
+    const bool up = sel.getSelectionKind() == ast::RangeSelectionKind::IndexedUp;
+    // Every base index for which at least one selected element exists.
+    const int64_t first = up ? range.lower() - (*count - 1) : range.lower();
+    const int64_t last = up ? range.upper() : range.upper() + (*count - 1);
+    const auto choices = indexChoices(convert(sel.left(), env), first, last);
+
+    SliceChoices out;
+    out.exhaustive = choices.exhaustive;
+    for (const auto& [cond, base] : choices.values) {
+        const int64_t a = range.translateIndex(base);
+        const int64_t b = range.translateIndex(
+            static_cast<int32_t>(up ? base + (*count - 1) : base - (*count - 1)));
+        const int64_t lo = std::min(a, b);
+        const int64_t hi = std::max(a, b);
+        const int64_t clippedLo = std::max<int64_t>(lo, 0);
+        const int64_t clippedHi = std::min(hi, size - 1);
+        out.slices.push_back({cond, static_cast<uint32_t>((clippedHi + 1) * elemW - 1),
+                              static_cast<uint32_t>(clippedLo * elemW),
+                              static_cast<uint32_t>((clippedLo - lo) * elemW)});
+    }
+    return out;
+}
+
+std::vector<ExprConverter::DynamicTarget> ExprConverter::dynamicTargets(
+    const ast::Expression& expr, const ConvertContext::Env& env) {
+    if (auto rp = tryResolvePath(expr, env))
+        return {{ir::mkTrue(), *rp, 0}};
+
+    std::vector<DynamicTarget> out;
+    auto add = [&](DynamicTarget target) {
+        if (out.size() >= static_cast<size_t>(kMaxDynamicChoices))
+            throw ConvertError("assignment target selects among too many elements");
+        out.push_back(std::move(target));
+    };
+    // Narrows a target to bits [lo +: width] of its current slice.
+    auto narrow = [](DynamicTarget t, uint32_t lo, uint32_t width) {
+        const uint32_t baseLo = t.path.hasSlice ? t.path.lo : 0;
+        t.path.hasSlice = true;
+        t.path.lo = baseLo + lo;
+        t.path.hi = t.path.lo + width - 1;
+        return t;
+    };
+
+    switch (expr.kind) {
+        case ast::ExpressionKind::MemberAccess: {
+            const auto& mem = expr.as<ast::MemberAccessExpression>();
+            const bool packed =
+                mem.value().type->getCanonicalType().kind == ast::SymbolKind::PackedStructType;
+            for (auto& base : dynamicTargets(mem.value(), env)) {
+                if (packed) {
+                    const auto& field = mem.member.as<ast::FieldSymbol>();
+                    add(narrow(base, static_cast<uint32_t>(field.bitOffset),
+                               static_cast<uint32_t>(field.getType().getBitWidth())));
+                } else {
+                    base.path.unpackedPath.pushField(std::string(mem.member.name));
+                    add(std::move(base));
+                }
+            }
+            return out;
+        }
+        case ast::ExpressionKind::ElementSelect: {
+            const auto& sel = expr.as<ast::ElementSelectExpression>();
+            const auto& baseCanon = sel.value().type->getCanonicalType();
+            const bool unpacked = baseCanon.kind == ast::SymbolKind::FixedSizeUnpackedArrayType;
+            if (!unpacked && !baseCanon.isIntegral())
+                break;
+            const auto range = unpacked ? baseCanon.as<ast::FixedSizeUnpackedArrayType>().range
+                                        : sel.value().type->getFixedRange();
+            const uint32_t w = unpacked ? 0 : static_cast<uint32_t>(sel.type->getBitWidth());
+            const auto choices =
+                indexChoices(convert(sel.selector(), env), range.lower(), range.upper());
+            for (const auto& base : dynamicTargets(sel.value(), env)) {
+                for (const auto& [cond, i] : choices.values) {
+                    DynamicTarget t = base;
+                    if (unpacked)
+                        t.path.unpackedPath.pushIndex(i);
+                    else
+                        t = narrow(t, static_cast<uint32_t>(range.translateIndex(i)) * w, w);
+                    t.cond = ir::mkAnd(base.cond, cond);
+                    add(std::move(t));
+                }
+            }
+            return out;
+        }
+        case ast::ExpressionKind::RangeSelect: {
+            const auto& sel = expr.as<ast::RangeSelectExpression>();
+            const auto bases = dynamicTargets(sel.value(), env);
+            SliceChoices choices;
+            if (evalConstInt(sel.left(), env)) {
+                const auto [hi, lo] = evalRangeBounds(sel, env);
+                const uint32_t w = packedElementWidth(*sel.value().type);
+                choices.slices.push_back({ir::mkTrue(), (hi + 1) * w - 1, lo * w, 0});
+            } else {
+                choices = sliceChoices(sel, env);
+            }
+            for (const auto& base : bases) {
+                for (const auto& c : choices.slices) {
+                    DynamicTarget t = narrow(base, c.lo, c.hi - c.lo + 1);
+                    t.cond = ir::mkAnd(base.cond, c.cond);
+                    t.skip = c.skip;
+                    add(std::move(t));
+                }
+            }
+            return out;
+        }
+        default: break;
+    }
+    resolvePath(expr, env); // reports why this is not a supported target
+    return out;
+}
+
+ir::ExprPtr ExprConverter::convertPower(const ast::BinaryExpression& b, const ir::ExprPtr& base,
+                                        const ir::Sort& resultSort,
+                                        const ConvertContext::Env& env) {
+    constexpr int64_t kMaxExponent = 64;
+    ast::EvalContext evalCtx(ctx_.topInstance());
+    if (auto cv = b.eval(evalCtx); cv.isReal() || (cv.isInteger() && !cv.hasUnknown()))
+        return TypeConverter::coerceSort(TypeConverter::constantToIr(cv), resultSort);
+
+    std::optional<int64_t> n;
+    if (auto e = b.right().eval(evalCtx); e.isReal()) {
+        const double d = e.real();
+        if (d == std::floor(d) && std::abs(d) <= static_cast<double>(kMaxExponent))
+            n = static_cast<int64_t>(d);
+    } else if (e.isInteger()) {
+        n = e.integer().as<int64_t>();
+    } else if (b.right().type->isIntegral()) {
+        n = evalConstInt(b.right(), env); // e.g. the variable of an unrolled loop
+    }
+    if (!n || *n < 0 || *n > kMaxExponent)
+        throw ConvertError("'**' requires a constant integer exponent between 0 and " +
+                           std::to_string(kMaxExponent));
+    const ir::ExprPtr x = TypeConverter::coerceSort(base, resultSort);
+    ir::ExprPtr acc = resultSort.isReal()
+                          ? ir::mkReal("1.0")
+                          : ir::mkBV(1, resultSort.width, resultSort.isSigned);
+    for (int64_t i = 0; i < *n; ++i)
+        acc = i == 0 ? x : convertBinaryOp(ast::BinaryOperator::Multiply, acc, x, resultSort);
+    return acc;
+}
+
 ir::ExprPtr ExprConverter::convertRangeSelect(const ast::RangeSelectExpression& sel,
                                               const ConvertContext::Env& env) {
     ir::ExprPtr val = convert(sel.value(), env);
+    if (sel.getSelectionKind() != ast::RangeSelectionKind::Simple && !evalConstInt(sel.left(), env)) {
+        const auto choices = sliceChoices(sel, env);
+        const uint32_t width = static_cast<uint32_t>(sel.type->getBitWidth());
+        // A slice that is partly out of range reads as arbitrary, like its missing bits.
+        auto isWhole = [&](const SliceChoice& c) { return c.hi - c.lo + 1 == width; };
+        ir::ExprPtr acc;
+        if (!choices.exhaustive ||
+            !std::all_of(choices.slices.begin(), choices.slices.end(), isWhole))
+            acc = outOfRangeRead(ir::Sort::bv(width), sel);
+        for (const auto& c : choices.slices) {
+            if (!isWhole(c))
+                continue;
+            ir::ExprPtr v = ir::mkExtract(val, c.hi, c.lo);
+            acc = acc ? ir::mkIte(c.cond, v, acc) : v;
+        }
+        return acc;
+    }
     auto [hiIdx, loIdx] = evalRangeBounds(sel, env);
-    uint32_t elemW = 1;
-    const auto& baseCanon = sel.value().type->getCanonicalType();
-    if (baseCanon.kind == ast::SymbolKind::PackedArrayType)
-        elemW =
-            static_cast<uint32_t>(baseCanon.as<ast::PackedArrayType>().elementType.getBitWidth());
+    const uint32_t elemW = packedElementWidth(*sel.value().type);
     uint32_t lo = loIdx * elemW;
     uint32_t hi = (hiIdx + 1) * elemW - 1;
     return ir::mkExtract(val, hi, lo);
@@ -1352,6 +1689,41 @@ ir::ExprPtr ExprConverter::convertSystemCall(const ast::CallExpression& call,
                                              const ConvertContext::Env& env) {
     auto name = call.getSubroutineName();
     auto args = call.arguments();
+
+    // Any system function of constants, such as `$clog2(N)` or `$bits(x)`.
+    // ($itor and $rtoi are exact here, unlike the evaluator, which uses doubles.)
+    static const std::unordered_set<std::string_view> kNotFolded{
+        "$past", "$rose", "$fell", "$stable", "$changed", "$itor", "$rtoi"};
+    if (!kNotFolded.contains(name) && TypeConverter::typeToSort(*call.type)) {
+        ast::EvalContext evalCtx(ctx_.topInstance());
+        if (auto cv = call.eval(evalCtx); cv.isReal() || (cv.isInteger() && !cv.hasUnknown())) {
+            return TypeConverter::coerceSort(TypeConverter::constantToIr(cv),
+                                             *TypeConverter::typeToSort(*call.type));
+        }
+    }
+
+    if ((name == "$countones" || name == "$onehot" || name == "$onehot0") && args.size() == 1) {
+        ir::ExprPtr a = convert(*args[0], env);
+        if (!a->sort.isBV())
+            throw ConvertError(std::string(name) + " requires a bit-vector operand");
+        const uint32_t w = a->sort.width;
+        const ir::Sort intSort = ir::Sort::bv(32, true);
+        std::vector<ir::ExprPtr> sums;
+        for (uint32_t i = 0; i < w; ++i)
+            sums.push_back(TypeConverter::coerceSort(ir::mkExtract(a, i, i), intSort));
+        while (sums.size() > 1) { // balanced, so that wide vectors do not nest deeply
+            std::vector<ir::ExprPtr> next;
+            for (size_t i = 0; i + 1 < sums.size(); i += 2)
+                next.push_back(ir::mkExpr(ir::Op::Add, intSort, {sums[i], sums[i + 1]}));
+            if (sums.size() % 2 == 1)
+                next.push_back(sums.back());
+            sums = std::move(next);
+        }
+        if (name == "$countones")
+            return sums[0];
+        return ir::mkExpr(name == "$onehot" ? ir::Op::Eq : ir::Op::Le, ir::Sort::boolean(),
+                          {sums[0], ir::mkBV(1, 32, /*isSigned=*/true)});
+    }
 
     if (name == "$itor") {
         if (args.size() != 1)
@@ -1495,7 +1867,7 @@ ExprConverter::LeafValueList ExprConverter::convertUserFunctionCall(
         argVals.push_back(convertAggregate(*arg, env));
     }
 
-    return stmtConverter_->convertFunctionCall(*sub, argVals);
+    return stmtConverter_->convertFunctionCall(*sub, argVals, env);
 }
 
 } // namespace formalrnm::frontend

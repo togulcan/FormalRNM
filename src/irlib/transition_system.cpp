@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "transition_system.hpp"
 
+#include <stdexcept>
 #include <utility>
 
 namespace formalrnm::ir {
@@ -33,6 +34,17 @@ std::vector<const Property*> TransitionSystem::checkables() const {
         if (p.kind == Property::Kind::Assert || p.kind == Property::Kind::Cover)
             out.push_back(&p);
     }
+    return out;
+}
+
+std::vector<const Property*> TransitionSystem::selectCheckables(
+    const std::optional<std::string>& name) const {
+    auto all = checkables();
+    if (!name)
+        return all;
+    auto out = selectByPropertyName(all, *name, [](const Property* p) { return p->name; });
+    if (out.empty())
+        throw std::runtime_error("property not found: '" + *name + "'");
     return out;
 }
 

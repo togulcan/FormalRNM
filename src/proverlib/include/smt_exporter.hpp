@@ -37,6 +37,7 @@ struct SmtExportOptions {
     SmtFormat format = SmtFormat::Smt2;
     uint32_t depth = 10;                 ///< Unrolling depth for `SmtFormat::Smt2` (must be >= 1).
     std::optional<std::string> property; ///< Export only the named assert/cover property.
+    const ir::Property* target = nullptr; ///< Export exactly this property; overrides `property`.
     bool enableCoi = true;               ///< Prune signals outside COI before exporting.
     bool includeAssumes = true;          ///< Include `Assume` constraints.
     bool includeCheckSat = true;         ///< Emit `(check-sat)` / `(exit)` for `Smt2` and `Chc`.

@@ -48,7 +48,10 @@ int CliRunner::runCheck(const JobConfig& job) {
             out_ << "Wrote counterexample VCD to " << *job.vcdPath << '\n';
     }
 
-    return report.allPassed() ? 0 : 1;
+    // Scripts and CI jobs look only at the exit code, so a run that established nothing must not
+    // look like a success: no property to check, or assumptions that exclude every behaviour.
+    const bool meaningful = !report.results.empty() && report.assumptionsConsistent;
+    return meaningful && report.allPassed() ? 0 : 1;
 }
 
 int CliRunner::runExport(const CliCommand& cmd) {

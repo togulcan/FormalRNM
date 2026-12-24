@@ -49,6 +49,7 @@
 #include <unordered_map>
 #include <utility>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -870,6 +871,8 @@ public:
     /// success or a diagnostic message on mismatch.
     std::string validate(const Counterexample& cex, const Property& targetProp,
                          TraceKind kind) const {
+        if (cex.hasUnknownSignals)
+            return "trace has unknown values and cannot be replayed";
         if (cex.cycles.size() != cex.failCycle + 1)
             return "trace length mismatch: expected " + std::to_string(cex.failCycle + 1) +
                    ", got " + std::to_string(cex.cycles.size());
@@ -1293,7 +1296,7 @@ TEST_CASE("Verification audit: Spacer verdicts against deep BMC, k-Induction, an
         }
     }
 
-    size_t proven = 0, deepTraces = 0, traces = 0;
+    size_t proven = 0, deepTraces = 0, traces = 0, incomplete = 0;
     for (size_t d = 0; d < designs.size(); ++d) {
         if (runs[d].error)
             std::rethrow_exception(runs[d].error);
@@ -1319,7 +1322,22 @@ TEST_CASE("Verification audit: Spacer verdicts against deep BMC, k-Induction, an
                 REQUIRE(r.cex.has_value());
                 const auto kind = r.isCover() ? TraceValidator::TraceKind::CoverHit
                                               : TraceValidator::TraceKind::AssertFail;
-                CHECK(validator.validate(*r.cex, *prop, kind) == "");
+                if (r.cex->hasUnknownSignals) {
+                    // Filling in signals outside the cone of influence ran out of time, which
+                    // must be announced. Replay a complete trace of the same property instead.
+                    CHECK_FALSE(r.cex->warning.empty());
+                    const auto full = check(run.ts, {.depth = r.cex->failCycle + 1,
+                                                     .property = r.name,
+                                                     .enableCoi = false,
+                                                     .checkVacuity = false});
+                    REQUIRE(full.results.size() == 1);
+                    CHECK(full.results[0].status == r.status);
+                    REQUIRE(full.results[0].cex.has_value());
+                    CHECK(validator.validate(*full.results[0].cex, *prop, kind) == "");
+                    ++incomplete;
+                } else {
+                    CHECK(validator.validate(*r.cex, *prop, kind) == "");
+                }
                 ++traces;
                 if (r.cex->failCycle >= 4)
                     ++deepTraces;
@@ -1330,7 +1348,7 @@ TEST_CASE("Verification audit: Spacer verdicts against deep BMC, k-Induction, an
     CHECK(traces >= 60);
     CHECK(deepTraces >= 3);
     std::cout << "[SPACER AUDIT SUMMARY] proven=" << proven << " traces=" << traces
-              << " beyond_bmc_depth=" << deepTraces << "\n";
+              << " incomplete=" << incomplete << " beyond_bmc_depth=" << deepTraces << "\n";
 }
 
 TEST_CASE("Verification audit: global assumption consistency and vacuity sweep across all designs",
@@ -1704,6 +1722,95 @@ TEST_CASE("Verification audit: differential oracle testing of domain bridges, BV
                 CHECK(cRes->status == CheckStatus::Unreachable);
             }
         }
+    }
+
+    // --- 3b. The same for `disable iff`, with a random disable waveform `r` ---
+    // An attempt is discarded if `r` is high in any cycle from its start to its end, whereas
+    // `$rose` and `$past` keep sampling while `r` is high (IEEE 1800 §16.9.3, §16.12).
+    {
+        std::mt19937 rng(0xD15AB1Eu);
+        constexpr int kCycles = 8;
+        size_t failuresUsingDisabledHistory = 0;
+
+        for (int trial = 0; trial < 20; ++trial) {
+            std::vector<bool> a(kCycles), b(kCycles), r(kCycles);
+            for (int t = 0; t < kCycles; ++t) {
+                a[t] = (rng() % 2) == 0;
+                b[t] = (rng() % 2) == 0;
+                r[t] = (rng() % 5) < 2;
+            }
+            auto rose = [&](int t) { return !a[t - 1] && a[t]; };
+            auto firstFail = [&](int from, auto&& fails) {
+                std::optional<uint32_t> out;
+                for (int t = from; t < kCycles && !out; ++t) {
+                    if (fails(t))
+                        out = static_cast<uint32_t>(t);
+                }
+                return out;
+            };
+            const std::vector<std::tuple<std::string, std::string, std::optional<uint32_t>>> props =
+                {
+                    {"d_rose", "$rose(a) |-> b",
+                     firstFail(1, [&](int t) { return !r[t] && rose(t) && !b[t]; })},
+                    {"d_past2", "a == $past(a, 2)",
+                     firstFail(2, [&](int t) { return !r[t] && a[t] != a[t - 2]; })},
+                    {"d_next", "a |=> b",
+                     firstFail(1, [&](int t) { return !r[t - 1] && !r[t] && a[t - 1] && !b[t]; })},
+                    {"d_rose_next", "$rose(a) |=> b",
+                     firstFail(2, [&](int t) { return !r[t - 1] && !r[t] && rose(t - 1) && !b[t]; })},
+                    {"d_fixed2", "a |-> ##2 b", firstFail(2, [&](int t) {
+                         return !r[t - 2] && !r[t - 1] && !r[t] && a[t - 2] && !b[t];
+                     })},
+                    {"d_win12", "a |-> ##[1:2] b", firstFail(2, [&](int t) {
+                         return !r[t - 2] && !r[t - 1] && !r[t] && a[t - 2] && !b[t - 1] && !b[t];
+                     })},
+                };
+
+            std::ostringstream sv;
+            sv << "module sva_disable_oracle (input logic clk);\n"
+               << "  logic [3:0] cyc;\n"
+               << "  initial cyc = 4'd0;\n"
+               << "  always_ff @(posedge clk) cyc <= cyc + 4'd1;\n"
+               << "  logic a, b, r;\n"
+               << "  always_comb begin\n"
+               << "    case (cyc)\n";
+            for (int t = 0; t < kCycles; ++t)
+                sv << "      4'd" << t << ": begin a = " << a[t] << "; b = " << b[t]
+                   << "; r = " << r[t] << "; end\n";
+            sv << "      default: begin a = 0; b = 0; r = 1; end\n"
+               << "    endcase\n"
+               << "  end\n";
+            for (const auto& [name, text, expected] : props) {
+                sv << "  " << name << ": assert property (@(posedge clk) disable iff (r) " << text
+                   << ");\n";
+            }
+            sv << "endmodule\n";
+            INFO(sv.str());
+
+            auto ts = compileInlineAudit(sv.str());
+            TraceValidator validator(ts);
+            for (bool coi : {true, false}) {
+                auto rep = check(ts, {.depth = kCycles, .enableCoi = coi, .checkVacuity = false});
+                REQUIRE(rep.results.size() == props.size());
+                for (size_t i = 0; i < props.size(); ++i) {
+                    const auto& [name, text, expected] = props[i];
+                    const auto& res = rep.results[i];
+                    INFO("Trial " << trial << " prop " << name << " coi " << coi);
+                    REQUIRE(res.name == name);
+                    CHECK(res.status == (expected ? CheckStatus::Fail : CheckStatus::Pass));
+                    if (!expected || !res.cex)
+                        continue;
+                    CHECK(res.cex->failCycle == *expected);
+                    CHECK(validator.validate(*res.cex, *findPropertyByName(ts, name),
+                                             TraceValidator::TraceKind::AssertFail)
+                              .empty());
+                    if (name == "d_rose" && r[*expected - 1])
+                        ++failuresUsingDisabledHistory;
+                }
+            }
+        }
+        // The reset-exit case must really occur in the random waveforms.
+        CHECK(failuresUsingDisabledHistory >= 2);
     }
 
     // --- 4. Targeted coverage of previously unexercised operators & aggregate paths ---

@@ -8,13 +8,14 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace slang::ast {
 class AssertionExpr;
 class BinaryAssertionExpr;
 class ConcurrentAssertionStatement;
 class ImmediateAssertionStatement;
-class SequenceConcatExpr;
+struct SequenceRepetition;
 } // namespace slang::ast
 
 namespace formalrnm::frontend {
@@ -31,13 +32,32 @@ public:
                           const ConvertContext::Env& env, const ir::ExprPtr& pathCond,
                           const std::string& label);
 
+    /// `pathCond` is the condition under which procedural code reaches the assertion; no attempt
+    /// starts in a cycle where it is false.
     void convertConcurrent(const slang::ast::ConcurrentAssertionStatement& ca,
-                           const std::string& label);
+                           const ir::ExprPtr& pathCond, const std::string& label);
 
 private:
-    void convertImplication(const slang::ast::BinaryAssertionExpr& bin,
+    /// One step of a flattened sequence: `##[dMin:dMax] expr`, where `expr` is boolean.
+    struct SequenceStep {
+        uint32_t dMin = 0;
+        uint32_t dMax = 0;
+        const slang::ast::AssertionExpr* expr = nullptr;
+    };
+
+    void convertSpec(const slang::ast::ConcurrentAssertionStatement& ca,
+                     const ir::ExprPtr& pathCond, const std::string& label);
+    /// True if `ae` spans several cycles once instances and parentheses are looked through.
+    bool isSequence(const slang::ast::AssertionExpr& ae);
+    /// Flattens nested sequences, instances and fixed repetitions of a consequent into steps.
+    void flattenSequence(const slang::ast::AssertionExpr& ae, uint32_t dMin, uint32_t dMax,
+                         std::vector<SequenceStep>& out);
+    /// Holds in every cycle in which a match of `ae` ends that started where `start` held.
+    ir::ExprPtr matchEnd(const slang::ast::AssertionExpr& ae, const ir::ExprPtr& start,
+                         const ir::ExprPtr& disableCond);
+    void convertImplication(const slang::ast::BinaryAssertionExpr& bin, const ir::ExprPtr& pathCond,
                             const ir::ExprPtr& disableCond, ir::Property& prop);
-    void convertSequenceConsequent(const slang::ast::SequenceConcatExpr& concat,
+    void convertSequenceConsequent(const std::vector<SequenceStep>& steps,
                                    const ir::ExprPtr& baseTrig, const ir::ExprPtr& disableCond,
                                    ir::Property& prop, bool recordAntecedent);
     ir::ExprPtr delaySignal(const ir::ExprPtr& sig, uint32_t dMin, uint32_t dMax,

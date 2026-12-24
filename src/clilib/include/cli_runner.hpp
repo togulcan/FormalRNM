@@ -16,7 +16,8 @@ public:
     /// Parses argv and executes the command.
     /// Exit codes:
     ///   0 = all checked properties passed (or elaborate/tcl/help/version succeeded)
-    ///   1 = at least one property failed or returned UNKNOWN
+    ///   1 = at least one property failed or returned UNKNOWN, there was no property to check, or
+    ///       the assumptions contradict each other within the depth
     ///   2 = CLI usage, TOML, Tcl, elaboration, or conversion error
     int run(int argc, const char* const* argv);
 

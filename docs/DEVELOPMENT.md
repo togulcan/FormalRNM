@@ -112,6 +112,46 @@ PYTHONPATH=build/RelWithDebInfo/python python3 tests/cosim/cosim.py \
 
 With an ASan build, run it through CTest, which preloads the sanitizer runtime.
 
+`--random N` checks `N` generated designs per clock mode instead (`tests/cosim/random_design.py`; CTest runs 10 as `cosim: random designs`). Use a different `--first-random` to try new ones. A failure names its seed; reproduce it with `--random 1 --first-random SEED --keep DIR`.
+
+### Oracle Tests
+These compare FormalRNM with a small independent implementation on random inputs. Seeds are fixed, so failures are reproducible, and each test prints how many results it compared.
+
+```bash
+ctest --preset conan-relwithdebinfo --output-on-failure -R "^oracle:"
+```
+
+| Source in `tests/` | What is checked | Compared with |
+| --- | --- | --- |
+| `engine_oracle_test.cpp` | BMC, k-induction, Spacer, vacuity check, SMT-LIB2 export | Exhaustive search over all states of small systems |
+| `simplify_oracle_test.cpp` | IR simplifier, up to 80 bits and exact reals | The unsimplified term, by proof |
+| `real_mux_oracle_test.cpp` | Frontend rewriting of real expressions with conditionals | Exact rational values for every selector value |
+| `sva_oracle_test.cpp` | SVA sequences, implications, connectives, `disable iff`, sampled value functions | Evaluation attempts enumerated on the waveform |
+| `multiclock_oracle_test.cpp` | Assertions under several clocks; single-clock and multi-clock verdicts | Edges and samples read off the waveform |
+
+To search for new bugs, raise the number of seeds in the test's main loop.
+
+### Stress Tests
+`tests/stress/fuzz.py` generates designs whose verdicts are known in advance and compares every verdict, including the cycle of each failure. Checks that must fail are part of every design, so a tool that passes everything is caught as well.
+
+```bash
+ctest --preset conan-relwithdebinfo --output-on-failure -L stress
+
+# Search with new seeds
+python3 tests/stress/fuzz.py --formalrnm build/RelWithDebInfo/src/formalrnm --seed 1000 --count 500
+```
+
+| `--kind` | Designs | Expected verdicts from |
+| --- | --- | --- |
+| `rtl` | Statements, functions, tasks, memories, local variables, arrays of instances, reals | An interpreter in `rtl_gen.py` |
+| `sva` | Nested, repeated, and named sequences, `disable iff`, guarded assertions, covers | Enumerating all matches on the trace (`sva_gen.py`) |
+| `many` | Up to 84 instances of one checker, for every engine, COI setting, clock mode, and `--jobs` | The parameters of each instance |
+
+With `--iverilog iverilog`, Icarus also confirms the values computed by the interpreter; CTest does this if Icarus is installed. Designs on which the solver runs out of time are counted as undecided. A failure names its seed and keeps the design; reproduce it with `--kind KIND --seed SEED --count 1`.
+
+### Documentation
+`docs: readme and examples` (`tests/docs_test.py`) runs the commands, the Python snippet and the quick example of the README and everything in `examples/`. It also checks that documented options and Tcl commands exist.
+
 ### Direct Catch2 Binaries (Fast TDD Loop)
 Run individual test executables with Catch2 tag or name filters:
 
@@ -132,6 +172,8 @@ Run individual test executables with Catch2 tag or name filters:
 ## Adding New Tests
 
 - **C++ unit test:** Add test cases under `src/<lib>/unittest/` using Catch2 tags (`[ir]`, `[frontend]`, `[convert]`, `[bmc]`, `[vcd]`, `[session]`, `[tcl]`, `[cli]`).
+- **Unsupported construct:** Add a line with the expected message to `tests/regression/frontend/rejection_messages.tcl`.
+- **Command-line option:** Add a row to the table in `src/clilib/unittest/cli_options_test.cpp`, which checks the accepted commands and that `run` and `check` behave the same.
 - **Co-simulation design:** Add a module to `tests/cosim/single_clock/` or `tests/cosim/multi_clock/`. Use scalar or packed ports, name clocks `clk` or `clk_a`/`clk_b`, and name resets `rst`, `rst_n`, `rst_a_n`, or similar.
 - **Tcl regression test:**
   1. Place any new SV-RNM design under `tests/regression/designs/<name>.sv` (or `designs/multiclock/` if it needs `--multiclock`). Put assertions under `` `ifdef FORMAL ``. The audit and co-simulation tests pick up new designs automatically; list a design in `tests/cosim/skip.txt`, with the reason, if Icarus cannot run it.

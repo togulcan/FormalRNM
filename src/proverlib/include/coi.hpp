@@ -40,6 +40,10 @@ public:
     /// (assert or cover names; all checkables when empty), retaining all `Assume`s.
     CoiResult prune(const std::vector<std::string>& targetProperties = {}) const;
 
+    /// Prunes to the COI of exactly these properties of the transition system, identified by
+    /// address rather than by name, retaining all `Assume`s.
+    CoiResult pruneTo(const std::vector<const ir::Property*>& targets) const;
+
     /// Prunes the transition system to the COI of all `Assume` properties only
     /// (used for standalone assumption consistency checking).
     CoiResult pruneForAssumes() const;

@@ -24,6 +24,7 @@ namespace slang::ast {
 class Expression;
 class InstanceSymbol;
 class RangeSelectExpression;
+class Scope;
 class SignalEventControl;
 class Symbol;
 class TimingControl;
@@ -159,7 +160,70 @@ public:
         std::optional<size_t> prev_;
     };
 
+    /// RAII scope: the instance or generate scope being converted. Its prefix (`u_ch.g[1].`)
+    /// qualifies the names of properties and local variables.
+    class ScopeGuard {
+    public:
+        ScopeGuard(ConvertContext& ctx, const slang::ast::Scope& scope, std::string prefix) :
+            ctx_(ctx), prevScope_(ctx.scope_), prevPrefix_(std::move(ctx.scopePrefix_)) {
+            ctx_.scope_ = &scope;
+            ctx_.scopePrefix_ = std::move(prefix);
+        }
+        ~ScopeGuard() {
+            ctx_.scope_ = prevScope_;
+            ctx_.scopePrefix_ = std::move(prevPrefix_);
+        }
+
+        ScopeGuard(const ScopeGuard&) = delete;
+        ScopeGuard& operator=(const ScopeGuard&) = delete;
+
+    private:
+        ConvertContext& ctx_;
+        const slang::ast::Scope* prevScope_;
+        std::string prevPrefix_;
+    };
+
+    /// RAII scope: the condition under which the code being converted executes, for functions
+    /// (and the immediate assertions in them) that are inlined at a call.
+    class PathScope {
+    public:
+        PathScope(ConvertContext& ctx, ir::ExprPtr cond) : ctx_(ctx), prev_(ctx.pathCond_) {
+            ctx_.pathCond_ = std::move(cond);
+        }
+        ~PathScope() { ctx_.pathCond_ = std::move(prev_); }
+
+        PathScope(const PathScope&) = delete;
+        PathScope& operator=(const PathScope&) = delete;
+
+    private:
+        ConvertContext& ctx_;
+        ir::ExprPtr prev_;
+    };
+
     explicit ConvertContext(Design& design, ConvertOptions options = {});
+
+    const std::string& scopePrefix() const { return scopePrefix_; }
+    const ir::ExprPtr& pathCond() const { return pathCond_; }
+    /// The `default disable iff` condition that applies in the current scope, if any.
+    const slang::ast::Expression* defaultDisable() const;
+
+    /// Rethrows `err`, adding the source location unless the message already names one.
+    [[noreturn]] void rethrowWithLocation(const ConvertError& err, slang::SourceLocation loc) const;
+
+    /// An arbitrary value, chosen anew in every cycle. It is dropped again if nothing depends on
+    /// it after simplification; otherwise `warning` is issued.
+    ir::ExprPtr prunableUnknown(const std::string& name, const ir::Sort& sort,
+                                const std::string& loc, std::string warning);
+    /// The value of a local variable that may be read before it is assigned.
+    ir::ExprPtr uninitializedLocal(const slang::ast::Symbol& var, const AggregatePath& path,
+                                   const ir::Sort& sort);
+    /// Registers a static local variable of a clocked block, which keeps its value between
+    /// executions exactly like a module-level variable.
+    ir::SignalId registerPersistentLocal(const slang::ast::Symbol& var, const AggregatePath& path,
+                                         const ir::Sort& sort);
+    /// Removes local variables that nothing depends on from `ts` (converted by this context)
+    /// and warns about uninitialized ones that remain.
+    void pruneLocals(ir::TransitionSystem& ts) const;
 
     const ConvertOptions& options() const { return options_; }
     void configureReset();
@@ -278,6 +342,14 @@ private:
         std::string location;
     };
 
+    struct LocalSignal {
+        ir::SignalId id = 0;
+        std::string warning; ///< Issued if the signal turns out to matter.
+    };
+
+    void bindUndrivenBits();
+    void makePropertyNamesUnique();
+
     ClockRegion* currentRegion() {
         return currentRegion_ ? &regions_[*currentRegion_] : nullptr;
     }
@@ -307,6 +379,10 @@ private:
     std::vector<std::pair<const slang::ast::Symbol*, EnvKey>> inOutAliasList_;
     std::unordered_map<EnvKey, size_t, EnvKeyHash> netDriverIdx_;
     std::vector<NetDriverGroup> netDrivers_;
+    const slang::ast::Scope* scope_ = nullptr;
+    std::string scopePrefix_;
+    ir::ExprPtr pathCond_ = ir::mkTrue();
+    std::vector<LocalSignal> locals_;
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
     uint32_t unknownCounter_ = 0;

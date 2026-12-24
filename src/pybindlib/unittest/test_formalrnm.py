@@ -60,6 +60,33 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertEqual(s.state, fr.SessionState.EMPTY)
         self.assertEqual(s.files, [])
 
+    def test_report_lookup_with_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.sv"
+            path.write_text("""
+                module lim (input logic clk, input real v);
+                  c_lim: assert property (@(posedge clk) v <= 1.0);
+                endmodule
+                module top (input logic clk, input real va);
+                  lim u0 (.clk, .v(va > 1.0 ? 1.0 : va));
+                  lim u1 (.clk, .v(va));
+                  p_top: assert property (@(posedge clk) 1'b1);
+                endmodule
+            """)
+            s = fr.Session().read(str(path))
+            self.assertTrue(s.elaborate(), msg=s.diagnostics)
+            report = s.set_depth(3).prove()
+        self.assertEqual([r.name for r in report.results], ["u0.c_lim", "u1.c_lim", "p_top"])
+        self.assertTrue(report["u0.c_lim"].passed)
+        self.assertFalse(report["u1.c_lim"].passed)
+        self.assertEqual(report["p_top"].name, "p_top")
+        self.assertIn("c_lim", report)
+        self.assertNotIn("lim", report)
+        with self.assertRaisesRegex(KeyError, "ambiguous"):
+            report["c_lim"]  # one instance passes, the other fails
+        with self.assertRaisesRegex(KeyError, "not found"):
+            report["u2.c_lim"]
+
     def test_session_elaborate_failure(self):
         s = fr.Session()
         s.read("/nonexistent/does_not_exist.sv")

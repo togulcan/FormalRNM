@@ -34,6 +34,66 @@ add_test(NAME "audit: trace replay and cross-checks"
          COMMAND verification_audit_tests "[audit]~[spacer]")
 add_test(NAME "audit: spacer" COMMAND verification_audit_tests "[spacer]")
 
+# --- Proof engines against exhaustive explicit-state search ------------------
+add_executable(engine_oracle_tests engine_oracle_test.cpp)
+target_link_libraries(engine_oracle_tests PRIVATE formalrnm::proverlib
+                                                  Catch2::Catch2WithMain)
+formalrnm_apply_warnings(engine_oracle_tests)
+add_test(NAME "oracle: BMC and k-induction vs exhaustive search"
+         COMMAND engine_oracle_tests "[bounded]")
+add_test(NAME "oracle: Spacer vs exhaustive search"
+         COMMAND engine_oracle_tests "[spacer]")
+
+# --- Multi-clock mode against waveform oracles and single-clock mode ---------
+add_executable(multiclock_oracle_tests multiclock_oracle_test.cpp)
+target_link_libraries(multiclock_oracle_tests PRIVATE formalrnm::frontendlib
+                                                      formalrnm::proverlib
+                                                      Catch2::Catch2WithMain)
+target_compile_definitions(multiclock_oracle_tests PRIVATE ${FORMALRNM_TEST_DEFS})
+formalrnm_apply_warnings(multiclock_oracle_tests)
+add_test(NAME "oracle: multi-clock assertions" COMMAND multiclock_oracle_tests "[oracle]")
+add_test(NAME "oracle: clock mode agreement" COMMAND multiclock_oracle_tests "[modes]")
+
+# --- SVA operators and sequences against evaluation attempts on waveforms ----
+add_executable(sva_oracle_tests sva_oracle_test.cpp)
+target_link_libraries(sva_oracle_tests PRIVATE formalrnm::frontendlib
+                                               formalrnm::proverlib
+                                               Catch2::Catch2WithMain)
+formalrnm_apply_warnings(sva_oracle_tests)
+add_test(NAME "oracle: SVA properties" COMMAND sva_oracle_tests)
+
+# --- Real arithmetic over multiplexers against exact rational values ---------
+add_executable(real_mux_oracle_tests real_mux_oracle_test.cpp)
+target_link_libraries(real_mux_oracle_tests PRIVATE formalrnm::frontendlib
+                                                    formalrnm::proverlib
+                                                    Catch2::Catch2WithMain)
+formalrnm_apply_warnings(real_mux_oracle_tests)
+add_test(NAME "oracle: real multiplexers" COMMAND real_mux_oracle_tests)
+
+# --- IR simplifier: rewritten terms are proven equal to the originals ---------
+add_executable(simplify_oracle_tests simplify_oracle_test.cpp)
+target_link_libraries(simplify_oracle_tests PRIVATE formalrnm::proverlib
+                                                    Catch2::Catch2WithMain)
+formalrnm_apply_warnings(simplify_oracle_tests)
+add_test(NAME "oracle: IR simplifier" COMMAND simplify_oracle_tests)
+
+# --- Stress test: random designs and assertions with known verdicts ----------
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  set(_stress_args --formalrnm "$<TARGET_FILE:formalrnm>" --jobs 4)
+  find_program(IVERILOG_EXECUTABLE iverilog)
+  find_program(VVP_EXECUTABLE vvp)
+  if(IVERILOG_EXECUTABLE AND VVP_EXECUTABLE)
+    list(APPEND _stress_args --iverilog "${IVERILOG_EXECUTABLE}" --vvp "${VVP_EXECUTABLE}")
+  endif()
+  foreach(_kind rtl sva many)
+    add_test(NAME "stress: ${_kind}"
+             COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/stress/fuzz.py"
+                     ${_stress_args} --kind ${_kind})
+    set_tests_properties("stress: ${_kind}" PROPERTIES LABELS "stress" PROCESSORS 4 TIMEOUT 600)
+  endforeach()
+endif()
+
 if(FORMALRNM_ENABLE_TCL)
   add_subdirectory(regression)
 endif()

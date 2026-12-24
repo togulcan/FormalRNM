@@ -3,14 +3,18 @@
 
 #include "convert.hpp"
 #include "frontend.hpp"
+#include "ir_simplify.hpp"
 #include "type_converter.hpp"
 
+#include <slang/ast/Compilation.h>
 #include <slang/ast/EvalContext.h>
 #include <slang/ast/Expression.h>
 #include <slang/ast/TimingControl.h>
 #include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/expressions/SelectExpressions.h>
+#include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
+#include <slang/ast/symbols/MemberSymbols.h>
 #include <slang/ast/types/Type.h>
 #include <slang/driver/Driver.h>
 #include <slang/numeric/ConstantValue.h>
@@ -146,6 +150,23 @@ bool hasBitLevelSelfLoop(const ir::Signal& sig, ir::SignalId selfId) {
     return false;
 }
 
+/// A ConvertError whose message already names the offending source line.
+class LocatedConvertError final : public ConvertError {
+public:
+    using ConvertError::ConvertError;
+};
+
+/// A modport port stands for the interface member it exposes.
+const ast::Symbol* canonicalSymbol(const ast::Symbol* sym) {
+    while (sym && sym->kind == ast::SymbolKind::ModportPort) {
+        const auto* inner = sym->as<ast::ModportPortSymbol>().internalSymbol;
+        if (!inner)
+            break;
+        sym = inner;
+    }
+    return sym;
+}
+
 std::string formatLocSuffix(const std::string& loc) {
     return loc.empty() ? std::string{} : (" at " + loc);
 }
@@ -186,6 +207,20 @@ ir::SignalId ConvertContext::resolveWireAlias(ir::SignalId id) const {
     return id;
 }
 
+const ast::Expression* ConvertContext::defaultDisable() const {
+    return scope_ ? design_.compilation().getDefaultDisable(*scope_) : nullptr;
+}
+
+void ConvertContext::rethrowWithLocation(const ConvertError& err, slang::SourceLocation loc) const {
+    const std::string at = locString(loc);
+    const std::string msg = err.what();
+    const std::string file = at.substr(0, at.rfind(':') + 1);
+    if (at.empty() || dynamic_cast<const LocatedConvertError*>(&err) ||
+        msg.find(file) != std::string::npos)
+        throw LocatedConvertError(msg);
+    throw LocatedConvertError(msg + " at " + at);
+}
+
 const ast::InstanceSymbol& ConvertContext::topInstance() const {
     return design_.top();
 }
@@ -221,20 +256,16 @@ std::pair<uint32_t, uint32_t> ConvertContext::evalRangeBoundsFromInts(
             lIdx = range.translateIndex(static_cast<int32_t>(lVal));
             rIdx = range.translateIndex(static_cast<int32_t>(rVal));
             break;
-        case ast::RangeSelectionKind::IndexedUp: {
-            int32_t base = range.translateIndex(static_cast<int32_t>(lVal));
-            int32_t width = static_cast<int32_t>(rVal);
-            rIdx = base;
-            lIdx = base + width - 1;
+        // The width counts upwards or downwards in terms of the declared indices, which run
+        // against the bit positions in an ascending range such as `[0:7]`.
+        case ast::RangeSelectionKind::IndexedUp:
+            lIdx = range.translateIndex(static_cast<int32_t>(lVal));
+            rIdx = range.translateIndex(static_cast<int32_t>(lVal + rVal - 1));
             break;
-        }
-        case ast::RangeSelectionKind::IndexedDown: {
-            int32_t base = range.translateIndex(static_cast<int32_t>(lVal));
-            int32_t width = static_cast<int32_t>(rVal);
-            lIdx = base;
-            rIdx = base - width + 1;
+        case ast::RangeSelectionKind::IndexedDown:
+            lIdx = range.translateIndex(static_cast<int32_t>(lVal));
+            rIdx = range.translateIndex(static_cast<int32_t>(lVal - rVal + 1));
             break;
-        }
     }
     uint32_t hi = static_cast<uint32_t>(std::max(lIdx, rIdx));
     uint32_t lo = static_cast<uint32_t>(std::min(lIdx, rIdx));
@@ -278,6 +309,8 @@ ir::SignalId ConvertContext::registerSignal(const ast::Symbol* sym, ir::Signal s
 std::optional<ir::SignalId> ConvertContext::findSignal(const EnvKey& key) const {
     if (auto it = symToSig_.find(key); it != symToSig_.end())
         return it->second;
+    if (const auto* canon = canonicalSymbol(key.root); canon != key.root)
+        return findSignal(EnvKey{canon, key.path});
     return std::nullopt;
 }
 
@@ -292,6 +325,8 @@ ir::ExprPtr ConvertContext::readSymbol(const ast::Symbol& sym, const Env& blocki
         return it->second;
     if (auto it = symToSig_.find(key); it != symToSig_.end())
         return ts_.ref(it->second);
+    if (const auto* canon = canonicalSymbol(&sym); canon != &sym)
+        return readSymbol(*canon, blockingEnv, path);
     throw ConvertError("reference to unknown symbol: " + std::string(sym.name) + path.str());
 }
 
@@ -504,7 +539,7 @@ ClockEvent ConvertContext::resolveEvent(const ast::SignalEventControl& ev) const
             return {*id, ClockEvent::Edge::Change};
         case ast::EdgeKind::None: break;
     }
-    return {*id, ClockEvent::Edge::Change};
+    return {*id, ClockEvent::Edge::Change, /*atStart=*/true};
 }
 
 void ConvertContext::setRegionEvents(std::vector<ClockEvent> events) {
@@ -796,12 +831,143 @@ void ConvertContext::validateCombinationalLoops() const {
 
 void ConvertContext::finalizeAndValidate() {
     finalizing_ = true;
+    bindUndrivenBits();
     finalizeInitializers();
     applyAsyncResets();
     validateClocks();
     validateCombinationalLoops();
     if (multiClock())
         lowerClockRegions(ts_, regions_);
+    makePropertyNamesUnique();
+}
+
+void ConvertContext::bindUndrivenBits() {
+    const size_t count = driverInfos_.size(); // unknowns created below are not revisited
+    for (ir::SignalId id = 0; id < count; ++id) {
+        const std::vector<bool> driven = driverInfos_[id].drivenWireBits;
+        if (driverInfos_[id].hasWholeWireDriver || !anyBitDriven(driven))
+            continue;
+        const uint32_t width = ts_.signals[id].sort.width;
+        ir::ExprPtr unknown;
+        std::string ranges;
+        for (uint32_t lo = 0; lo < width; ++lo) {
+            if (driven[lo])
+                continue;
+            uint32_t hi = lo;
+            while (hi + 1 < width && !driven[hi + 1])
+                ++hi;
+            if (!unknown) {
+                unknown = ts_.ref(ts_.addSignal({
+                    .name = "__undriven_" + ts_.signals[id].name,
+                    .sort = ir::Sort::bv(width),
+                    .kind = ir::SignalKind::Input,
+                    .location = driverInfos_[id].wireDriverLoc,
+                }));
+                driverInfos_.resize(ts_.signals.size());
+            }
+            ts_.signals[id].def = TypeConverter::replaceSlice(ts_.signals[id].def, width, hi, lo,
+                                                              ir::mkExtract(unknown, hi, lo));
+            ranges += (ranges.empty() ? "" : ", ") +
+                      (hi == lo ? "[" + std::to_string(lo) + "]"
+                                : "[" + std::to_string(hi) + ":" + std::to_string(lo) + "]");
+            lo = hi;
+        }
+        if (unknown) {
+            addWarning("bits " + ranges + " of '" + ts_.signals[id].name +
+                       "' have no driver and are modelled as arbitrary values each cycle");
+        }
+    }
+}
+
+void ConvertContext::makePropertyNamesUnique() {
+    // A label can occur several times in one scope: in an unrolled loop, or in a function that
+    // is called more than once.
+    std::unordered_map<std::string, uint32_t> uses;
+    for (auto& prop : ts_.properties) {
+        const uint32_t n = ++uses[prop.name];
+        if (n > 1)
+            prop.name += "#" + std::to_string(n);
+    }
+}
+
+ir::ExprPtr ConvertContext::prunableUnknown(const std::string& name, const ir::Sort& sort,
+                                            const std::string& loc, std::string warning) {
+    const auto id = ts_.addSignal({
+        .name = "__x_" + std::to_string(unknownCounter_++) + "_" + name,
+        .sort = sort,
+        .kind = ir::SignalKind::Input,
+        .location = loc,
+    });
+    driverInfos_.resize(ts_.signals.size());
+    locals_.push_back({id, std::move(warning)});
+    return ts_.ref(id);
+}
+
+ir::ExprPtr ConvertContext::uninitializedLocal(const ast::Symbol& var, const AggregatePath& path,
+                                               const ir::Sort& sort) {
+    const std::string name = std::string(var.name) + path.str();
+    const std::string loc = locString(var.location);
+    return prunableUnknown(name, sort, loc,
+                           "local variable '" + name + "'" + formatLocSuffix(loc) +
+                               " may be read before it is assigned; its value is then arbitrary");
+}
+
+ir::SignalId ConvertContext::registerPersistentLocal(const ast::Symbol& var,
+                                                     const AggregatePath& path,
+                                                     const ir::Sort& sort) {
+    std::string block;
+    if (const auto* parent = var.getParentScope()) {
+        const auto& sym = parent->asSymbol();
+        if (sym.kind == ast::SymbolKind::StatementBlock && !sym.name.empty())
+            block = std::string(sym.name) + ".";
+    }
+    const auto id = registerSignal(EnvKey{&var, path},
+                                   {
+                                       .name = scopePrefix_ + block + std::string(var.name) +
+                                               path.str(),
+                                       .sort = sort,
+                                       .kind = ir::SignalKind::Input,
+                                       .location = locString(var.location),
+                                   });
+    locals_.push_back({id, {}});
+    return id;
+}
+
+void ConvertContext::pruneLocals(ir::TransitionSystem& ts) const {
+    if (locals_.empty())
+        return;
+    std::vector<bool> isLocal(ts.signals.size(), false);
+    for (const auto& local : locals_)
+        isLocal[local.id] = true;
+
+    std::vector<bool> keep(ts.signals.size(), false);
+    std::vector<ir::SignalId> work;
+    std::unordered_set<const ir::Expr*> visited;
+    for (ir::SignalId id = 0; id < ts.signals.size(); ++id) {
+        if (!isLocal[id])
+            work.push_back(id);
+    }
+    for (const auto& p : ts.properties) {
+        collectExprVars(p.cond, work, visited);
+        collectExprVars(p.enable, work, visited);
+        collectExprVars(p.antecedent, work, visited);
+    }
+    while (!work.empty()) {
+        const ir::SignalId id = work.back();
+        work.pop_back();
+        if (keep[id])
+            continue;
+        keep[id] = true;
+        collectExprVars(ts.signals[id].def, work, visited);
+        collectExprVars(ts.signals[id].next, work, visited);
+        collectExprVars(ts.signals[id].init, work, visited);
+    }
+    std::unordered_set<std::string> issued;
+    for (const auto& local : locals_) {
+        if (keep[local.id] && !local.warning.empty() && issued.insert(local.warning).second)
+            ts.warnings.push_back(local.warning);
+    }
+    ir::keepSignals(ts, keep);
 }
 
 ir::SignalId ConvertContext::synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
@@ -847,7 +1013,7 @@ ir::SignalId ConvertContext::synthesizeUnknown(const ir::Sort& sort, const std::
 std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concurrent,
                                              const std::string& label) {
     if (!label.empty())
-        return label;
+        return scopePrefix_ + label;
     const char* prefix = nullptr;
     switch (kind) {
         case ir::Property::Kind::Assert:
@@ -860,7 +1026,7 @@ std::string ConvertContext::nextPropertyName(ir::Property::Kind kind, bool concu
             prefix = concurrent ? "prop_cover_" : "cover_";
             break;
     }
-    return std::string(prefix) + std::to_string(propCounter_++);
+    return scopePrefix_ + prefix + std::to_string(propCounter_++);
 }
 
 void ConvertContext::addProperty(ir::Property prop) {

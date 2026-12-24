@@ -1204,43 +1204,24 @@ SelectedTargets selectExportTargets(const ir::TransitionSystem& origTs,
     SelectedTargets out;
     out.ts = &origTs;
 
-    std::vector<std::string> targetNames;
-    if (options.property) {
-        bool found = false;
-        for (const auto* p : origTs.checkables()) {
-            if (p->name == *options.property) {
-                found = true;
-                targetNames.push_back(p->name);
-                break;
-            }
-        }
-        if (!found)
-            throw std::runtime_error("property not found: '" + *options.property + "'");
-    } else {
-        for (const auto* p : origTs.checkables())
-            targetNames.push_back(p->name);
+    std::vector<const ir::Property*> selected =
+        options.target ? std::vector<const ir::Property*>{options.target}
+                       : origTs.selectCheckables(options.property);
+    // One export poses one kind of question: violated asserts or, without any, reachable covers.
+    if (std::any_of(selected.begin(), selected.end(), [](const ir::Property* p) {
+            return p->kind == ir::Property::Kind::Assert;
+        })) {
+        std::erase_if(selected, [](const ir::Property* p) {
+            return p->kind != ir::Property::Kind::Assert;
+        });
     }
 
-    if (options.enableCoi && !targetNames.empty()) {
-        out.coi = CoiPruner(origTs).prune(targetNames);
+    if (options.enableCoi && !selected.empty()) {
+        out.coi = CoiPruner(origTs).pruneTo(selected);
         out.ts = &out.coi->pruned;
+        selected = out.ts->checkables();
     }
-
-    if (options.property) {
-        for (const auto* p : out.ts->checkables()) {
-            if (p->name == *options.property) {
-                out.targets.push_back(p);
-                break;
-            }
-        }
-    } else {
-        auto asserts = out.ts->asserts();
-        if (!asserts.empty()) {
-            out.targets = std::move(asserts);
-        } else {
-            out.targets = out.ts->covers();
-        }
-    }
+    out.targets = std::move(selected);
 
     out.checkingCovers =
         !out.targets.empty() && out.targets[0]->kind == ir::Property::Kind::Cover;
@@ -1287,6 +1268,10 @@ void emitSmt2Bmc(std::ostream& os, const ir::TransitionSystem& ts,
     os << '\n';
 
     std::vector<std::string> goalDisjuncts;
+    // A hit at cycle `t` depends only on the assumptions of cycles 0..t, as in the BMC engine.
+    // Asserting the assumptions of all cycles would hide hits on traces that cannot be continued
+    // to the full depth. `assumesHold` names the conjunction up to the current cycle.
+    std::string assumesHold;
 
     for (uint32_t t = 0; t < options.depth; ++t) {
         SmtExprEmitter em(
@@ -1344,18 +1329,31 @@ void emitSmt2Bmc(std::ostream& os, const ir::TransitionSystem& ts,
             }
         }
 
+        std::vector<std::string> assumeTerms;
         if (options.includeAssumes) {
             for (const auto* a : ts.assumes()) {
                 std::string h = em.emitPropertyHolds(*a);
                 if (h != "true")
-                    cycleAsserts.push_back(std::move(h));
+                    assumeTerms.push_back(std::move(h));
             }
+        }
+        std::string assumesDef;
+        if (targets.empty()) {
+            // No query: the script describes the traces that satisfy every assumption.
+            for (auto& h : assumeTerms)
+                cycleAsserts.push_back(std::move(h));
+        } else if (!assumeTerms.empty()) {
+            if (!assumesHold.empty())
+                assumeTerms.push_back(assumesHold);
+            assumesHold = syms.alloc("assumes_hold@" + std::to_string(t));
+            assumesDef = "(define-fun " + assumesHold + " () Bool " + joinAnd(assumeTerms) + ")\n";
         }
 
         for (const auto* p : targets) {
             std::string g = checkingCovers ? em.emitCoverHit(*p) : em.emitPropertyViolation(*p);
-            if (g != "false")
-                goalDisjuncts.push_back(std::move(g));
+            if (g == "false")
+                continue;
+            goalDisjuncts.push_back(assumesHold.empty() ? std::move(g) : joinAnd({assumesHold, g}));
         }
 
         os << "; --- Cycle " << t << " ---\n";
@@ -1365,6 +1363,7 @@ void emitSmt2Bmc(std::ostream& os, const ir::TransitionSystem& ts,
             os << "(define-fun " << def.name << " () " << def.sort << " " << def.body << ")\n";
         for (const auto& ac : em.auxConstraints())
             os << "(assert " << ac << ")\n";
+        os << assumesDef;
         for (const auto& ca : cycleAsserts)
             os << "(assert " << ca << ")\n";
         os << '\n';

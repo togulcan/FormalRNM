@@ -107,17 +107,13 @@ ScopedPropertyTarget::ScopedPropertyTarget(const ir::TransitionSystem& origTs,
     ts(&origTs), prop(&origProp) {
     if (!enableCoi)
         return;
-    coi = CoiPruner(origTs).prune({origProp.name});
+    coi = CoiPruner(origTs).pruneTo({&origProp});
     ts = &coi->pruned;
-    prop = nullptr;
-    for (const auto* p : ts->checkables()) {
-        if (p->name == origProp.name && p->kind == origProp.kind) {
-            prop = p;
-            break;
-        }
-    }
-    if (!prop)
-        throw std::logic_error("COI pruning dropped target property: " + origProp.name);
+    const auto kept = ts->checkables();
+    if (kept.size() != 1)
+        throw std::logic_error("COI pruning must keep exactly the target property: " +
+                               origProp.name);
+    prop = kept.front();
 }
 
 Counterexample ScopedPropertyTarget::maybeLift(Counterexample raw,

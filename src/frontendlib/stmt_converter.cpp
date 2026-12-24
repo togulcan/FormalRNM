@@ -6,9 +6,11 @@
 #include "expr_converter.hpp"
 #include "type_converter.hpp"
 
+#include <slang/ast/ASTVisitor.h>
 #include <slang/ast/Expression.h>
 #include <slang/ast/Statement.h>
 #include <slang/ast/expressions/AssignmentExpressions.h>
+#include <slang/ast/expressions/CallExpression.h>
 #include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/expressions/OperatorExpressions.h>
 #include <slang/ast/expressions/SelectExpressions.h>
@@ -20,6 +22,13 @@
 #include <slang/ast/symbols/VariableSymbols.h>
 #include <slang/ast/types/AllTypes.h>
 #include <slang/ast/types/Type.h>
+
+#include <iterator>
+#include <set>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace formalrnm::frontend {
 
@@ -39,6 +48,42 @@ private:
     uint32_t& depth_;
 };
 
+/// Finds a variable declared outside of a task that the task reads directly.
+class OuterReadFinder : public ast::ASTVisitor<OuterReadFinder, ast::VisitFlags::AllGood> {
+public:
+    explicit OuterReadFinder(const ConvertContext& ctx) : ctx_(ctx) {}
+
+    void handle(const ast::ValueExpressionBase& expr) {
+        if (!found && ctx_.findSignal(&expr.symbol))
+            found = &expr.symbol;
+    }
+    void handle(const ast::AssignmentExpression& expr) {
+        // A plain target is written, not read.
+        if (expr.isCompound() || !ast::ValueExpressionBase::isKind(expr.left().kind))
+            expr.left().visit(*this);
+        expr.right().visit(*this);
+    }
+
+    const ast::Symbol* found = nullptr;
+
+private:
+    const ConvertContext& ctx_;
+};
+
+class PendingNbaScope {
+public:
+    PendingNbaScope(const ConvertContext::Env*& slot, const ConvertContext::Env* env) :
+        slot_(slot), prev_(std::exchange(slot, env)) {}
+    ~PendingNbaScope() { slot_ = prev_; }
+
+    PendingNbaScope(const PendingNbaScope&) = delete;
+    PendingNbaScope& operator=(const PendingNbaScope&) = delete;
+
+private:
+    const ConvertContext::Env*& slot_;
+    const ConvertContext::Env* prev_;
+};
+
 } // namespace
 
 StmtConverter::StmtConverter(ConvertContext& ctx, ExprConverter& exprConverter,
@@ -48,15 +93,27 @@ StmtConverter::StmtConverter(ConvertContext& ctx, ExprConverter& exprConverter,
 
 void StmtConverter::writeTarget(const ast::Expression& lhs, const ir::ExprPtr& rhs,
                                 ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv) {
-    auto rp = exprConverter_.resolvePath(lhs, blockingEnv);
+    if (lhs.kind != ast::ExpressionKind::Concatenation &&
+        !exprConverter_.tryResolvePath(lhs, blockingEnv)) {
+        writeDynamicTarget(lhs, {{AggregatePath{}, rhs}}, blockingEnv, targetEnv);
+        return;
+    }
+    for (const auto& part : exprConverter_.splitTarget(lhs, rhs, blockingEnv))
+        writePart(part, blockingEnv, targetEnv);
+}
+
+void StmtConverter::writePart(const ExprConverter::TargetPart& part,
+                              ConvertContext::Env& blockingEnv, ConvertContext::Env& targetEnv) {
+    const auto& rp = part.path;
     ConvertContext::EnvKey key{rp.root, rp.unpackedPath};
+    checkWrite(key, targetEnv);
 
     if (!rp.hasSlice) {
-        auto sort = TypeConverter::typeToSort(*lhs.type);
+        auto sort = TypeConverter::typeToSort(*part.expr->type);
         if (!sort)
             throw ConvertError("unsupported LHS variable type: " + std::string(rp.root->name) +
                                rp.unpackedPath.str());
-        targetEnv[std::move(key)] = TypeConverter::coerceSort(rhs, *sort);
+        targetEnv[std::move(key)] = TypeConverter::coerceSort(part.value, *sort);
         return;
     }
 
@@ -69,7 +126,7 @@ void StmtConverter::writeTarget(const ast::Expression& lhs, const ir::ExprPtr& r
                                               : ctx_.readSymbol(*rp.root, blockingEnv,
                                                                 rp.unpackedPath);
     targetEnv[std::move(key)] =
-        TypeConverter::replaceSlice(cur, cur->sort.width, rp.hi, rp.lo, rhs);
+        TypeConverter::replaceSlice(cur, cur->sort.width, rp.hi, rp.lo, part.value);
 }
 
 void StmtConverter::writeAggregateTarget(const ast::Expression& lhs, const LeafValueList& values,
@@ -83,15 +140,108 @@ void StmtConverter::writeAggregateTarget(const ast::Expression& lhs, const LeafV
         return;
     }
 
+    if (leaves.size() != values.size())
+        throw ConvertError("aggregate assignment leaf count mismatch");
+    if (!exprConverter_.tryResolvePath(lhs, blockingEnv)) {
+        writeDynamicTarget(lhs, values, blockingEnv, targetEnv);
+        return;
+    }
     auto rp = exprConverter_.resolvePath(lhs, blockingEnv);
     if (rp.hasSlice)
         throw ConvertError("unexpected packed slice on aggregate assignment LHS");
-    if (leaves.size() != values.size())
-        throw ConvertError("aggregate assignment leaf count mismatch");
 
     for (size_t i = 0; i < leaves.size(); ++i) {
         ConvertContext::EnvKey key{rp.root, rp.unpackedPath.concat(leaves[i].suffix)};
+        checkWrite(key, targetEnv);
         targetEnv[std::move(key)] = TypeConverter::coerceSort(values[i].second, leaves[i].sort);
+    }
+}
+
+void StmtConverter::checkWrite(const ConvertContext::EnvKey& key,
+                               const ConvertContext::Env& targetEnv) const {
+    if (region_ == Region::Function && ctx_.findSignal(key)) {
+        throw ConvertError("a function called in an expression assigns '" +
+                           std::string(key.root->name) + key.path.str() +
+                           "', which is declared outside it; such side effects are not supported");
+    }
+    if (pendingNba_ && &targetEnv == pendingNba_ && !ctx_.findSignal(key)) {
+        throw ConvertError("non-blocking assignment to the local variable '" +
+                           std::string(key.root->name) + "' is not supported");
+    }
+    if (pendingNba_ && &targetEnv != pendingNba_ && pendingNba_->contains(key)) {
+        throw ConvertError("blocking assignment to '" + std::string(key.root->name) +
+                           key.path.str() +
+                           "' after a non-blocking assignment to it in the same block is not "
+                           "supported");
+    }
+}
+
+void StmtConverter::writeDynamicTarget(const ast::Expression& lhs, const LeafValueList& values,
+                                       ConvertContext::Env& blockingEnv,
+                                       ConvertContext::Env& targetEnv) {
+    const auto targets = exprConverter_.dynamicTargets(lhs, blockingEnv);
+    const auto leaves = TypeConverter::flattenLeaves(*lhs.type);
+
+    auto current = [&](const ConvertContext::EnvKey& key) {
+        if (!targetEnv.contains(key) && !blockingEnv.contains(key)) {
+            if (auto id = ctx_.findSignal(key))
+                heldSignals_.insert(*id); // keeps its old value unless it is selected
+        }
+        const auto it = targetEnv.find(key);
+        return it != targetEnv.end() ? it->second : ctx_.readSymbol(*key.root, blockingEnv, key.path);
+    };
+
+    std::vector<ConvertContext::EnvKey> slicedKeys; // in order of first occurrence
+    std::unordered_map<ConvertContext::EnvKey, std::vector<const ExprConverter::DynamicTarget*>,
+                       ConvertContext::EnvKeyHash>
+        slices;
+    for (const auto& t : targets) {
+        if (t.path.hasSlice) {
+            ConvertContext::EnvKey key{t.path.root, t.path.unpackedPath};
+            auto& group = slices[key];
+            if (group.empty())
+                slicedKeys.push_back(key);
+            group.push_back(&t);
+            continue;
+        }
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            ConvertContext::EnvKey key{t.path.root, t.path.unpackedPath.concat(leaves[i].suffix)};
+            checkWrite(key, targetEnv);
+            ir::ExprPtr cur = current(key);
+            targetEnv[std::move(key)] = ir::mkIte(
+                t.cond, TypeConverter::coerceSort(values[i].second, leaves[i].sort), cur);
+        }
+    }
+
+    // Packed variables: build each run of bits that the same choices affect exactly once.
+    const uint32_t valueW = static_cast<uint32_t>(lhs.type->getBitWidth());
+    for (const auto& key : slicedKeys) {
+        checkWrite(key, targetEnv);
+        const ir::ExprPtr cur = current(key);
+        const ir::ExprPtr value =
+            TypeConverter::coerceSort(values.at(0).second, ir::Sort::bv(valueW));
+        const auto& group = slices[key];
+        std::set<uint32_t> bounds{0, cur->sort.width};
+        for (const auto* t : group) {
+            bounds.insert(t->path.lo);
+            bounds.insert(t->path.hi + 1);
+        }
+        std::vector<ir::ExprPtr> parts; // most significant first
+        for (auto it = std::next(bounds.begin()); it != bounds.end(); ++it) {
+            const uint32_t lo = *std::prev(it);
+            const uint32_t hi = *it - 1;
+            ir::ExprPtr bits = ir::mkExtract(cur, hi, lo);
+            for (const auto* t : group) {
+                if (t->path.lo <= lo && hi <= t->path.hi) {
+                    const uint32_t from = lo - t->path.lo + t->skip;
+                    bits = ir::mkIte(t->cond, ir::mkExtract(value, from + hi - lo, from), bits);
+                }
+            }
+            parts.insert(parts.begin(), std::move(bits));
+        }
+        targetEnv[key] = parts.size() == 1
+                             ? TypeConverter::coerceSort(parts[0], cur->sort)
+                             : ir::mkExpr(ir::Op::Concat, cur->sort, std::move(parts));
     }
 }
 
@@ -207,6 +357,18 @@ void StmtConverter::convertGuardedForReturn(const ast::Statement& stmt,
 void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blockingEnv,
                             ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond,
                             bool isSequential, const std::string& label, ReturnState* retState) {
+    ConvertContext::PathScope pathScope(ctx_, pathCond);
+    try {
+        convertStatement(stmt, blockingEnv, nbaEnv, pathCond, isSequential, label, retState);
+    } catch (const ConvertError& err) {
+        ctx_.rethrowWithLocation(err, stmt.sourceRange.start());
+    }
+}
+
+void StmtConverter::convertStatement(const ast::Statement& stmt, ConvertContext::Env& blockingEnv,
+                                     ConvertContext::Env& nbaEnv, const ir::ExprPtr& pathCond,
+                                     bool isSequential, const std::string& label,
+                                     ReturnState* retState) {
     switch (stmt.kind) {
         case ast::StatementKind::Empty:
             return;
@@ -227,6 +389,14 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
 
         case ast::StatementKind::Block: {
             const auto& blk = stmt.as<ast::BlockStatement>();
+            if (blk.blockKind != ast::StatementBlockKind::Sequential) {
+                // Parallel processes have no fixed order, and those of `join_none` start only when
+                // the parent process waits.
+                throw ConvertError("fork blocks are not supported" +
+                                   (ctx_.locString(stmt.sourceRange.start()).empty()
+                                        ? std::string{}
+                                        : " at " + ctx_.locString(stmt.sourceRange.start())));
+            }
             std::string blkLabel = label;
             if (blk.blockSymbol && !blk.blockSymbol->name.empty())
                 blkLabel = std::string(blk.blockSymbol->name);
@@ -278,7 +448,7 @@ void StmtConverter::convert(const ast::Statement& stmt, ConvertContext::Env& blo
 
         case ast::StatementKind::ConcurrentAssertion:
             assertionConverter_.convertConcurrent(stmt.as<ast::ConcurrentAssertionStatement>(),
-                                                  label);
+                                                  pathCond, label);
             return;
 
         case ast::StatementKind::Timed:
@@ -300,10 +470,8 @@ StmtConverter::LeafValueList StmtConverter::executeFunctionBody(const ast::Subro
         throw ConvertError("unsupported return type in function: " + std::string(sub.name));
 
     if (sub.returnValVar) {
-        for (const auto& leaf : retLeaves) {
-            fnEnv[ConvertContext::EnvKey{sub.returnValVar, leaf.suffix}] =
-                TypeConverter::defaultZero(leaf.sort);
-        }
+        bindUnassigned(*sub.returnValVar, sub.getReturnType(),
+                       sub.defaultLifetime == ast::VariableLifetime::Static, fnEnv);
     }
 
     ReturnState retState;
@@ -314,7 +482,10 @@ StmtConverter::LeafValueList StmtConverter::executeFunctionBody(const ast::Subro
         retState.value.emplace_back(leaf.suffix, TypeConverter::defaultZero(leaf.sort));
 
     ConvertContext::Env dummyNba;
-    convert(sub.getBody(), fnEnv, dummyNba, ir::mkTrue(), /*isSequential=*/false, {}, &retState);
+    const RegionGuard region(*this, Region::Function);
+    const PendingNbaScope pending(pendingNba_, nullptr);
+    // Immediate assertions in the body apply only if the call is executed.
+    convert(sub.getBody(), fnEnv, dummyNba, ctx_.pathCond(), /*isSequential=*/false, {}, &retState);
 
     LeafValueList result;
     result.reserve(retLeaves.size());
@@ -332,7 +503,8 @@ StmtConverter::LeafValueList StmtConverter::executeFunctionBody(const ast::Subro
 }
 
 StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
-    const ast::SubroutineSymbol& sub, const std::vector<LeafValueList>& argValues) {
+    const ast::SubroutineSymbol& sub, const std::vector<LeafValueList>& argValues,
+    const ConvertContext::Env& callerEnv) {
     if (sub.subroutineKind != ast::SubroutineKind::Function)
         throw ConvertError("only user-defined functions are supported (not tasks): " +
                            std::string(sub.name));
@@ -353,7 +525,7 @@ StmtConverter::LeafValueList StmtConverter::convertFunctionCall(
         throw ConvertError("argument count mismatch in call to function: " +
                            std::string(sub.name));
 
-    ConvertContext::Env fnEnv;
+    ConvertContext::Env fnEnv = callerEnv;
     for (size_t i = 0; i < formalArgs.size(); ++i) {
         const auto* formal = formalArgs[i];
         auto leaves = TypeConverter::flattenLeaves(formal->getType());
@@ -426,6 +598,28 @@ void StmtConverter::convertVarDecl(const ast::VariableDeclStatement& decl,
     auto leaves = TypeConverter::flattenLeaves(decl.symbol.getType());
     if (leaves.empty())
         throw ConvertError("unsupported local variable type: " + std::string(decl.symbol.name));
+    const bool isStatic = decl.symbol.lifetime == ast::VariableLifetime::Static;
+    if (isStatic && region_ == Region::Clocked) {
+        if (ctx_.findSignal(ConvertContext::EnvKey{&decl.symbol, leaves[0].suffix}))
+            return; // initialized once, before simulation starts
+        ConvertContext::LeafValueList vals;
+        if (const auto* init = decl.symbol.getInitializer())
+            vals = exprConverter_.convertAggregate(*init, {});
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            const auto id =
+                ctx_.registerPersistentLocal(decl.symbol, leaves[i].suffix, leaves[i].sort);
+            if (!vals.empty())
+                ctx_.bindExplicitInit(id, vals.at(i).second, /*fromVarDecl=*/true);
+            else if (!leaves[i].fourState)
+                ctx_.bindExplicitInit(id, TypeConverter::defaultZero(leaves[i].sort),
+                                      /*fromVarDecl=*/true);
+        }
+        return;
+    }
+    if (isStatic && region_ != Region::Initial) {
+        bindUnassigned(decl.symbol, decl.symbol.getType(), isStatic, blockingEnv);
+        return;
+    }
     if (const auto* init = decl.symbol.getInitializer()) {
         auto vals = exprConverter_.convertAggregate(*init, blockingEnv);
         if (vals.size() != leaves.size())
@@ -436,15 +630,116 @@ void StmtConverter::convertVarDecl(const ast::VariableDeclStatement& decl,
                 TypeConverter::coerceSort(vals[i].second, leaves[i].sort);
         }
     } else {
-        for (const auto& leaf : leaves) {
-            blockingEnv[ConvertContext::EnvKey{&decl.symbol, leaf.suffix}] =
-                TypeConverter::defaultZero(leaf.sort);
+        bindUnassigned(decl.symbol, decl.symbol.getType(), /*isStatic=*/false, blockingEnv);
+    }
+}
+
+void StmtConverter::bindUnassigned(const ast::Symbol& var, const ast::Type& type, bool isStatic,
+                                   ConvertContext::Env& env) {
+    // A static variable holds whatever an earlier execution left in it, an automatic one its
+    // default: 0 for `real` and 2-state types, X otherwise.
+    for (const auto& leaf : TypeConverter::flattenLeaves(type)) {
+        env[ConvertContext::EnvKey{&var, leaf.suffix}] =
+            isStatic || leaf.fourState ? ctx_.uninitializedLocal(var, leaf.suffix, leaf.sort)
+                                       : TypeConverter::defaultZero(leaf.sort);
+    }
+}
+
+void StmtConverter::convertCallStatement(const ast::CallExpression& call,
+                                         ConvertContext::Env& blockingEnv,
+                                         ConvertContext::Env& nbaEnv, bool isSequential) {
+    if (call.isSystemCall()) {
+        // Output during simulation has no effect on the design.
+        static const std::unordered_set<std::string_view> kIgnored{
+            "$display", "$write", "$strobe", "$monitor", "$info", "$warning"};
+        if (kIgnored.contains(call.getSubroutineName()))
+            return;
+        throw ConvertError("unsupported system task: " + std::string(call.getSubroutineName()));
+    }
+    const auto* subPtr = std::get<const ast::SubroutineSymbol*>(call.subroutine);
+    if (!subPtr)
+        throw ConvertError("invalid subroutine call target");
+    const auto& sub = *subPtr;
+    if (sub.subroutineKind == ast::SubroutineKind::Function && !sub.getReturnType().isVoid())
+        throw ConvertError("the result of function '" + std::string(sub.name) + "' is not used");
+    const uint32_t maxInlineDepth = ctx_.options().maxInlineDepth;
+    if (fnCallDepth_ >= maxInlineDepth) {
+        throw ConvertError("recursive call exceeded maximum inline depth (" +
+                           std::to_string(maxInlineDepth) +
+                           "; configurable via max_inline_depth): " + std::string(sub.name));
+    }
+    DepthGuard guard(fnCallDepth_);
+
+    if (region_ == Region::Combinational && sub.subroutineKind == ast::SubroutineKind::Task) {
+        OuterReadFinder reads(ctx_);
+        sub.getBody().visit(reads);
+        if (reads.found) {
+            ctx_.addWarning("task '" + std::string(sub.name) + "' reads '" +
+                            std::string(reads.found->name) +
+                            "', but a combinational block is not sensitive to variables read "
+                            "inside a task (IEEE 1800 9.2.2.2.1); simulators may keep an old "
+                            "value where FormalRNM updates it");
         }
+    }
+
+    // slang passes `lhs = <EmptyArgument>` for output and inout arguments.
+    const auto formals = sub.getArguments();
+    const auto actuals = call.arguments();
+    if (formals.size() != actuals.size())
+        throw ConvertError("argument count mismatch in call to: " + std::string(sub.name));
+    std::vector<const ast::Expression*> outputs(formals.size(), nullptr);
+    std::vector<LeafValueList> inputs(formals.size());
+    for (size_t i = 0; i < formals.size(); ++i) {
+        const auto dir = formals[i]->direction;
+        if (dir == ast::ArgumentDirection::Ref)
+            throw ConvertError("ref arguments are not supported: " + std::string(sub.name));
+        if (dir != ast::ArgumentDirection::In) {
+            const auto* assign = actuals[i]->as_if<ast::AssignmentExpression>();
+            if (!assign)
+                throw ConvertError("unsupported output argument in call to: " +
+                                   std::string(sub.name));
+            outputs[i] = &assign->left();
+        }
+        if (dir != ast::ArgumentDirection::Out)
+            inputs[i] = exprConverter_.convertAggregate(outputs[i] ? *outputs[i] : *actuals[i],
+                                                        blockingEnv);
+    }
+    const bool isStatic = sub.defaultLifetime == ast::VariableLifetime::Static;
+    for (size_t i = 0; i < formals.size(); ++i) {
+        const auto leaves = TypeConverter::flattenLeaves(formals[i]->getType());
+        if (formals[i]->direction == ast::ArgumentDirection::Out) {
+            bindUnassigned(*formals[i], formals[i]->getType(), isStatic, blockingEnv);
+            continue;
+        }
+        if (leaves.size() != inputs[i].size())
+            throw ConvertError("argument shape mismatch in call to: " + std::string(sub.name));
+        for (size_t k = 0; k < leaves.size(); ++k) {
+            blockingEnv[ConvertContext::EnvKey{formals[i], leaves[k].suffix}] =
+                TypeConverter::coerceSort(inputs[i][k].second, leaves[k].sort);
+        }
+    }
+
+    ReturnState ret;
+    ret.returnType = &sub.getReturnType();
+    ret.returned = ir::mkFalse();
+    convert(sub.getBody(), blockingEnv, nbaEnv, ctx_.pathCond(), isSequential, {}, &ret);
+
+    for (size_t i = 0; i < formals.size(); ++i) {
+        const auto leaves = TypeConverter::flattenLeaves(formals[i]->getType());
+        LeafValueList result;
+        for (const auto& leaf : leaves) {
+            const ConvertContext::EnvKey key{formals[i], leaf.suffix};
+            result.emplace_back(leaf.suffix, blockingEnv.at(key));
+            blockingEnv.erase(key);
+        }
+        if (outputs[i])
+            writeAggregateTarget(*outputs[i], result, blockingEnv, blockingEnv);
     }
 }
 
 void StmtConverter::convertStepExpr(const ast::Expression& expr, ConvertContext::Env& blockingEnv,
                                     ConvertContext::Env& nbaEnv, bool isSequential) {
+    const PendingNbaScope pending(pendingNba_, isSequential ? &nbaEnv : nullptr);
     if (expr.kind == ast::ExpressionKind::Assignment) {
         const auto& assign = expr.as<ast::AssignmentExpression>();
         if (assign.timingControl != nullptr) {
@@ -500,6 +795,11 @@ void StmtConverter::convertStepExpr(const ast::Expression& expr, ConvertContext:
             writeTarget(u.operand(), next, blockingEnv, blockingEnv);
             return;
         }
+    }
+
+    if (expr.kind == ast::ExpressionKind::Call) {
+        convertCallStatement(expr.as<ast::CallExpression>(), blockingEnv, nbaEnv, isSequential);
+        return;
     }
 
     throw ConvertError("unsupported non-assignment expression statement");

@@ -31,6 +31,9 @@ struct TransitionSystem {
     std::vector<const Property*> assumes() const { return filter(Property::Kind::Assume); }
     std::vector<const Property*> covers() const { return filter(Property::Kind::Cover); }
     std::vector<const Property*> checkables() const;
+    /// The asserts and covers that `name` refers to (see `matchPropertyName`), or all of them.
+    /// Throws std::runtime_error if a name is given but nothing matches.
+    std::vector<const Property*> selectCheckables(const std::optional<std::string>& name) const;
     bool hasState() const;
 
 private:

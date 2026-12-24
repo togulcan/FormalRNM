@@ -126,11 +126,10 @@ VacuityReport VacuityChecker::check(const CheckOptions& options) const {
     report.depth = options.depth;
     report.warnings = ts_.warnings;
 
-    std::vector<const ir::Property*> targets;
-    for (const auto* prop : ts_.asserts()) {
-        if (options.property && prop->name != *options.property)
-            continue;
-        targets.push_back(prop);
+    std::vector<const ir::Property*> targets = ts_.asserts();
+    if (options.property) {
+        targets = ir::selectByPropertyName(targets, *options.property,
+                                           [](const ir::Property* p) { return p->name; });
     }
 
     if (options.property && targets.empty())

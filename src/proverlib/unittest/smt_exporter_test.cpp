@@ -376,3 +376,54 @@ TEST_CASE("SmtExporter writeFile and error handling", "[smt]") {
     std::filesystem::remove(outPath, ec);
     CHECK_THROWS(writeSmtFile("/nonexistent_dir_formalrnm/out.smt2", ts));
 }
+
+TEST_CASE("Assumptions that end every trace do not hide earlier hits in exported scripts",
+          "[smt]") {
+    // cnt = 0, 1, 2, ... and `assume cnt < 3`: no trace is longer than three cycles.
+    TransitionSystem ts;
+    ts.top = "dead_end";
+    const auto id =
+        ts.addSignal({.name = "cnt", .sort = Sort::bv(3, false), .kind = SignalKind::State});
+    const auto cnt = ts.ref(id);
+    ts.signals[id].init = mkBV(0, 3);
+    ts.signals[id].next = mkExpr(Op::Add, Sort::bv(3, false), {cnt, mkBV(1, 3)});
+    const auto add = [&](Property::Kind kind, const char* name, ExprPtr cond) {
+        ts.properties.push_back({.kind = kind, .name = name, .cond = std::move(cond)});
+    };
+    const auto cmp = [&](Op op, uint64_t value) {
+        return mkExpr(op, Sort::boolean(), {cnt, mkBV(value, 3)});
+    };
+    add(Property::Kind::Assume, "m_stop", cmp(Op::Lt, 3));
+    add(Property::Kind::Assert, "a_not_one", cmp(Op::Ne, 1));
+    add(Property::Kind::Assert, "a_not_four", cmp(Op::Ne, 4));
+    add(Property::Kind::Cover, "c_two", cmp(Op::Eq, 2));
+    add(Property::Kind::Cover, "c_four", cmp(Op::Eq, 4));
+
+    const auto smt2 = [&](const char* name, uint32_t depth, bool assumes = true) {
+        return trim(evalWithZ3(exportSmt(ts, {.format = SmtFormat::Smt2,
+                                              .depth = depth,
+                                              .property = name,
+                                              .includeAssumes = assumes})));
+    };
+    CHECK(smt2("a_not_one", 1) == "unsat");
+    CHECK(smt2("c_two", 2) == "unsat");
+    for (uint32_t depth : {3u, 4u, 6u}) {
+        INFO("depth " << depth);
+        // Within the assumptions: found, however deep the unrolling is.
+        CHECK(smt2("a_not_one", depth) == "sat");
+        CHECK(smt2("c_two", depth) == "sat");
+        // After the assumptions fail: not reachable.
+        CHECK(smt2("a_not_four", depth) == "unsat");
+        CHECK(smt2("c_four", depth) == "unsat");
+    }
+    CHECK(smt2("a_not_four", 6, false) == "sat");
+    CHECK(smt2("c_four", 6, false) == "sat");
+    // The unbounded format gives the same answers (HORN: "unsat" = violation).
+    const auto chc = [&](const char* name) {
+        return trim(evalWithZ3(exportSmt(ts, {.format = SmtFormat::Chc, .property = name})));
+    };
+    CHECK(chc("a_not_one") == "unsat");
+    CHECK(chc("c_two") == "unsat");
+    CHECK(chc("a_not_four") == "sat");
+    CHECK(chc("c_four") == "sat");
+}

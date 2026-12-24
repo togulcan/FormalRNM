@@ -18,6 +18,7 @@ class SVInt;
 namespace slang::ast {
 enum class BinaryOperator;
 class AssignmentPatternExpressionBase;
+class BinaryExpression;
 class CallExpression;
 class ConcatenationExpression;
 class ConditionalExpression;
@@ -26,6 +27,7 @@ class Expression;
 class MemberAccessExpression;
 class RangeSelectExpression;
 class ReplicationExpression;
+class Type;
 class UnaryExpression;
 class ValueExpressionBase;
 } // namespace slang::ast
@@ -52,6 +54,20 @@ public:
         bool hasSlice = false;
         uint32_t hi = 0;
         uint32_t lo = 0;
+    };
+
+    /// One non-concatenation target of an assignment and the value it receives.
+    struct TargetPart {
+        const slang::ast::Expression* expr = nullptr;
+        ResolvedPath path;
+        ir::ExprPtr value;
+    };
+
+    /// One element that an assignment target with indices computed at run time may denote.
+    struct DynamicTarget {
+        ir::ExprPtr cond; ///< Holds if this element is the one selected.
+        ResolvedPath path;
+        uint32_t skip = 0; ///< Low bits of the assigned value that fall below the variable.
     };
 
     explicit ExprConverter(ConvertContext& ctx);
@@ -84,8 +100,42 @@ public:
     std::optional<ResolvedPath> tryResolvePath(const slang::ast::Expression& expr,
                                                const ConvertContext::Env& env);
     ResolvedPath resolvePath(const slang::ast::Expression& expr, const ConvertContext::Env& env);
+    /// Splits `{a, b[3:0], {c, d}} = rhs` into its parts, most significant first; any other
+    /// target yields a single part. All paths are resolved before anything is written.
+    std::vector<TargetPart> splitTarget(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs,
+                                        const ConvertContext::Env& env);
+
+    /// All elements that `lhs` may denote, with mutually exclusive conditions. If none holds,
+    /// an index is out of range and the assignment has no effect.
+    std::vector<DynamicTarget> dynamicTargets(const slang::ast::Expression& lhs,
+                                              const ConvertContext::Env& env);
 
 private:
+    struct IndexChoices {
+        std::vector<std::pair<ir::ExprPtr, int32_t>> values; ///< `index == i`, and `i` itself.
+        bool exhaustive = false; ///< The index cannot take any other value.
+    };
+    struct SliceChoice {
+        ir::ExprPtr cond;
+        uint32_t hi = 0; ///< Selected bits, clipped to the variable.
+        uint32_t lo = 0;
+        uint32_t skip = 0; ///< Selected bits below the variable.
+    };
+    struct SliceChoices {
+        std::vector<SliceChoice> slices;
+        bool exhaustive = false;
+    };
+
+    static uint32_t packedElementWidth(const slang::ast::Type& type);
+    IndexChoices indexChoices(const ir::ExprPtr& index, int64_t first, int64_t last) const;
+    SliceChoices sliceChoices(const slang::ast::RangeSelectExpression& sel,
+                              const ConvertContext::Env& env);
+    ir::ExprPtr outOfRangeRead(const ir::Sort& sort, const slang::ast::Expression& expr);
+    LeafValueList convertDynamicElement(const slang::ast::ElementSelectExpression& sel,
+                                        const ConvertContext::Env& env);
+    ir::ExprPtr convertPower(const slang::ast::BinaryExpression& b, const ir::ExprPtr& base,
+                             const ir::Sort& resultSort, const ConvertContext::Env& env);
+    ir::ExprPtr convertNode(const slang::ast::Expression& expr, const ConvertContext::Env& env);
     /// Converts a literal/constant, modelling X/Z bits as a fresh arbitrary value.
     ir::ExprPtr convertInteger(const slang::SVInt& sv, const slang::ast::Expression& expr);
     ir::ExprPtr convertNamedValue(const slang::ast::ValueExpressionBase& nv,

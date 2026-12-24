@@ -3,6 +3,9 @@
 
 #include <toml++/toml.hpp>
 
+#include <array>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +40,19 @@ bool parseStrictBool(const toml::node& node, const std::string& keyName) {
     if (!b)
         throw std::runtime_error("'" + keyName + "' must be a boolean");
     return b->get();
+}
+
+/// Shortest text that reads back as the same number, and as a real literal: an untyped parameter
+/// takes the type of its override, so `2.0` must not turn into the integer `2`.
+std::string formatRealParam(double value) {
+    if (!std::isfinite(value))
+        throw std::runtime_error("parameters in [design.params] must be finite");
+    std::array<char, 64> buf{};
+    const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+    std::string text(buf.data(), res.ptr);
+    if (text.find_first_of(".e") == std::string::npos)
+        text += ".0";
+    return text;
 }
 
 std::vector<std::string> parseStringArray(const toml::node& node, const std::string& keyName) {
@@ -90,12 +106,10 @@ void parseDesignSection(const toml::table& designTbl, const std::filesystem::pat
         for (const auto& [k, v] : *paramsTbl) {
             if (auto s = v.value<std::string>()) {
                 out.params[std::string(k.str())] = *s;
-            } else if (auto i = v.value<int64_t>()) {
-                out.params[std::string(k.str())] = std::to_string(*i);
-            } else if (auto d = v.value<double>()) {
-                std::ostringstream oss;
-                oss << *d;
-                out.params[std::string(k.str())] = oss.str();
+            } else if (const auto* i = v.as_integer()) {
+                out.params[std::string(k.str())] = std::to_string(i->get());
+            } else if (const auto* d = v.as_floating_point()) {
+                out.params[std::string(k.str())] = formatRealParam(d->get());
             } else {
                 throw std::runtime_error("parameter '" + std::string(k.str()) +
                                          "' in [design.params] must be a string, int, or float");

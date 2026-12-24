@@ -1,6 +1,7 @@
 add_executable(proverlib_tests coi_test.cpp bmc_test.cpp kinduction_test.cpp
                                vacuity_cover_test.cpp vcd_test.cpp
-                               smt_exporter_test.cpp spacer_test.cpp)
+                               smt_exporter_test.cpp spacer_test.cpp
+                               property_selection_test.cpp)
 target_include_directories(proverlib_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(proverlib_tests PRIVATE formalrnm::proverlib
                                               Catch2::Catch2WithMain)

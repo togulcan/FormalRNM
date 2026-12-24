@@ -340,6 +340,19 @@ TEST_CASE("runCli check/run end-to-end exit codes on uvlo_monitor", "[cli][e2e]"
         CHECK(rAssume.code == 1);
         CHECK(rAssume.out.find("[WARN] assumptions become unsatisfiable at cycle 0") !=
               std::string::npos);
+
+        // Contradictory assumptions make every assertion hold, which is no success either way.
+        auto rAssumeLax = invoke({"formalrnm", "check",
+                                  FORMALRNM_DESIGNS_DIR "/contradictory_assumes.sv", "--depth",
+                                  "5"});
+        CHECK(rAssumeLax.code == 1);
+    }
+
+    SECTION("a design without properties is not a success") {
+        auto r = invoke({"formalrnm", "check", FORMALRNM_DESIGNS_DIR "/no_properties.sv"});
+        INFO("stdout:\n" << r.out << "\nstderr:\n" << r.err);
+        CHECK(r.code == 1);
+        CHECK(r.out.find("no assert or cover properties") != std::string::npos);
     }
 
     SECTION("CLI Wave 2 solver limits, jobs, simple-path, and conversion caps") {

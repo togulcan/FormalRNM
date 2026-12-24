@@ -15,6 +15,7 @@
 namespace slang::ast {
 class Expression;
 class InstanceSymbol;
+class PrimitiveInstanceSymbol;
 class ProceduralBlockSymbol;
 class Scope;
 class SignalEventControl;
@@ -45,10 +46,15 @@ private:
                          bool isTop);
     void collectScope(const slang::ast::Scope& scope, const std::string& prefix,
                       const std::unordered_map<const slang::ast::Symbol*, bool>& topPorts);
+    void collectMember(const slang::ast::Symbol& member, const std::string& prefix, bool isTopPort);
     void collectChildInOutAliases(const slang::ast::InstanceSymbol& child);
 
-    void convertInstance(const slang::ast::InstanceSymbol& inst);
-    void convertScope(const slang::ast::Scope& scope);
+    /// Converts the contents of an instance or generate scope. `prefix` is its hierarchical name
+    /// followed by a dot (empty for the top module).
+    void convertScope(const slang::ast::Scope& scope, const std::string& prefix);
+    void convertDeclaration(const slang::ast::Symbol& member);
+    void convertBehavior(const slang::ast::Symbol& member, const std::string& prefix);
+    void convertGate(const slang::ast::PrimitiveInstanceSymbol& gate);
     void convertChildPortConnections(const slang::ast::InstanceSymbol& child);
     void convertContinuousAssign(const slang::ast::Expression& expr, const std::string& loc);
     void assignContinuousLhs(const slang::ast::Expression& lhs, const ir::ExprPtr& rhs,
