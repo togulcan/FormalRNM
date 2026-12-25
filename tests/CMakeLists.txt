@@ -46,8 +46,9 @@ add_test(NAME "audit: spacer" COMMAND verification_audit_tests "[spacer]")
 # Z3 is built without frame pointers, so ASan's fast unwinder stops at `memory::allocate` and the
 # LeakSanitizer suppression in spacer_audit_test.cpp could not match the leaking function.
 # The slow unwinder is affordable only with few frames, and not for the other audit tests.
+# It also uses up some of the frames itself: with malloc_context_size=5, GCC 15 records only 3.
 set_tests_properties("audit: spacer" PROPERTIES ENVIRONMENT_MODIFICATION
-    "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=5")
+    "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=10")
 
 # --- Proof engines against exhaustive explicit-state search ------------------
 add_executable(engine_oracle_tests engine_oracle_test.cpp)
@@ -109,7 +110,7 @@ add_test(NAME "oracle: nonlinear systems" COMMAND proven_cycles_tests "[oracle]"
 set_tests_properties(
   "oracle: proven cycles" "oracle: proven cycles in k-induction" "oracle: nonlinear systems"
   PROPERTIES ENVIRONMENT_MODIFICATION
-             "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=5")
+             "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=10")
 
 # --- Traces with irrational numbers -------------------------------------------
 add_executable(irrational_trace_tests irrational_trace_test.cpp)

@@ -41,7 +41,9 @@ proc final_values {path} {
 }
 
 proc expect_near {what value expected} {
-    if {abs($value - $expected) > 1e-12 * max(1.0, abs($expected))} {
+    # Not `max`, which Tcl defines in init.tcl; the embedded interpreter may not find that file.
+    set scale [expr {abs($expected) > 1.0 ? abs($expected) : 1.0}]
+    if {abs($value - $expected) > 1e-12 * $scale} {
         error "REGRESSION FAILED: $what is $value, expected $expected"
     }
     puts "  OK: $what = $value"
