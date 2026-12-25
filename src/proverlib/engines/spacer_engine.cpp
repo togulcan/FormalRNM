@@ -17,7 +17,8 @@ namespace {
 
 using namespace prover;
 
-/// Searches beyond `fromCycle` for the trace of a violation that Spacer reported.
+/// Searches for the trace of a violation that Spacer reported. The cycles before `fromCycle` must
+/// be known to have none.
 std::optional<Counterexample> findDeepTrace(const PropertyTarget& target, uint32_t fromCycle,
                                             const SolverLimits& limits) {
     const auto deadline =
@@ -25,14 +26,17 @@ std::optional<Counterexample> findDeepTrace(const PropertyTarget& target, uint32
     UnrollingSession session(target.ts(), limits, "d");
     for (uint32_t t = 0; std::chrono::steady_clock::now() < deadline; ++t) {
         session.step(t, /*constrainInit=*/true);
-        if (t < fromCycle)
+        const z3::expr goal = encodeGoal(session, target.property(), t);
+        if (t < fromCycle) {
+            session.addConstraint(!goal);
             continue;
-        GoalCheckResult chk =
-            session.checkGoal(encodeGoal(session, target.property(), t), t, /*extractTrace=*/true);
+        }
+        GoalCheckResult chk = session.checkGoal(goal, t, /*extractTrace=*/true);
         if (chk.status == z3::sat)
             return target.lift(std::move(*chk.trace), limits.timeoutMs);
         if (chk.status == z3::unknown)
             break;
+        session.addConstraint(!goal);
     }
     return std::nullopt;
 }

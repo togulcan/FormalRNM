@@ -21,6 +21,7 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
 - FormalRNM's `QF_BV` + `QF_LRA` decidability applies when real multiplications and divisions use **constant coefficients** (linear real arithmetic, including constant-conductance EEnet resolution).
 - Multiplying or dividing two symbolic `real` signals produces **nonlinear real arithmetic** (`QF_NRA`), and combining nonlinear reals with bit-vector↔real domain bridges (`$itor`, `$rtoi`, implicit rounding) introduces nonlinear integer-real arithmetic (`QF_NIRA`).
 - On nonlinear formulas, Z3 may return `UNKNOWN` (reported explicitly as `[UNKNOWN]` rather than silently treated as a pass).
+- The bounded search keeps the fact that a property holds in the cycles before the current one. This changes no verdict, but it lets many nonlinear designs reach a much larger depth. If the depth is still out of reach, try `--engine kinduction`: an invariant that is inductive needs only a few cycles.
 
 ## 3. Clock Model
 

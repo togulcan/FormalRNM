@@ -28,8 +28,8 @@ PropertySearch::PropertySearch(const ir::TransitionSystem& origTs, const ir::Pro
 
 void PropertySearch::step(UnrollingSession& session, uint32_t t) {
     const ir::Property& prop = target_.property();
-    GoalCheckResult found =
-        session.checkGoal(encodeGoal(session, prop, t), t, /*extractTrace=*/true);
+    const z3::expr goal = encodeGoal(session, prop, t);
+    GoalCheckResult found = session.checkGoal(goal, t, /*extractTrace=*/true);
     switch (found.status) {
         case z3::sat:
             result_.status = result_.isCover() ? CheckStatus::Covered : CheckStatus::Fail;
@@ -45,6 +45,9 @@ void PropertySearch::step(UnrollingSession& session, uint32_t t) {
         case z3::unsat:
             if (options_.checkVacuity && !result_.isCover())
                 trigger_.check(session, prop, t);
+            // This follows from the constraints so far, but the solver would have to find it again
+            // for every later cycle. With products of signals, that takes exponentially longer.
+            session.addConstraint(!goal);
             return;
     }
 }

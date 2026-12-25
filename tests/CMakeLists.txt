@@ -94,6 +94,23 @@ target_link_libraries(real_mux_oracle_tests PRIVATE formalrnm::frontend_testing
 formalrnm_apply_warnings(real_mux_oracle_tests)
 add_test(NAME "oracle: real multiplexers" COMMAND real_mux_oracle_tests)
 
+# --- Search with proven cycles against known failures and exact enumeration ---
+add_executable(proven_cycles_tests proven_cycles_test.cpp)
+target_link_libraries(proven_cycles_tests PRIVATE formalrnm::frontend_testing
+                                                  formalrnm::proverlib
+                                                  Catch2::Catch2WithMain)
+formalrnm_apply_warnings(proven_cycles_tests)
+add_test(NAME "oracle: proven cycles"
+         COMMAND proven_cycles_tests "[proven_cycles]~[kinduction]~[oracle]")
+add_test(NAME "oracle: proven cycles in k-induction"
+         COMMAND proven_cycles_tests "[kinduction]")
+add_test(NAME "oracle: nonlinear systems" COMMAND proven_cycles_tests "[oracle]")
+# For the LeakSanitizer suppression in proven_cycles_test.cpp; see "audit: spacer".
+set_tests_properties(
+  "oracle: proven cycles" "oracle: proven cycles in k-induction" "oracle: nonlinear systems"
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=5")
+
 # --- IR simplifier: rewritten terms are proven equal to the originals ---------
 add_executable(simplify_oracle_tests simplify_oracle_test.cpp)
 target_link_libraries(simplify_oracle_tests PRIVATE formalrnm::proverlib
