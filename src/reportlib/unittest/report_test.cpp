@@ -52,6 +52,27 @@ TEST_CASE("TraceValue prints reals as exact decimals or as a fraction", "[report
     CHECK(str("1/18446744073709551616", 0x1p-64) == "1/18446744073709551616 (~5.42101e-20)");
 }
 
+TEST_CASE("TraceValue marks irrational numbers", "[report]") {
+    const std::string root = "(root-obj (+ (^ x 2) (- 2)) 2)";
+    const auto v = TraceValue::real(root, 1.4142135623730951);
+    CHECK(v.isIrrational());
+    CHECK(v.isReal());
+    CHECK_FALSE(v.isUnknown());
+    CHECK(v.rational == root); // the exact value stays available
+    CHECK(v.str() == "~1.41421 (irrational)");
+    CHECK(TraceValue::real("(root-obj (+ (^ x 2) (- 2)) 1)", -1.4142135623730951).str() ==
+          "~-1.41421 (irrational)");
+    CHECK(TraceValue::real("(root-obj (+ (* 4 (^ x 2)) (- 1/7)) 2)", 1.25e-30).str() ==
+          "~1.25e-30 (irrational)");
+
+    for (const char* rational : {"0", "3", "-3", "2.5", "1/3", "-22/7"})
+        CHECK_FALSE(TraceValue::real(rational, 1.0).isIrrational());
+    CHECK_FALSE(TraceValue::unknownReal().isIrrational());
+    CHECK(TraceValue::unknownReal().str() == "?");
+    CHECK_FALSE(TraceValue::bv("101").isIrrational());
+    CHECK_FALSE(TraceValue::unknownBV(3).isIrrational());
+}
+
 TEST_CASE("formatReport formats PASS and UNKNOWN statuses consistently", "[report]") {
     TransitionSystem ts;
     ts.top = "fmt_rep";

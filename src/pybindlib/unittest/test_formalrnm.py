@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Unit tests for FormalRNM Python (nanobind) bindings."""
 
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -137,6 +138,9 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertAlmostEqual(fr.parse_sv_value("-0.05"), -0.05)
         self.assertAlmostEqual(fr.parse_sv_value("121/50"), 2.42)
         self.assertEqual(fr.parse_sv_value(str(fr.TraceValue.real("-1/3", -1 / 3))), -1 / 3)
+        root = fr.TraceValue.real("(root-obj (+ (^ x 2) (- 2)) 1)", -math.sqrt(2))
+        self.assertAlmostEqual(fr.parse_sv_value(str(root)), -math.sqrt(2), places=5)
+        self.assertEqual(fr.parse_sv_value("~x (irrational) y"), "~x (irrational) y")
         self.assertEqual(fr.parse_sv_value("x"), "x")
 
     def test_cex_to_waveforms(self):
@@ -221,6 +225,34 @@ class TestFormalRnmPythonBindings(unittest.TestCase):
         self.assertEqual(report["p_exact"].cex.float_replay, fr.FloatReplay.NOT_REPRODUCED)
         self.assertEqual(report["p_both"].cex.float_replay, fr.FloatReplay.REPRODUCED)
         self.assertEqual([w.split(":")[0] for w in report.warnings], ["p_exact"])
+
+    def test_irrational_trace_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "root.sv")
+            with open(path, "w") as f:
+                f.write("module root(input real x, input logic [3:0] n, output real y);\n"
+                        "  always_comb y = 2.0 * x;\n"
+                        "  always_comb assume (x > 0.0);\n"
+                        "  always_comb p: assert (x * x != 2.0);\n"
+                        "endmodule\n")
+            session = fr.Session().read(path)
+            report = session.prove()
+        cex = report["p"].cex
+        self.assertEqual(cex.warning, "")
+        self.assertFalse(cex.has_unknown_signals)
+        x, n, y = cex.cycles[0].values
+        self.assertTrue(x.is_irrational and x.is_real and not x.is_unknown)
+        self.assertTrue(y.is_irrational)
+        self.assertFalse(n.is_irrational)
+        self.assertEqual(x.approx, math.sqrt(2))
+        self.assertEqual(y.approx, math.sqrt(8))
+        self.assertEqual(str(x), "~1.41421 (irrational)")
+        self.assertTrue(x.rational.startswith("(root-obj"))
+        self.assertFalse(fr.TraceValue.real("3/2", 1.5).is_irrational)
+        self.assertFalse(fr.TraceValue.unknown_real().is_irrational)
+        waves = fr.cex_to_waveforms(["x", "n", "y"], cex)
+        self.assertEqual(waves["x"], [math.sqrt(2)])
+        self.assertEqual(waves["y"], [math.sqrt(8)])
 
     def test_session_kinduction_unbounded_proof(self):
         s = fr.Session()

@@ -97,6 +97,8 @@ z3::expr RealIntBridge::roundedInt(ir::Op op, const z3::expr& r) {
 }
 
 z3::expr RealIntBridge::lowBits(const z3::expr& k, uint32_t width) {
+    if (style_ == LowBits::Direct)
+        return z3::int2bv(width, k);
     const std::string idx = aux_.next();
     z3::expr res = ctx_.bv_const(("__r2i_bv_" + idx).c_str(), width);
     const z3::expr q = ctx_.int_const(("__r2i_q_" + idx).c_str());

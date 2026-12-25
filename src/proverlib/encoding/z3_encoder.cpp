@@ -9,8 +9,10 @@
 
 namespace formalrnm::prover {
 
-Z3TsEncoder::Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix) :
-    ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)), aux_(symPrefix_), bridge_(ctx_, aux_) {
+Z3TsEncoder::Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix,
+                         LowBits lowBits) :
+    ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)), aux_(symPrefix_),
+    bridge_(ctx_, aux_, lowBits) {
     findAutonomousSignals();
 }
 

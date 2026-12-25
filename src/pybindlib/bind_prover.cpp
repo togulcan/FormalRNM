@@ -65,6 +65,7 @@ void bindProverTypes(nb::module_& m) {
         .def_prop_ro("is_real", &TraceValue::isReal)
         .def_prop_ro("is_bv", &TraceValue::isBV)
         .def_prop_ro("is_unknown", &TraceValue::isUnknown)
+        .def_prop_ro("is_irrational", &TraceValue::isIrrational)
         .def("as_uint", &TraceValue::asUint64)
         .def("__str__", &TraceValue::str)
         .def("__repr__", [](const TraceValue& v) { return "TraceValue(" + v.str() + ")"; });

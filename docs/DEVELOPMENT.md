@@ -178,6 +178,7 @@ ctest --preset conan-relwithdebinfo --output-on-failure -R "^oracle:"
 | --- | --- | --- |
 | `engine_oracle_test.cpp` | BMC, k-induction, Spacer, vacuity check, SMT-LIB2 export | Exhaustive search over all states of small systems |
 | `proven_cycles_test.cpp` | BMC and k-induction on designs with products of signals, with a failure in every cycle | Known failure cycles; exact enumeration of random systems |
+| `irrational_trace_test.cpp` | Irrational numbers in traces, also in rebuilt signals | Roots from `std::sqrt`, to the last bit |
 | `simplify_oracle_test.cpp` | IR simplifier, up to 80 bits and exact reals | The unsimplified term, by proof |
 | `real_mux_oracle_test.cpp` | Frontend rewriting of real expressions with conditionals | Exact rational values for every selector value |
 | `float_replay_oracle_test.cpp` | Floating-point replay of real expressions, to the last bit | slang's constant evaluation |

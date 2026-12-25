@@ -111,6 +111,15 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "ASAN_OPTIONS=string_append::fast_unwind_on_malloc=0:malloc_context_size=5")
 
+# --- Traces with irrational numbers -------------------------------------------
+add_executable(irrational_trace_tests irrational_trace_test.cpp)
+target_link_libraries(irrational_trace_tests PRIVATE formalrnm::frontend_testing
+                                                     formalrnm::proverlib
+                                                     formalrnm::replaylib
+                                                     Catch2::Catch2WithMain)
+formalrnm_apply_warnings(irrational_trace_tests)
+add_test(NAME "oracle: irrational traces" COMMAND irrational_trace_tests)
+
 # --- IR simplifier: rewritten terms are proven equal to the originals ---------
 add_executable(simplify_oracle_tests simplify_oracle_test.cpp)
 target_link_libraries(simplify_oracle_tests PRIVATE formalrnm::proverlib

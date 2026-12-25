@@ -8,6 +8,7 @@
 #include "rational.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -45,8 +46,8 @@ Value fromTrace(const TraceValue& v) {
     if (v.isUnknown())
         return {};
     if (v.isReal()) {
-        const auto real = ir::parseDouble(v.rational);
-        return real ? Value(*real) : Value(); // for example an irrational number
+        const auto real = v.isIrrational() ? v.approx : ir::parseDouble(v.rational);
+        return real && std::isfinite(*real) ? Value(*real) : Value();
     }
     std::vector<bool> bits(v.bits.size());
     for (size_t i = 0; i < bits.size(); ++i)

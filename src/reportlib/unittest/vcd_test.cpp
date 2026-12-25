@@ -130,6 +130,26 @@ TEST_CASE("writeVcd marks unknown BV as x, omits unknown Real, and emits $commen
     CHECK(out.find("rnan ") == std::string::npos);
 }
 
+TEST_CASE("writeVcd writes irrational numbers as decimals", "[vcd]") {
+    const auto ts = makeSampleTs();
+    Counterexample cex;
+    cex.failCycle = 1;
+    for (const double sign : {1.0, -1.0}) {
+        const auto root = TraceValue::real(
+            std::string("(root-obj (+ (^ x 2) (- 2)) ") + (sign > 0 ? "2)" : "1)"),
+            sign * 1.4142135623730951);
+        cex.cycles.push_back({.cycle = static_cast<uint32_t>(cex.cycles.size()),
+                              .values = {TraceValue::bv("1"), TraceValue::bv("0011"), root,
+                                         TraceValue::bv("0")}});
+    }
+    std::ostringstream os;
+    writeVcd(os, ts, cex, /*includeMonitors=*/false);
+    const std::string out = os.str();
+    CHECK(out.find("r1.414213562373095 ") != std::string::npos);
+    CHECK(out.find("r-1.414213562373095 ") != std::string::npos);
+    CHECK(out.find("root-obj") == std::string::npos);
+}
+
 TEST_CASE("VcdWriter stress: 200+ signals unique IDs, deep hierarchy scopes, wide 128-bit BV, and delta compression",
           "[vcd][stress]") {
     TransitionSystem ts;
