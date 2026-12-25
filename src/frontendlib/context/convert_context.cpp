@@ -32,7 +32,8 @@ ConvertContext::ConvertContext(Design& design, ConvertOptions options) :
     diag_(design.driver().sourceManager, ts_.warnings),
     symbols_(ts_),
     drivers_(ts_, diag_),
-    clocks_(ts_, symbols_, diag_, options_.multiClock) {
+    clocks_(ts_, symbols_, diag_, options_.multiClock),
+    delays_(ts_, clocks_, diag_) {
     ts_.top = std::string(design_.top().name);
     ts_.eventDriven = options_.multiClock;
 }
@@ -310,6 +311,13 @@ void ConvertContext::addProperty(ir::Property prop) {
         region->properties.push_back(ts_.properties.size() - 1);
 }
 
+void ConvertContext::checkOnlyAtStart(size_t property, bool isSettled) {
+    auto& prop = ts_.properties.at(property);
+    prop.enable = ir::mkAnd(atStart(), prop.enable);
+    if (!isSettled)
+        startProperties_.push_back(property);
+}
+
 void ConvertContext::truncateProperties(size_t count) {
     ts_.properties.resize(count);
     clocks_.truncateProperties(count);
@@ -345,11 +353,16 @@ void ConvertContext::finalizeAndValidate() {
     finalizing_ = true;
     drivers_.finalizeUndrivenBits();
     drivers_.finalizeInitializers();
+    for (const auto property : startProperties_)
+        ts_.properties.at(property).forEachExpr([&](ir::ExprPtr& e) { drivers_.readAtStart(e); });
     applyAsyncResets();
     clocks_.finalizeGlobalClock();
+    delays_.finalize();
     rejectCombinationalLoops(ts_);
-    if (clocks_.multiClock())
+    if (clocks_.multiClock()) {
         lowerClockRegions(ts_, clocks_.regions());
+        delays_.finishLowering();
+    }
     makePropertyNamesUnique();
 }
 

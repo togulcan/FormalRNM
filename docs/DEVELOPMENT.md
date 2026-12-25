@@ -160,6 +160,13 @@ With an ASan build, run it through CTest, which preloads the sanitizer runtime.
 
 `--random N` checks `N` generated designs per clock mode instead (`tests/cosim/random_design.py`; CTest runs 10 as `cosim: random designs`). Use a different `--first-random` to try new ones. A failure names its seed; reproduce it with `--random 1 --first-random SEED --keep DIR`.
 
+`tests/cosim/delays.py` generates testbenches with processes that contain delays, and compares every variable at every wake-up with the VCD file of Icarus (`cosim: delays`; needs no Python bindings).
+
+```bash
+# Search with new seeds
+python3 tests/cosim/delays.py --formalrnm build/RelWithDebInfo/src/formalrnm --first 1000 --count 500
+```
+
 ### Oracle Tests
 These compare FormalRNM with a small independent implementation on random inputs. Seeds are fixed, so failures are reproducible, and each test prints how many results it compared.
 

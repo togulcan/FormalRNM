@@ -116,6 +116,15 @@ if(Python3_Interpreter_FOUND)
                      ${_stress_args} --kind ${_kind})
     set_tests_properties("stress: ${_kind}" PROPERTIES LABELS "stress" PROCESSORS 4 TIMEOUT 600)
   endforeach()
+
+  # --- Processes with delays against Icarus -----------------------------------
+  if(IVERILOG_EXECUTABLE AND VVP_EXECUTABLE)
+    add_test(NAME "cosim: delays"
+             COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/cosim/delays.py"
+                     --formalrnm "$<TARGET_FILE:formalrnm>" --jobs 4
+                     --iverilog "${IVERILOG_EXECUTABLE}" --vvp "${VVP_EXECUTABLE}")
+    set_tests_properties("cosim: delays" PROPERTIES LABELS "cosim" PROCESSORS 4 TIMEOUT 600)
+  endif()
 endif()
 
 if(FORMALRNM_ENABLE_TCL)

@@ -170,8 +170,8 @@ expect_verdicts "initial assertions" {
     endmodule
 } {a_start HOLD a_after_delay HOLD a_wrong FAIL a_assumed HOLD a_not_ever FAIL}
 foreach {tag body message} {
-    long_delay        {initial begin #5ns; assert (x); end}            "delay control"
-    late_assignment   {initial begin #1ps; x = 1; end}                 "after a delay"
+    long_delay        {initial begin #5ns; assert (x); end}            "--multiclock"
+    late_assignment   {initial begin #1ps; x = 1; end}                 "--multiclock"
     initial_property  {initial assert property (@(posedge clk) x);}    "concurrent assertions"
 } {
     expect_rejected $tag "`timescale 1ns/1ps\nmodule m (input logic clk); logic x;\n$body\nendmodule" \

@@ -1,13 +1,89 @@
 // SPDX-License-Identifier: MIT
 #include "z3_encoder.hpp"
 
+#include "definition_order.hpp"
+#include "expr_visitor.hpp"
+
 #include <stdexcept>
 #include <utility>
 
 namespace formalrnm::prover {
 
 Z3TsEncoder::Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix) :
-    ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)), aux_(symPrefix_), bridge_(ctx_, aux_) {}
+    ts_(ts), ctx_(ctx), symPrefix_(std::move(symPrefix)), aux_(symPrefix_), bridge_(ctx_, aux_) {
+    findAutonomousSignals();
+}
+
+void Z3TsEncoder::findAutonomousSignals() {
+    const auto numSignals = static_cast<ir::SignalId>(ts_.signals.size());
+    std::vector<ir::ExprPtr> definitions(numSignals); // at cycle 0
+    std::vector<std::vector<ir::SignalId>> readers(numSignals);
+    for (ir::SignalId id = 0; id < numSignals; ++id) {
+        const auto& sig = ts_.signals[id];
+        if (sig.kind != ir::SignalKind::Input)
+            definitions[id] = sig.kind == ir::SignalKind::Wire ? sig.def : sig.init;
+        ir::VisitedSet visited;
+        sig.forEachExpr([&](const ir::ExprPtr& e) {
+            ir::forEachVar(e, visited, [&](ir::SignalId read) { readers[read].push_back(id); });
+        });
+    }
+    const auto order = ir::orderDefinitions(definitions);
+
+    std::vector<bool> isAutonomous(numSignals, false);
+    for (const auto id : order.acyclic)
+        isAutonomous[id] = true;
+    std::vector<ir::SignalId> work;
+    for (ir::SignalId id = 0; id < numSignals; ++id) {
+        if (!isAutonomous[id])
+            work.push_back(id);
+    }
+    while (!work.empty()) {
+        const auto id = work.back();
+        work.pop_back();
+        for (const auto reader : readers[id]) {
+            if (isAutonomous[reader]) {
+                isAutonomous[reader] = false;
+                work.push_back(reader);
+            }
+        }
+    }
+    for (const auto id : order.acyclic) {
+        if (isAutonomous[id])
+            autonomous_.push_back(id);
+    }
+}
+
+void Z3TsEncoder::computeKnownValues(uint32_t t) {
+    // A symbol that has been used already must keep its meaning.
+    if (t != numKnownCycles_ || cycles_.size() != t)
+        return;
+    ++numKnownCycles_;
+    const auto compute = [&](ir::SignalId id, const z3::expr& definition) {
+        const z3::expr value = definition.simplify();
+        if (!value.is_numeral())
+            return; // e.g. a division, which is defined by constraints
+        cycles_[t].vars[id] = value;
+        cycles_[t].isKnown[id] = true;
+    };
+    cycle(t);
+    const auto isState = [&](ir::SignalId id) {
+        return ts_.signals[id].kind == ir::SignalKind::State;
+    };
+    if (t > 0) {
+        for (const auto id : autonomous_) {
+            if (isState(id)) {
+                const auto& next = ts_.signals[id].next;
+                compute(id, next ? encodeExpr(t - 1, next) : sigVar(t - 1, id));
+            }
+        }
+    }
+    for (const auto id : autonomous_) {
+        if (!isState(id))
+            compute(id, encodeExpr(t, ts_.signals[id].def));
+        else if (t == 0)
+            compute(id, encodeExpr(0, ts_.signals[id].init));
+    }
+}
 
 z3::expr Z3TsEncoder::newVar(uint32_t t, ir::SignalId id) {
     const ir::Sort& sort = ts_.signals[id].sort;
@@ -22,7 +98,7 @@ Z3TsEncoder::Cycle& Z3TsEncoder::cycle(uint32_t t) {
         vars.reserve(ts_.signals.size());
         for (ir::SignalId id = 0; id < ts_.signals.size(); ++id)
             vars.push_back(newVar(created, id));
-        cycles_.push_back({std::move(vars), {}});
+        cycles_.push_back({std::move(vars), std::vector<bool>(ts_.signals.size()), {}});
     }
     return cycles_[t];
 }
@@ -31,8 +107,12 @@ z3::expr Z3TsEncoder::sigVar(uint32_t t, ir::SignalId id) { return cycle(t).vars
 
 void Z3TsEncoder::assertCycleConstraints(z3::solver& solver, uint32_t t, bool constrainInit,
                                          bool includeAssumes) {
+    if (constrainInit)
+        computeKnownValues(t);
     for (ir::SignalId id = 0; id < ts_.signals.size(); ++id) {
         const auto& sig = ts_.signals[id];
+        if (cycle(t).isKnown[id])
+            continue;
         const z3::expr var = sigVar(t, id);
         if (sig.kind == ir::SignalKind::Wire) {
             if (sig.def)

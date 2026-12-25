@@ -4,6 +4,7 @@
 
 #include "clock_tracker.hpp"
 #include "convert.hpp"
+#include "delay_schedule.hpp"
 #include "diagnostics.hpp"
 #include "env.hpp"
 #include "ir.hpp"
@@ -87,6 +88,7 @@ public:
     SignalDrivers& drivers() { return drivers_; }
     NetDrivers& nets() { return nets_; }
     ClockTracker& clocks() { return clocks_; }
+    DelaySchedule& delays() { return delays_; }
     LocalSignals& locals() { return locals_; }
 
     /// Variables that only count loop iterations. They have no signal.
@@ -133,8 +135,6 @@ public:
     /// A register that observes the design for an assertion or a sampled value function.
     ir::SignalId synthesizeMonitor(const std::string& prefix, const ir::Sort& sort,
                                    const ir::ExprPtr& init, const ir::ExprPtr& next);
-    /// True in cycle 0 (tick 0 in multi-clock mode) only.
-    ir::ExprPtr atStart();
     /// A one-bit monitor for a pending evaluation attempt, which `disable iff` cancels.
     ir::SignalId synthesizeObligation(const std::string& prefix, const ir::ExprPtr& next);
     /// Turns `disable iff` into a signal that is observed at every tick, not sampled.
@@ -159,6 +159,9 @@ public:
     std::string nextPropertyName(ir::Property::Kind kind, bool concurrent,
                                  const std::string& label);
     void addProperty(ir::Property prop);
+    /// Limits a property to cycle 0. Unless it checks settled values, it reads those that hold
+    /// before non-blocking assignments at time 0 take effect.
+    void checkOnlyAtStart(size_t property, bool isSettled);
     /// Drops properties added after `count` (used when a branch is converted speculatively).
     void truncateProperties(size_t count);
 
@@ -235,6 +238,8 @@ public:
     };
 
 private:
+    /// True in cycle 0 (tick 0 in multi-clock mode) only.
+    ir::ExprPtr atStart();
     void applyAsyncResets();
     void makePropertyNamesUnique();
 
@@ -246,6 +251,7 @@ private:
     SignalDrivers drivers_;
     NetDrivers nets_;
     ClockTracker clocks_;
+    DelaySchedule delays_; ///< Multi-clock mode only.
     LocalSignals locals_;
     std::unordered_set<const slang::ast::Symbol*> loopCounters_;
 
@@ -254,6 +260,7 @@ private:
     uint32_t propCounter_ = 0;
     uint32_t monCounter_ = 0;
     std::optional<ir::SignalId> atStart_;
+    std::vector<size_t> startProperties_; ///< Properties that do not check settled values.
     uint32_t unknownCounter_ = 0;
     bool finalizing_ = false;
 

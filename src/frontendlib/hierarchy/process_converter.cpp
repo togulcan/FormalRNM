@@ -5,6 +5,7 @@
 #include "expr_visitor.hpp"
 #include "loop_check.hpp"
 #include "stmt_converter.hpp"
+#include "substitution.hpp"
 #include "type_converter.hpp"
 
 #include <slang/ast/Statement.h>
@@ -12,9 +13,14 @@
 #include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/statements/MiscStatements.h>
 #include <slang/ast/symbols/BlockSymbols.h>
+#include <slang/ast/symbols/VariableSymbols.h>
+#include <slang/ast/types/Type.h>
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -31,6 +37,10 @@ void ProcessConverter::convert(const ast::ProceduralBlockSymbol& proc) {
         stmt_.convert(body, {env, env, ir::mkTrue()});
         return;
     }
+    if (TimedProcessBuilder::applies(proc)) {
+        convertTimed(TimedProcessBuilder(ctx_).build(proc));
+        return;
+    }
     switch (proc.procedureKind) {
         case ast::ProceduralBlockKind::AlwaysComb: convertCombinational(body, loc); return;
         case ast::ProceduralBlockKind::AlwaysLatch:
@@ -42,7 +52,9 @@ void ProcessConverter::convert(const ast::ProceduralBlockSymbol& proc) {
         case ast::ProceduralBlockKind::Always:
             convertSequential(body, /*isAlwaysFF=*/false, loc);
             return;
-        case ast::ProceduralBlockKind::Initial: convertInitial(body, loc); return;
+        case ast::ProceduralBlockKind::Initial:
+            convertInitial({.start = {{&body, {}}}}, loc);
+            return;
         default: throw ConvertError("unsupported procedural block kind");
     }
 }
@@ -111,42 +123,186 @@ void ProcessConverter::convertLevelSensitive(const ast::Statement& body, const E
     }
 }
 
-void ProcessConverter::convertInitial(const ast::Statement& body, const std::string& loc) {
+void ProcessConverter::convertInitial(const StartCode& code, const std::string& loc) {
     Env blocking;
     Env nba;
     const auto region = stmt_.enterRegion(Region::Initial);
-    const auto time = stmt_.startTime();
-    const size_t numProperties = ts().properties.size();
-    stmt_.convert(body, {blocking, nba, ir::mkTrue()});
-    checkOnlyAtStart(numProperties);
-    if (!nba.empty())
-        throw ConvertError("non-blocking assignment (<=) is not supported in initial blocks");
+    const size_t firstProperty = ts().properties.size();
+    for (const auto& [stmt, label] : code.start)
+        stmt_.convert(*stmt, {blocking, nba, ir::mkTrue(), /*isSequential=*/code.isTimed}, label);
+    const size_t firstSettled = ts().properties.size();
+
+    Updates updates;
     for (const auto& [key, val] : blocking) {
-        if (auto id = ctx_.findSignal(key))
-            ctx_.drivers().bindExplicitInit(*id, val, /*fromVarDecl=*/false, loc);
+        if (!nba.contains(key) && ctx_.findSignal(key))
+            updates.push_back({key, *ctx_.findSignal(key), val, {}});
+    }
+    for (const auto& [key, val] : nba) {
+        const auto id = ctx_.findSignal(key).value();
+        updates.push_back({key, id, val, valueBeforeStart(key, id)});
+    }
+    readOldValues(updates, firstProperty);
+    // The settled value of a variable is the one that it has at the end of tick 0.
+    Env locals;
+    for (const auto& [key, val] : blocking) {
+        if (!ctx_.findSignal(key))
+            locals[key] = val;
+    }
+    for (const auto& [stmt, label] : code.settledChecks)
+        stmt_.convert(*stmt, {locals, nba, ir::mkTrue()}, label);
+    for (size_t i = firstProperty; i < ts().properties.size(); ++i)
+        ctx_.checkOnlyAtStart(i, /*isSettled=*/i >= firstSettled);
+    for (const auto& [key, id, val, before] : updates) {
+        ctx_.drivers().bindExplicitInit(id, val, /*fromVarDecl=*/false, loc);
+        if (before)
+            ctx_.drivers().bindValueBeforeStart(id, before);
     }
 }
 
-void ProcessConverter::checkOnlyAtStart(size_t firstProperty) {
-    auto& properties = ts().properties;
-    if (firstProperty == properties.size())
-        return;
-    const ir::ExprPtr atStart = ctx_.atStart();
-    for (size_t i = firstProperty; i < properties.size(); ++i)
-        properties[i].enable = ir::mkAnd(atStart, properties[i].enable);
+ir::ExprPtr ProcessConverter::valueBeforeStart(const EnvKey& key, ir::SignalId id) {
+    if (const auto init = ctx_.drivers().declaredInit(id))
+        return init;
+    const auto& sig = ts().signals[id];
+    const auto& type = key.root->as<ast::ValueSymbol>().getType();
+    for (const auto& leaf : TypeConverter::flattenLeaves(type)) {
+        if (leaf.suffix == key.path && !leaf.fourState)
+            return TypeConverter::defaultZero(leaf.sort);
+    }
+    const std::string name = sig.name;
+    const std::string location = sig.location;
+    return ctx_.prunableUnknown(name, sig.sort, location,
+                                "'" + name + "'" + atLocation(location) +
+                                    " is read before it has a value; its value is then arbitrary");
 }
+
+void ProcessConverter::readOldValues(Updates& updates, size_t firstProperty) {
+    // A reference to a variable means its value at tick 0, which is the one that the block leaves.
+    std::unordered_map<ir::SignalId, const EnvKey*> written;
+    for (const auto& update : updates)
+        written.emplace(update.id, &update.key);
+    std::unordered_map<ir::SignalId, ir::ExprPtr> oldValues;
+    ir::Substitution substitution([&](ir::SignalId id) -> ir::ExprPtr {
+        const auto it = written.find(id);
+        if (it == written.end())
+            return nullptr;
+        ir::ExprPtr& old = oldValues[id];
+        if (!old)
+            old = valueBeforeStart(*it->second, id);
+        return old;
+    });
+    for (auto& update : updates)
+        update.value = substitution.apply(update.value);
+    for (size_t i = firstProperty; i < ts().properties.size(); ++i)
+        ts().properties[i].forEachExpr([&](ir::ExprPtr& e) { e = substitution.apply(e); });
+}
+
+// --- Delays -----------------------------------------------------------------------
+
+void ProcessConverter::convertTimed(const TimedProcess& process) {
+    // Local variables may hold values that were read before non-blocking assignments took effect,
+    // which exist in multi-clock mode only.
+    const bool multiClock = ctx_.clocks().multiClock();
+    if (process.onlyChecksSettledValues() && (!multiClock || process.locals.empty())) {
+        StartCode code{.start = process.start};
+        for (const auto& step : process.steps)
+            code.settledChecks.insert(code.settledChecks.end(), step.body.begin(), step.body.end());
+        convertInitial(code, process.location);
+        return;
+    }
+    if (!multiClock) {
+        const auto clock = process.generatedClock(ctx_);
+        if (!clock) {
+            throw ConvertError("the process with delays" + atLocation(process.location) +
+                               " needs --multiclock; without it, the only process with "
+                               "timing/delay control may be one that generates the clock, like "
+                               "`always #5 clk = ~clk;`");
+        }
+        ctx_.drivers().bindGeneratedClock(*clock, process.location);
+        ctx_.clocks().addGeneratedClock(*clock, process.location);
+        return;
+    }
+    const auto timed = stmt_.enterTimedProcess();
+    for (const auto* var : process.locals)
+        stmt_.declarePersistent(*var);
+    convertInitial({.start = process.start, .isTimed = true}, process.location);
+    convertSteps(process);
+}
+
+void ProcessConverter::convertSteps(const TimedProcess& process) {
+    Timeline timeline{.loopStart = process.loopStart,
+                      .finishes = process.finishes,
+                      .location = process.location};
+    for (const auto& step : process.steps)
+        timeline.delays.push_back(step.delay);
+    const auto runs = ctx_.delays().addProcess(std::move(timeline));
+
+    using NextValues = std::map<ir::SignalId, ir::ExprPtr>;
+    NextValues blockingUpdates;
+    NextValues nbaUpdates;
+    const auto location = process.location;
+    const ClockTracker::RegionScope region(ctx_.clocks(), /*isProperty=*/false, location);
+    ctx_.clocks().setRegionEvents({ctx_.delays().timeAdvances()});
+    for (size_t k = 0; k < process.steps.size(); ++k) {
+        Env blocking;
+        Env nba;
+        const size_t firstProperty = ts().properties.size();
+        const auto clocked = stmt_.enterRegion(Region::Clocked);
+        for (const auto& [stmt, label] : process.steps[k].body)
+            stmt_.convert(*stmt, {blocking, nba, runs[k], /*isSequential=*/true}, label);
+
+        std::vector<ir::ExprPtr> reads;
+        std::set<ir::SignalId> writes;
+        const auto collect = [&](const Env& env, NextValues& updates) {
+            for (const auto& [key, val] : env) {
+                const auto id = ctx_.findSignal(key);
+                if (!id)
+                    continue;
+                reads.push_back(val);
+                ir::ExprPtr& next = updates.try_emplace(*id, ts().ref(*id)).first->second;
+                next = ir::mkIte(runs[k], val, next);
+                if (&env == &blocking)
+                    writes.insert(*id);
+            }
+        };
+        collect(blocking, blockingUpdates);
+        collect(nba, nbaUpdates);
+        for (size_t i = firstProperty; i < ts().properties.size(); ++i)
+            ts().properties[i].forEachExpr([&](const ir::ExprPtr& e) { reads.push_back(e); });
+        ctx_.delays().recordAccesses(k, reads, std::move(writes));
+    }
+    for (const auto& [id, next] : blockingUpdates) {
+        if (nbaUpdates.contains(id)) {
+            throw ConvertError("'" + ts().signals[id].name +
+                               "' is assigned with both `=` and `<=` after a delay" +
+                               atLocation(location) + ", which is not supported");
+        }
+        ctx_.bindStateNext(id, next, location);
+    }
+    if (nbaUpdates.empty())
+        return;
+
+    // A block that the assignments with `=` trigger still sees the old values of the others.
+    const ClockEvent takeEffect = ctx_.delays().assignmentsTakeEffect();
+    std::vector<std::pair<ir::SignalId, ir::SignalId>> pending;
+    for (const auto& [id, next] : nbaUpdates) {
+        pending.emplace_back(id, ctx_.delays().addPending(id));
+        ts().signals[pending.back().second].next = next;
+    }
+    const ClockTracker::RegionScope nbaRegion(ctx_.clocks(), /*isProperty=*/false, location);
+    ctx_.clocks().setRegionEvents({takeEffect});
+    for (const auto& [id, value] : pending)
+        ctx_.bindStateNext(id, ts().ref(value), location);
+}
+
+// --- Clocked blocks -----------------------------------------------------------------
 
 ProcessConverter::EventList ProcessConverter::signalEvents(const ast::TimingControl& timing,
                                                            const std::string& loc) {
     if (const auto* single = timing.as_if<ast::SignalEventControl>())
         return {single};
     const auto* list = timing.as_if<ast::EventListControl>();
-    if (!list) {
-        throw ConvertError(
-            "unsupported timing control in `always` block (delays and non-clock triggers like "
-            "`always #delay` are not supported)" +
-            atLocation(loc));
-    }
+    if (!list)
+        throw ConvertError("unsupported timing control in `always` block" + atLocation(loc));
     EventList events;
     for (const auto* ev : list->events) {
         if (!ev || ev->kind != ast::TimingControlKind::SignalEvent)

@@ -23,7 +23,6 @@ class Expression;
 class ReturnStatement;
 class Statement;
 class UnaryExpression;
-class TimedStatement;
 class VariableDeclStatement;
 class VariableSymbol;
 } // namespace slang::ast
@@ -50,8 +49,10 @@ public:
 
     /// Declares which kind of code is converted while the result lives.
     ScopedValue<Region> enterRegion(Region region) { return {process_.region, region}; }
-    /// Starts an `initial` block at time 0; its delays are forgotten when the result is destroyed.
-    ScopedValue<bool> startTime() { return {process_.afterDelay, false}; }
+    /// Declares that the code converted while the result lives belongs to a process with delays.
+    ScopedValue<bool> enterTimedProcess() { return {process_.isTimed, true}; }
+    /// Makes a local variable keep its value between the steps of a process with delays.
+    void declarePersistent(const slang::ast::VariableSymbol& var);
     void clearHeldSignals() { process_.heldSignals.clear(); }
     /// True if `id` kept its previous value on some path since the last `clearHeldSignals`.
     bool wasHeld(ir::SignalId id) const { return process_.heldSignals.contains(id); }
@@ -68,10 +69,8 @@ private:
     void convertNode(const slang::ast::Statement& stmt, const ExecState& state,
                      const std::string& label);
     void convertVarDecl(const slang::ast::VariableDeclStatement& decl, const ExecState& state);
-    void declarePersistent(const slang::ast::VariableSymbol& var);
     void convertAssignment(const slang::ast::AssignmentExpression& assign, const ExecState& state);
     void convertIncrement(const slang::ast::UnaryExpression& expr, const ExecState& state);
-    void convertTimed(const slang::ast::TimedStatement& timed, const ExecState& state);
     void convertConditional(const slang::ast::ConditionalStatement& stmt, const ExecState& state);
     void convertCase(const slang::ast::CaseStatement& stmt, const ExecState& state);
     /// True if the items match every value of `value`, so that the last one needs no condition.

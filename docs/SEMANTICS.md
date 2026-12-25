@@ -32,12 +32,13 @@ This document describes the exact formal semantics implemented by FormalRNM's Sy
   - Multiple clock domains or mixed `posedge`/`negedge` edges.
   - Derived or internally driven clocks, including event-driven RNM style such as `@(posedge comp_out)` or divided clocks.
   - Dual-edge (`@(edge clk)`) event controls, and level-sensitive blocks with an incomplete sensitivity list (see below).
+  - Processes with delays (`initial begin rst = 1; #20 rst = 0; end`), except one that generates the clock. A process that does nothing but toggle one signal, such as `always #5 clk = ~clk;` or `initial begin clk = 0; forever #5 clk = ~clk; end`, takes the place of a clock input. The length of its delays then has no meaning.
 - A level-sensitive block (`always @(a or b)`) is combinational logic if its results depend on nothing but the listed signals. If a signal is read but not listed, a simulator keeps an old value when that signal changes, so the block is rejected with the name of the signal. Multi-clock mode accepts it and models exactly that.
 - Rejected in both modes:
   - `iff` event guards.
-  - Delay-triggered `always` blocks (`always #1ns ...`), intra-procedural delays (`#5 x = 1;`, except in `initial` blocks as described in section 4), intra-assignment event controls, and `always_latch`.
+  - Delays in clocked blocks and in tasks, intra-assignment event controls, and `always_latch`.
   - `fork` blocks (`join`, `join_any`, `join_none`): parallel processes have no fixed order.
-- Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored under the zero-delay cycle model and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`. Files with and without a `` `timescale `` can therefore be combined.
+- Inertial/transport `#delay` annotations on `assign #d`, `wire #d`, and `q <= #d rhs` are ignored and emit explicit warnings in `TransitionSystem::warnings` / `BmcReport::warnings`: the assignment takes effect as if it had no delay.
 
 - **Clock value:** Only the edge of the clock is modelled, not its level. If the design also reads the clock as data (`assign g = clk & en;`), the value read is arbitrary in every cycle, with a warning. This is sound for assertions, but failures and covers may be spurious. Multi-clock mode models the waveform.
 - **Traces:** Tables of counterexamples and cover traces are printed only with `--show-trace` / `set_show_trace 1` / `show_trace = true` under `[check]`. Each row of a counterexample is one clock cycle and shows the values just before the clock edge that ends it. The table has no column for the clock, unless the design reads it as data. In the VCD file cycle *N* lasts from 10*N* to 10(*N*+1) ns, and the clock has its active edge at the end of each cycle.
@@ -56,7 +57,19 @@ Clocks become ordinary signals whose edges the solver chooses, so clocks may hav
 - **Traces:** Each row of a counterexample is one tick and shows the values after the tick has settled, including the clocks. In the VCD file tick *N* starts at *N* ns. Messages count ticks as well (`[FAIL] p at tick 3`); in the Python API the number is still called `cycle` and `fail_cycle`.
 - k-induction closes less often in this mode, because any number of ticks may separate two edges of a clock. Try `--engine spacer`.
 
-These rules are checked against Icarus Verilog by the co-simulation test (`tests/cosim`).
+#### Delays
+
+`always #5 ...`, and `#` delays in `always` and `initial` blocks, are modelled exactly:
+
+- **Time:** A tick is either the moment at which the next process with a delay wakes up, or a change of inputs. Processes whose delays end at the same time wake up in the same tick. Between two wake-ups, inputs may change any number of times, or not at all. They never change in the same tick as a wake-up, since such a change is the same as one just before or just after it. The same holds for clocks that are inputs: they have no time relation to the delays.
+- **Units:** A delay counts in the time unit of its module and is rounded to its time precision. Without a `` `timescale ``, both are 1 ns.
+- **Order within a tick:** The processes that wake up read the values from before the tick. Assignments with `=` take effect first and trigger other blocks; those with `<=` take effect after that. A register whose clock is assigned with `=` therefore samples the old value of data assigned with `<=`, but the new value of data assigned with `=`. If a process reads what another one assigns with `=` in the same tick, a simulator may show the old or the new value. FormalRNM uses the old one and warns about the race.
+- **Start:** Code before the first delay runs at time 0 and gives initial values. It triggers no edges.
+- **`$finish`** (or `$stop`) after a delay ends the simulation: nothing changes any more, not even an input. It must not be inside an `if` or a loop other than `repeat` and `forever`.
+- **Loops:** `forever` and `repeat` with a constant count may contain delays. `if`, `case`, `for`, and `while` statements that contain delays are rejected, and so are delays that are not constant or round to 0, a mix of `#` and `@` in one process, `x = #d y` in a process with other delays, and variables that a process assigns with both `=` and `<=` after a delay.
+- **Cost:** Every wake-up is a tick, so `#1000` next to a clock with a half period of 5 takes 200 ticks. Shorten long waits for verification. Proofs are easiest if the wake-ups repeat after at most 48 steps. For delays with a small common divisor (`#3.333` and `#5.001`), each process gets a counter of its own, which is slower and harder to prove. If the design has no inputs, a bounded check only computes one simulation run and is fast at any depth.
+
+These rules are checked against Icarus Verilog by the co-simulation tests (`tests/cosim`).
 
 ## 4. Resets, Initial State, and Procedural Drivers
 
@@ -65,7 +78,8 @@ These rules are checked against Icarus Verilog by the co-simulation test (`tests
   - By default (`ConvertOptions::autoAsyncReset = true`), the reset branch supplies the cycle-0 initial state (`State::init`), i.e., **cycle 0 starts in the reset state** for registers assigned in that branch. Registers omitted from the reset branch remain unconstrained at cycle 0.
   - Pass `--no-reset` / `set_reset -none` (`autoAsyncReset = false`) to disable automatic async-reset extraction and leave all registers without `initial` blocks unconstrained at cycle 0.
 - **Synchronous resets and unreset registers:** FormalRNM does **not** guess synchronous resets from signal names. Registers in single-edge blocks (`always_ff @(posedge clk)`) start **unconstrained** at cycle 0 unless initialized via an explicit reset override (`--reset <sig>` / `set_reset <sig> [-active_low|-active_high]`), an `initial` block, or a module-level variable initializer (`real v = 0.0;`, `logic [3:0] cnt = 4'd0;`).
-- **Assertions in `initial` blocks:** Immediate assertions (`assert`, `assume`, `cover`) in an `initial` block are evaluated once, on the settled values of cycle 0. The block may contain a delay of at most one step of the time precision (`#1ps`, `#1step`), because nothing can happen before it ends; module variables must not be assigned after it. Concurrent assertions in `initial` blocks are rejected.
+- **Assertions in `initial` blocks:** Immediate assertions (`assert`, `assume`, `cover`) in an `initial` block are evaluated once, on the settled values of cycle 0. The block may contain a delay of at most one step of the time precision (`#1ps`, `#1step`), because nothing can happen before it ends. Longer delays, and assignments after a delay, need multi-clock mode (section 3). Concurrent assertions in `initial` blocks are rejected.
+- **Assignments in `initial` blocks:** A variable that the block reads before it assigns it has the value of its declaration (`int i = 1; initial begin x = i; i = 3; end` gives `x == 1`). Without an initializer, this is 0 for 2-state and `real` types, and otherwise an arbitrary value, with a warning.
 - **Blocking assignments in clocked blocks:** Blocking assignments (`=`) to module-level variables inside clocked blocks update `blockingEnv` immediately for subsequent statements in the same block and also become next-state register updates (overridden by any non-blocking assignment `<=` to the same signal, matching IEEE 1800 active-before-NBA semantics). Block-local variables remain purely local.
 - **Concatenation targets:** `{carry, sum} = a + b` works in continuous, blocking, and non-blocking assignments and for output port connections. All selects in the target are resolved before any part is written. A target that assigns the same bit twice (`{a, a} = x`) is rejected, because the result would depend on evaluation order. Streaming targets (`{<<{a}} = x`) are not supported.
 - **Initializers vs. combinational drivers:** Regardless of source order, an `initial` block or variable declaration initializer targeting a signal driven combinationally (`always_comb`, `always @*`, or `assign`) is superseded by its combinational driver and emits a warning.

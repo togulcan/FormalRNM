@@ -25,7 +25,7 @@ public:
 
     const ir::TransitionSystem& ts() const { return ts_; }
 
-    /// The symbol of signal `id` at cycle `t`.
+    /// The symbol of signal `id` at cycle `t`, or its value if that is known.
     z3::expr sigVar(uint32_t t, ir::SignalId id);
 
     /// Adds wire definitions, state init (if `constrainInit && t == 0`) or next
@@ -55,10 +55,16 @@ public:
 private:
     /// The symbols and encoded expressions of one cycle.
     struct Cycle {
-        std::vector<z3::expr> vars; ///< One symbol per signal.
+        std::vector<z3::expr> vars; ///< One symbol or known value per signal.
+        std::vector<bool> isKnown;  ///< Per signal.
         std::unordered_map<const ir::Expr*, z3::expr> memo;
     };
 
+    /// Finds the signals that depend on neither inputs nor uninitialized registers.
+    void findAutonomousSignals();
+    /// Replaces the symbols of these signals at cycle `t` by their values. The solver could derive
+    /// them, but only after a costly encoding of e.g. each counter value.
+    void computeKnownValues(uint32_t t);
     Cycle& cycle(uint32_t t);
     z3::expr newVar(uint32_t t, ir::SignalId id);
     z3::expr encodeExprUncached(uint32_t t, const ir::Expr& e);
@@ -72,6 +78,8 @@ private:
     std::string symPrefix_;
     AuxNames aux_;
     RealIntBridge bridge_;
+    std::vector<ir::SignalId> autonomous_; ///< Each one after those that its definition reads.
+    uint32_t numKnownCycles_ = 0;          ///< The first cycles have known values.
     std::deque<Cycle> cycles_; ///< A deque, because encoding a cycle may add another one.
 };
 

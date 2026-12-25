@@ -34,8 +34,8 @@ void FrontendDriver::configureDiagnostics(slang::driver::Driver& driver) {
 }
 
 std::vector<std::string> FrontendDriver::buildCommandLineArgs() const {
-    // Files with and without a `timescale may be mixed: delays are ignored anyway. This is the time
-    // scale that slang assumes if no file has one.
+    // Files without a `timescale get the one that slang assumes if no file has one. Otherwise slang
+    // would reject a mix of files with and without it.
     std::vector<std::string> args{"formalrnm", "-DFORMAL", "--timescale=1ns/1ns"};
     for (const auto& def : options_.defines)
         args.push_back("-D" + def);

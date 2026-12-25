@@ -10,6 +10,7 @@ add_library(
   context/clock_alias.cpp
   context/clock_tracker.cpp
   context/convert_context.cpp
+  context/delay_schedule.cpp
   context/diagnostics.cpp
   context/local_signals.cpp
   context/loop_check.cpp
@@ -36,6 +37,7 @@ add_library(
   hierarchy/process_converter.cpp
   hierarchy/reset_matcher.cpp
   hierarchy/signal_collector.cpp
+  hierarchy/timed_process.cpp
   stmt/branch_merger.cpp
   stmt/loop_unroller.cpp
   stmt/stmt_converter.cpp
