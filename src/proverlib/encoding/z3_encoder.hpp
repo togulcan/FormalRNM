@@ -18,7 +18,8 @@ namespace formalrnm::prover {
 
 class Z3TsEncoder {
 public:
-    Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix = "s");
+    Z3TsEncoder(const ir::TransitionSystem& ts, z3::context& ctx, std::string symPrefix = "s",
+                LowBits lowBits = LowBits::Linear);
 
     Z3TsEncoder(const Z3TsEncoder&) = delete;
     Z3TsEncoder& operator=(const Z3TsEncoder&) = delete;

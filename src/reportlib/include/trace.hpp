@@ -22,7 +22,9 @@ struct TraceValue {
     ir::Sort::Kind kind = ir::Sort::Kind::BitVec;
     bool unknown = false; ///< True when signal could not be reconstructed (rendered as '?' / 'x').
     std::string bits;     ///< MSB-first binary digits for BitVec (e.g. "1010", or "xxxx").
-    std::string rational; ///< Exact Z3 rational or decimal text for Real (e.g. "121/50", "?").
+    /// Exact Z3 rational or decimal text for Real (e.g. "121/50", "?"). An irrational number is a
+    /// root of a polynomial: "(root-obj (+ (^ x 2) (- 2)) 2)" is the second real root of x^2 - 2.
+    std::string rational;
     double approx = 0.0;  ///< Floating-point approximation for Real (NaN when unknown).
 
     static TraceValue bv(std::string msbFirstBits) {
@@ -60,8 +62,10 @@ struct TraceValue {
     bool isReal() const { return kind == ir::Sort::Kind::Real; }
     bool isBV() const { return kind == ir::Sort::Kind::BitVec; }
     bool isUnknown() const { return unknown; }
+    bool isIrrational() const { return isReal() && rational.starts_with("(root-obj"); }
 
-    /// Human-readable representation: "4'b1010", "2.42", "1/3 (~0.333333)", or "?" when unknown.
+    /// Human-readable representation: "4'b1010", "2.42", "1/3 (~0.333333)",
+    /// "~1.41421 (irrational)", or "?" when unknown.
     /// Reals are never rounded silently: those without a short exact decimal keep the fraction.
     std::string str() const;
 

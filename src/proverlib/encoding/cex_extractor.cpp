@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "cex_extractor.hpp"
 
+#include "rational.hpp"
+
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -8,7 +12,33 @@ namespace formalrnm::prover {
 
 namespace {
 
+/// The double nearest to an irrational number.
+double irrationalToDouble(const z3::expr& val) {
+    // Z3 cuts the decimals off, so ask for many more digits than a double has.
+    constexpr std::ptrdiff_t kSignificantDigits = 40;
+    constexpr int kMaxDecimals = 512; // the smallest double is about 5e-324
+    std::string text;
+    for (int decimals = 64; decimals <= kMaxDecimals; decimals *= 2) {
+        text = val.get_decimal_string(decimals);
+        if (text.ends_with('?')) // marks an inexact number
+            text.pop_back();
+        const auto first = std::find_if(text.begin(), text.end(),
+                                        [](char c) { return c >= '1' && c <= '9'; });
+        if (text.end() - first > kSignificantDigits)
+            break;
+    }
+    if (const auto value = ir::parseDouble(text))
+        return *value;
+    // Beyond the range of a double, on either side.
+    if (text.find_first_of("123456789") > text.find('.'))
+        return 0.0;
+    const double infinity = std::numeric_limits<double>::infinity();
+    return text.starts_with('-') ? -infinity : infinity;
+}
+
 TraceValue realValue(const z3::expr& val) {
+    if (val.is_algebraic())
+        return TraceValue::real(val.to_string(), irrationalToDouble(val));
     std::string exact;
     double approx = 0.0;
     if (!val.is_numeral(exact))

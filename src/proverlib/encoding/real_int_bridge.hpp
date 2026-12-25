@@ -16,9 +16,16 @@
 
 namespace formalrnm::prover {
 
+/// How to state that a bit-vector has the low bits of an integer.
+enum class LowBits : uint8_t {
+    Linear, ///< By linear equations, for a search with the incremental solver.
+    Direct, ///< By Z3's own conversion, for a solver that only evaluates known values.
+};
+
 class RealIntBridge {
 public:
-    RealIntBridge(z3::context& ctx, AuxNames& aux) : ctx_(ctx), aux_(aux) {}
+    RealIntBridge(z3::context& ctx, AuxNames& aux, LowBits style) :
+        ctx_(ctx), aux_(aux), style_(style) {}
 
     static z3::expr intToReal(const z3::expr& bv, bool isSigned);
 
@@ -53,11 +60,12 @@ private:
 
     /// A new integer symbol equal to `r` rounded as `op` says.
     z3::expr roundedInt(ir::Op op, const z3::expr& r);
-    /// The low `width` bits of the integer `k`, stated linearly.
+    /// The low `width` bits of the integer `k`.
     z3::expr lowBits(const z3::expr& k, uint32_t width);
 
     z3::context& ctx_;
     AuxNames& aux_;
+    LowBits style_;
     std::unordered_map<Key, Conversion, KeyHash> conversions_;
     std::vector<z3::expr> pending_;
 };

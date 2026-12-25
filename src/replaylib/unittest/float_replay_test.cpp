@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,6 +96,35 @@ TEST_CASE("Replay takes only initial values and inputs from the trace", "[replay
     SECTION("an unknown value that does not matter is ignored") {
         trace.cycles[1].values[d.step] = TraceValue::unknownReal();
         CHECK(d.replay(d.ts.properties[0], trace) == FloatReplay::Reproduced);
+    }
+}
+
+TEST_CASE("Replay rounds irrational numbers to the nearest double", "[replay]") {
+    Integrator d(nullptr);
+    auto trace = d.trace(1);
+    const std::string root = "(root-obj (+ (^ x 2) (- 2)) 2)"; // the square root of 2
+    trace.cycles[0].values[d.x] = TraceValue::real(root, 1.4142135623730951);
+    const auto w = d.ts.ref(d.w);
+    const auto square = mkExpr(Op::Mul, Sort::real(), {w, w});
+    using enum Property::Kind;
+
+    // The square is exactly 2 in the proof, and 2.0000000000000004 in a simulator.
+    CHECK(d.replay(d.property(Assert, cmp(Op::Ne, square, mkReal("2.0"))), trace) ==
+          FloatReplay::NotReproduced);
+    CHECK(d.replay(d.property(Cover, cmp(Op::Eq, square, mkReal("2.0"))), trace) ==
+          FloatReplay::NotReproduced);
+    CHECK(d.replay(d.property(Assert, cmp(Op::Lt, square, mkReal("1.9"))), trace) ==
+          FloatReplay::Reproduced);
+    CHECK(d.replay(d.property(Cover, cmp(Op::Gt, w, mkReal("1.4142"))), trace) ==
+          FloatReplay::Reproduced);
+
+    // No double is near enough to one of these.
+    for (const double approx : {std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN()}) {
+        trace.cycles[0].values[d.x] = TraceValue::real(root, approx);
+        CHECK(d.replay(d.property(Assert, cmp(Op::Lt, square, mkReal("1.9"))), trace) ==
+              FloatReplay::NotRun);
     }
 }
 

@@ -58,6 +58,11 @@ std::string TraceValue::str() const {
     if (!isReal())
         return std::to_string(bits.size()) + "'b" + bits;
 
+    char buf[32];
+    if (isIrrational()) {
+        std::snprintf(buf, sizeof(buf), "~%.6g (irrational)", approx);
+        return buf;
+    }
     std::string_view text = rational;
     const bool negative = text.starts_with('-');
     if (negative)
@@ -68,7 +73,6 @@ std::string TraceValue::str() const {
         return rational; // an integer, or already a decimal
     if (auto dec = exactDecimal(text.substr(0, slash), text.substr(slash + 1)))
         return (negative ? "-" : "") + *dec;
-    char buf[32];
     std::snprintf(buf, sizeof(buf), " (~%.6g)", approx);
     return rational + buf;
 }

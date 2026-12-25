@@ -504,6 +504,32 @@ TEST_CASE("Session replays traces with floating-point numbers", "[session][repla
     }
 }
 
+TEST_CASE("Session replays traces with irrational numbers", "[session][replay]") {
+    const std::string source = R"(
+        module roots(input logic clk, input real x);
+          real held = 0.0;
+          always_ff @(posedge clk) held <= x;
+          always_comb assume (x >= 0.0 && x <= 10.0);
+          a_exact: assert property (@(posedge clk) x * x != 2.0);
+          a_held:  assert property (@(posedge clk) held * held != 2.0);
+          a_guard:  assert property (@(posedge clk) x * x == 2.0 |-> x < 1.4);
+          c_other:  cover property (@(posedge clk) x * x * x == 3.0 || x > 9.0);
+        endmodule)";
+    for (const Engine engine : {Engine::Bmc, Engine::KInduction}) {
+        for (const bool coi : {true, false}) {
+            INFO(toString(engine) << ", COI " << coi);
+            Session s;
+            s.setDepth(3).setEngine(engine).setEnableCoi(coi);
+            const auto outcomes = replayOutcomes(s, source, "formalrnm_replay_roots");
+            // 1.4142135623730951 squared is 2.0000000000000004.
+            CHECK(outcomes.at("a_exact") == FloatReplay::NotReproduced);
+            CHECK(outcomes.at("a_held") == FloatReplay::NotReproduced);
+            CHECK(outcomes.at("a_guard") == FloatReplay::NotReproduced);
+            CHECK(outcomes.at("c_other") != FloatReplay::NotRun);
+        }
+    }
+}
+
 TEST_CASE("Session replays traces in multi-clock mode", "[session][replay]") {
     Session s;
     s.setMultiClock(true).setDepth(10);

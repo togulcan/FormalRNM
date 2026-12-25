@@ -61,6 +61,8 @@ __all__ = [
 _SV_INT_RE = re.compile(r"^\s*\d*'([bBoOdDhH])([0-9a-fA-F_]+)\s*$")
 # A trace shows a fraction without a short exact decimal as `1/3 (~0.333333)`.
 _FRAC_RE = re.compile(r"^\s*([-+]?\d+)\s*/\s*(\d+)\s*(?:\(~[^)]*\)\s*)?$")
+# An irrational number is shown as `~1.41421 (irrational)`.
+_IRRATIONAL_RE = re.compile(r"^\s*~(\S+) \(irrational\)\s*$")
 
 
 def parse_sv_value(raw: str) -> float | int | str:
@@ -75,6 +77,10 @@ def parse_sv_value(raw: str) -> float | int | str:
     m = _FRAC_RE.match(raw)
     if m:
         return float(Fraction(int(m.group(1)), int(m.group(2))))
+
+    m = _IRRATIONAL_RE.match(raw)
+    if m:
+        return float(m.group(1))
 
     try:
         return float(raw)
