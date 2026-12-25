@@ -33,11 +33,17 @@ jobs:
           restore-keys: |
             conan-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Cache Z3 (built from source by cmake/BuildZ3.cmake)
-        uses: actions/cache@v4
+      # BuildZ3.cmake builds Z3 again if the compiler or its flags change, so both are in the key.
+      - name: Find the compiler version
+        id: compiler
+        run: echo "version=$("${CXX:-c++}" -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Z3 (built from source by cmake/BuildZ3.cmake)
+        id: z3-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/RelWithDebInfo/_deps/z3
-          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/BuildZ3.cmake') }}
+          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('cmake/BuildZ3.cmake', 'conan/profiles/**') }}
 
       - name: Detect Conan profile
         run: conan profile detect --force
@@ -51,6 +57,14 @@ jobs:
 
       - name: Configure
         run: cmake --preset conan-relwithdebinfo
+
+      # Right after the build of Z3, so that a failure in a later step does not discard it.
+      - name: Save Z3
+        if: steps.z3-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/RelWithDebInfo/_deps/z3
+          key: ${{ steps.z3-cache.outputs.cache-primary-key }}
 
       - name: Build
         run: cmake --build --preset conan-relwithdebinfo --parallel
@@ -84,11 +98,17 @@ jobs:
           restore-keys: |
             conan-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Cache Z3 (built from source by cmake/BuildZ3.cmake)
-        uses: actions/cache@v4
+      # BuildZ3.cmake builds Z3 again if the compiler or its flags change, so both are in the key.
+      - name: Find the compiler version
+        id: compiler
+        run: echo "version=$("${CXX:-c++}" -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Z3 (built from source by cmake/BuildZ3.cmake)
+        id: z3-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/RelWithDebInfo/_deps/z3
-          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/BuildZ3.cmake') }}
+          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('cmake/BuildZ3.cmake', 'conan/profiles/**') }}
 
       - name: Detect Conan profile
         run: conan profile detect --force
@@ -102,6 +122,14 @@ jobs:
 
       - name: Configure (ASan + UBSan)
         run: cmake --preset conan-relwithdebinfo
+
+      # Right after the build of Z3, so that a failure in a later step does not discard it.
+      - name: Save Z3
+        if: steps.z3-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/RelWithDebInfo/_deps/z3
+          key: ${{ steps.z3-cache.outputs.cache-primary-key }}
 
       - name: Build (ASan + UBSan)
         run: cmake --build --preset conan-relwithdebinfo --parallel
