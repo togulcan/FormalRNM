@@ -14,4 +14,5 @@ All results hold for two unrelated clocks.
 - `verify.tcl`: these checks. Run `formalrnm examples/opentitan_pulse_sync/verify.tcl`.
 - `repro.sv`: the shortest simulation, with nothing but OpenTitan's files.
 - `tb.sv`: a simulation of two pulses at distances from 1 to 20 cycles. It compares the assertion of today, the one before the commit, and the replacement (`pulse_sync_checks.sv`).
-- `issue.md`: the report for OpenTitan.
+
+The gap is reported to OpenTitan as [issue 33560](https://github.com/lowRISC/opentitan/issues/33560).
