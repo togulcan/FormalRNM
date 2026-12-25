@@ -11,6 +11,8 @@
 //   * `assign`, `always_comb`, `always @*`, single-global-clock `always_ff` / `always @(edge clk)`
 //     (structural async-reset auto-inference or explicit `ConvertOptions::reset`; blocking +
 //     nonblocking updates supported), `initial` and module-level variable initializers
+//   * Constant delays in `always` and `initial` blocks (`always #5 clk = ~clk;`): any with
+//     `ConvertOptions::multiClock`, else only to generate the clock
 //   * if/else, case/casez/casex/case inside, static loops (configurable cap), user functions and tasks (configurable
 //     depth), packed/unpacked structs & arrays, bit/part/element selects with constant or
 //     signal-valued indices (memories)

@@ -34,6 +34,10 @@ public:
     /// Checks an edge event and returns its signal.
     ir::SignalId validateEdgeEvent(const slang::ast::SignalEventControl& ev, bool& isPosEdge) const;
     void recordUse(ir::SignalId sigId, bool isPosEdge, std::string location);
+    /// Adds a clock that a process with delays generates. It takes the place of a top-level input.
+    void addGeneratedClock(ir::SignalId sigId, std::string location) {
+        generated_.push_back({sigId, true, std::move(location)});
+    }
     /// Checks that all uses agree on one top-level clock and edge, and marks that signal.
     void finalizeGlobalClock();
 
@@ -84,6 +88,7 @@ private:
     const Diagnostics& diag_;
     bool multiClock_;
     std::vector<ClockUse> uses_;
+    std::vector<ClockUse> generated_;
     std::vector<ClockRegion> regions_;
     std::vector<std::optional<size_t>> parents_; ///< The enclosing region of each region.
     std::optional<size_t> current_;

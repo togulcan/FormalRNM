@@ -8,6 +8,7 @@
 #include <slang/ast/expressions/MiscExpressions.h>
 #include <slang/ast/types/Type.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace formalrnm::frontend {
@@ -53,9 +54,9 @@ void ClockTracker::recordUse(ir::SignalId sigId, bool isPosEdge, std::string loc
 }
 
 void ClockTracker::finalizeGlobalClock() {
-    if (uses_.empty())
-        return;
-
+    const auto isGenerated = [&](ir::SignalId id) {
+        return std::ranges::any_of(generated_, [&](const auto& g) { return g.sigId == id; });
+    };
     std::optional<ir::SignalId> globalClock;
     bool globalPosEdge = true;
     std::string firstLoc;
@@ -65,7 +66,7 @@ void ClockTracker::finalizeGlobalClock() {
     for (const auto& use : uses_) {
         ir::SignalId canon = resolveWireAlias(ts_, use.sigId);
         const auto& canonSig = ts_.signals.at(canon);
-        if (canonSig.kind == ir::SignalKind::Input && !canonSig.isTopPort) {
+        if (canonSig.kind == ir::SignalKind::Input && !canonSig.isTopPort && !isGenerated(canon)) {
             throw ConvertError("clock '" + canonSig.name + "'" + atLocation(use.location) +
                                " is an undriven internal signal; the clock must be a top-level "
                                "input port");
@@ -92,8 +93,18 @@ void ClockTracker::finalizeGlobalClock() {
                 "; use --multiclock to model them");
         }
     }
-    ts_.signals.at(*globalClock).clockEdge =
-        globalPosEdge ? ir::ClockEdge::Pos : ir::ClockEdge::Neg;
+    for (const auto& clock : generated_) {
+        if (clock.sigId != globalClock) {
+            throw ConvertError("'" + ts_.signals.at(clock.sigId).name + "'" +
+                               atLocation(clock.location) +
+                               " is generated with delays but is not the clock of the design; use "
+                               "--multiclock to model its waveform");
+        }
+    }
+    if (globalClock) {
+        ts_.signals.at(*globalClock).clockEdge =
+            globalPosEdge ? ir::ClockEdge::Pos : ir::ClockEdge::Neg;
+    }
 }
 
 ClockTracker::RegionScope::RegionScope(ClockTracker& clocks, bool isProperty,

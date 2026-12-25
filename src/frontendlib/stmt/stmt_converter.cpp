@@ -11,7 +11,6 @@
 #include <slang/ast/TimingControl.h>
 #include <slang/ast/expressions/AssignmentExpressions.h>
 #include <slang/ast/expressions/CallExpression.h>
-#include <slang/ast/expressions/LiteralExpressions.h>
 #include <slang/ast/expressions/OperatorExpressions.h>
 #include <slang/ast/statements/ConditionalStatements.h>
 #include <slang/ast/statements/LoopStatements.h>
@@ -23,24 +22,6 @@
 namespace formalrnm::frontend {
 
 namespace ast = slang::ast;
-
-namespace {
-
-/// True for a delay of at most one step of the time precision. Nothing can happen before it ends.
-bool isWithinFirstTimeStep(const ast::TimingControl& timing) {
-    if (timing.kind == ast::TimingControlKind::OneStepDelay)
-        return true;
-    const auto* delay = timing.as_if<ast::DelayControl>();
-    const auto* literal = delay ? delay->expr.as_if<ast::TimeLiteral>() : nullptr;
-    if (!literal)
-        return false;
-    const auto scale = literal->getScale();
-    const double step = scale.apply(static_cast<double>(scale.precision.magnitude),
-                                    scale.precision.unit, /*roundToPrecision=*/true);
-    return literal->getValue() <= step;
-}
-
-} // namespace
 
 StmtConverter::StmtConverter(ConvertContext& ctx, ExprConverter& expr,
                              AssertionConverter& assertions)
@@ -112,23 +93,18 @@ void StmtConverter::convertNode(const ast::Statement& stmt, const ExecState& sta
         case ast::StatementKind::ConcurrentAssertion:
             if (process_.region == Region::Initial)
                 throw ConvertError("concurrent assertions in initial blocks are not supported");
+            if (process_.isTimed)
+                throw ConvertError("concurrent assertions in processes with delays are not "
+                                   "supported");
             assertions_.convertConcurrent(stmt.as<ast::ConcurrentAssertionStatement>(),
                                           state.pathCond, label, state.isSequential);
             return;
-        case ast::StatementKind::Timed: convertTimed(stmt.as<ast::TimedStatement>(), state); return;
+        case ast::StatementKind::Timed: // `TimedProcess` handles those that can be supported
+            throw ConvertError(
+                "intra-procedural timing/delay control (#delay / @event) is not supported here" +
+                ctx_.diag().at(stmt.sourceRange.start()));
         default: throw ConvertError("unsupported statement kind in FormalRNM subset");
     }
-}
-
-void StmtConverter::convertTimed(const ast::TimedStatement& timed, const ExecState& state) {
-    // `initial begin #1ps; assert (x); end` checks x after everything at time 0 has settled.
-    if (process_.region != Region::Initial || !isWithinFirstTimeStep(timed.timing)) {
-        throw ConvertError(
-            "intra-procedural timing/delay control (#delay / @event) is not supported" +
-            ctx_.diag().at(timed.sourceRange.start()));
-    }
-    process_.afterDelay = true;
-    convert(timed.stmt, state);
 }
 
 void StmtConverter::convertUnlessReturned(const ast::Statement& stmt, const ExecState& state) {
@@ -163,7 +139,7 @@ void StmtConverter::convertVarDecl(const ast::VariableDeclStatement& decl, const
     if (leaves.empty())
         throw ConvertError("unsupported local variable type: " + std::string(var.name));
     const bool isStatic = var.lifetime == ast::VariableLifetime::Static;
-    if (isStatic && process_.region == Region::Clocked) {
+    if (isStatic && (process_.region == Region::Clocked || process_.isTimed)) {
         declarePersistent(var);
         return;
     }
@@ -188,7 +164,8 @@ void StmtConverter::declarePersistent(const ast::VariableSymbol& var) {
     if (ctx_.findSignal(EnvKey{&var, leaves[0].suffix}))
         return; // initialized once, before simulation starts
     LeafValueList values;
-    if (const auto* init = var.getInitializer())
+    const auto* init = var.getInitializer();
+    if (init && var.lifetime == ast::VariableLifetime::Static) // others: assigned when executed
         values = expr_.convertAggregate(*init, {});
     for (size_t i = 0; i < leaves.size(); ++i) {
         const auto id = ctx_.registerPersistentLocal(var, leaves[i].suffix, leaves[i].sort);
@@ -224,6 +201,10 @@ void StmtConverter::convertAssignment(const ast::AssignmentExpression& assign,
         if (timing->kind != ast::TimingControlKind::Delay &&
             timing->kind != ast::TimingControlKind::Delay3)
             throw ConvertError("intra-assignment event control is not supported");
+        if (process_.isTimed && !assign.isNonBlocking()) {
+            throw ConvertError("a delay inside a blocking assignment is not supported in a process "
+                               "with other delays (write `#d;` as a statement of its own)");
+        }
         ctx_.diag().warnOnce("intra-assignment delay" +
                              ctx_.diag().at(assign.sourceRange.start()) +
                              " is ignored (zero-delay cycle model)");

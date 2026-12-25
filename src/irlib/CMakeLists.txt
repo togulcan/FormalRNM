@@ -11,6 +11,7 @@ add_library(
   ir_validator.cpp
   rational.cpp
   signal_remapper.cpp
+  substitution.cpp
   transition_system.cpp)
 add_library(formalrnm::irlib ALIAS irlib)
 

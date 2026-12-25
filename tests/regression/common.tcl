@@ -60,6 +60,9 @@ proc expect_elab_error {args} {
     }
 }
 
+# Clock mode of the designs given as text.
+set ::multiclock 0
+
 # Reads, elaborates and converts a design given as text.
 proc load_inline {tag sv_code args} {
     set dir [expr {[info exists ::env(TMPDIR)] ? $::env(TMPDIR) : "/tmp"}]
@@ -70,6 +73,7 @@ proc load_inline {tag sv_code args} {
     set failed [catch {
         reset
         read_sv $path
+        set_multiclock $::multiclock
         elaborate {*}$args
         convert
     } err opts]

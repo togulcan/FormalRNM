@@ -2,6 +2,7 @@
 // Unit tests for the mixed-domain TransitionSystem IR.
 
 #include "ir.hpp"
+#include "substitution.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -277,3 +278,25 @@ TEST_CASE("mkExtract simplifies full-width, nested Extract, and Concat slices", 
     CHECK(nested->lo() == 1);
 }
 
+TEST_CASE("Substitution replaces signals and keeps sharing", "[ir]") {
+    const auto sort = Sort::bv(4);
+    const auto a = mkVar(0, sort);
+    const auto b = mkVar(1, sort);
+    const auto shared = mkExpr(Op::Add, sort, {a, b});
+    const auto root = mkExpr(Op::Mul, sort, {shared, shared});
+    const auto untouched = mkExpr(Op::Sub, sort, {b, b});
+
+    int lookups = 0;
+    Substitution substitution([&](SignalId id) -> ExprPtr {
+        ++lookups;
+        return id == 0 ? mkBV(3, 4) : nullptr;
+    });
+    const auto out = substitution.apply(root);
+    REQUIRE(out->op == Op::Mul);
+    CHECK(out->args[0] == out->args[1]);
+    CHECK(out->args[0]->args[0]->op == Op::ConstBV);
+    CHECK(out->args[0]->args[1] == b);
+    CHECK(lookups == 2);
+    CHECK(substitution.apply(untouched) == untouched);
+    CHECK(substitution.apply(nullptr) == nullptr);
+}

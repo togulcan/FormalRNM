@@ -129,6 +129,7 @@ void SignalDrivers::bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bo
                                atLocation(loc));
         }
         info.hasVarInit = true;
+        info.declaredInit = coerced;
         if (info.hasInitialBlockInit) {
             if (!exprSameConst(coerced, info.explicitInit)) {
                 diag_.warn("initial block overrides variable declaration initializer for signal '" +
@@ -144,13 +145,34 @@ void SignalDrivers::bindExplicitInit(ir::SignalId id, const ir::ExprPtr& val, bo
                                atLocation(loc));
         }
         info.hasInitialBlockInit = true;
-        if (info.hasVarInit && !exprSameConst(coerced, info.explicitInit)) {
+        // The initializer of a local variable has no location; its use is not a contradiction.
+        if (info.hasVarInit && !info.initLoc.empty() &&
+            !exprSameConst(coerced, info.explicitInit)) {
             diag_.warn("initial block overrides variable declaration initializer for signal '" +
                        sig.name + "'" + atLocation(loc));
         }
         info.explicitInit = std::move(coerced);
         info.initLoc = loc;
     }
+}
+
+void SignalDrivers::bindValueBeforeStart(ir::SignalId id, const ir::ExprPtr& before) {
+    info(id).beforeStart = before;
+}
+
+void SignalDrivers::readAtStart(ir::ExprPtr& e) {
+    e = startValues_.apply(e);
+}
+
+void SignalDrivers::bindGeneratedClock(ir::SignalId id, const std::string& loc) {
+    bindStateNext(id, ts_.ref(id), loc); // rejects other drivers
+    info(id).isGeneratedClock = true;
+    ts_.signals[id].kind = ir::SignalKind::Input;
+    ts_.signals[id].next = nullptr;
+}
+
+ir::ExprPtr SignalDrivers::declaredInit(ir::SignalId id) {
+    return info(id).declaredInit;
 }
 
 void SignalDrivers::finalizeUndrivenBits() {
@@ -192,8 +214,14 @@ void SignalDrivers::finalizeUndrivenBits() {
 
 void SignalDrivers::finalizeInitializers() {
     for (ir::SignalId id = 0; id < infos_.size(); ++id) {
+        if (infos_[id].hasInitialBlockInit)
+            readAtStart(infos_[id].explicitInit);
+    }
+    for (ir::SignalId id = 0; id < infos_.size(); ++id) {
         auto& sig = ts_.signals[id];
         const auto& info = infos_[id];
+        if (info.isGeneratedClock)
+            continue; // cycles count its edges, whatever value it starts with
         if (info.hasWireDriver()) {
             if (info.explicitInit) {
                 diag_.warn("initial value on combinational signal '" + sig.name + "'" +
